@@ -1,0 +1,419 @@
+import express from 'express';
+import dotenv from 'dotenv';
+import { z } from 'zod';
+import { requireAuth, type AuthRequest } from './middleware/auth.ts';
+import {
+  createInventoryItem,
+  executeProfitDistribution,
+  getCompanyReports,
+  getOrCreateUser,
+  listUserCompanies,
+  recordExpenseOrOtherIncome,
+  recordInventoryPurchase,
+  recordInventorySale,
+  replaceCompanyOwners,
+  setupCompany,
+  updateCompanySettings,
+} from './db/erp-service.ts';
+import { buildCoretaxCsv } from './shared/erp-engine.ts';
+import type { AccountingStandard, TaxRegime } from './shared/erp-types.ts';
+
+dotenv.config();
+
+export const app = express();
+app.use(express.json({ limit: '1mb' }));
+
+// Security headers
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+
+const dateRegex = /^\d{4}-\d{2}-\d{2}$/;
+
+const ownerInputSchema = z.object({
+  ownerName: z.string().min(1).max(120),
+  ownerTaxType: z.enum(['WP_OP', 'WP_BADAN']),
+  role: z.string().max(80).default('Pemilik'),
+  profitSharePercentage: z.number().min(0).max(100),
+  capitalContribution: z.number().min(0).default(0),
+});
+
+const companySetupSchema = z.object({
+  name: z.string().min(2).max(180),
+  entityType: z.enum(['PT_UMUM', 'PT_PERORANGAN', 'CV', 'FIRMA']),
+  accountingStandard: z.enum(['SAK_EMKM', 'SAK_EP']).default('SAK_EMKM'),
+  taxRegime: z.enum(['UMKM_FINAL_05', 'PPH_BADAN_UMUM']).default('UMKM_FINAL_05'),
+  npwp: z.string().max(40).optional(),
+  address: z.string().max(300).optional(),
+  openingCash: z.number().min(0).default(0),
+  openingBank: z.number().min(0).default(0),
+  seedSampleItems: z.boolean().default(true),
+  owners: z.array(ownerInputSchema).min(1).max(20),
+});
+
+const companyUpdateSchema = z.object({
+  name: z.string().min(2).max(180).optional(),
+  entityType: z.enum(['PT_UMUM', 'PT_PERORANGAN', 'CV', 'FIRMA']).optional(),
+  accountingStandard: z.enum(['SAK_EMKM', 'SAK_EP']).optional(),
+  taxRegime: z.enum(['UMKM_FINAL_05', 'PPH_BADAN_UMUM']).optional(),
+  npwp: z.string().max(40).optional(),
+  address: z.string().max(300).optional(),
+});
+
+const itemCreateSchema = z.object({
+  sku: z.string().min(2).max(40),
+  name: z.string().min(2).max(160),
+  unit: z.string().min(1).max(24).default('Pcs'),
+  defaultSellingPrice: z.number().min(0),
+  reorderPoint: z.number().min(0).default(10),
+});
+
+const purchaseSchema = z.object({
+  itemId: z.string().uuid(),
+  entryDate: z.string().regex(dateRegex),
+  referenceNo: z.string().min(2).max(60),
+  qty: z.number().positive(),
+  unitCost: z.number().positive(),
+  paymentMethod: z.enum(['CASH', 'BANK', 'CREDIT']),
+  description: z.string().max(300).optional(),
+});
+
+const saleSchema = z.object({
+  invoiceNo: z.string().min(2).max(60),
+  entryDate: z.string().regex(dateRegex),
+  paymentMethod: z.enum(['CASH', 'BANK', 'CREDIT']),
+  description: z.string().max(300).optional(),
+  items: z
+    .array(
+      z.object({
+        sku: z.string().min(1).max(40),
+        qty: z.number().positive(),
+        unitPrice: z.number().positive(),
+      }),
+    )
+    .min(1)
+    .max(50),
+});
+
+const expenseSchema = z.object({
+  entryDate: z.string().regex(dateRegex),
+  referenceNo: z.string().min(2).max(60),
+  accountCode: z.string().min(4).max(10),
+  amount: z.number().positive(),
+  paymentMethod: z.enum(['CASH', 'BANK', 'CREDIT']),
+  description: z.string().min(2).max(300),
+});
+
+const closingSchema = z.object({
+  fiscalYear: z.number().int().min(2020).max(2100),
+  retainedEarningsPct: z.number().min(0).max(100),
+  reinvestDividendInId: z.boolean().default(true),
+  foreignTaxCreditPph24: z.number().min(0).default(0),
+  installmentPph25Paid: z.number().min(0).default(0),
+  taxRegimeOverride: z.enum(['UMKM_FINAL_05', 'PPH_BADAN_UMUM']).optional(),
+});
+
+function getCompanyIdHeader(req: express.Request): string | null {
+  const val = req.header('X-Company-ID');
+  if (!val || !z.string().uuid().safeParse(val).success) {
+    return null;
+  }
+  return val;
+}
+
+function handleRouteError(res: express.Response, error: unknown, fallback: string) {
+  if (error instanceof z.ZodError) {
+    res.status(400).json({ error: 'Input tidak valid.', details: error.flatten() });
+    return;
+  }
+  if (error instanceof Error && error.message.startsWith('VALIDATION:')) {
+    res.status(400).json({ error: error.message.slice('VALIDATION:'.length) });
+    return;
+  }
+  if (error instanceof Error && error.message.includes('Stok FIFO tidak mencukupi')) {
+    res.status(400).json({ error: error.message });
+    return;
+  }
+  console.error(fallback, error);
+  res.status(500).json({ error: fallback });
+}
+
+// Health check
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, service: 'VentureLedger ERP API' });
+});
+
+// Auth & User bootstrap
+app.get('/api/v1/auth/me', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const dbUser = await getOrCreateUser(
+      req.user!.uid,
+      req.user!.email ?? '',
+      req.user!.name ?? '',
+    );
+    const userCompanies = await listUserCompanies(dbUser.id);
+    res.json({ user: dbUser, companies: userCompanies });
+  } catch (error) {
+    handleRouteError(res, error, 'Gagal memuat profil pengguna.');
+  }
+});
+
+// Companies
+app.get('/api/v1/companies', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const dbUser = await getOrCreateUser(req.user!.uid, req.user!.email ?? '', req.user!.name ?? '');
+    const userCompanies = await listUserCompanies(dbUser.id);
+    res.json({ companies: userCompanies });
+  } catch (error) {
+    handleRouteError(res, error, 'Gagal memuat daftar entitas.');
+  }
+});
+
+app.post('/api/v1/companies/setup', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const payload = companySetupSchema.parse(req.body);
+    const dbUser = await getOrCreateUser(req.user!.uid, req.user!.email ?? '', req.user!.name ?? '');
+    const result = await setupCompany({
+      ownerUserId: dbUser.id,
+      ...payload,
+    });
+    res.status(201).json(result);
+  } catch (error) {
+    handleRouteError(res, error, 'Gagal mendaftarkan entitas perusahaan baru.');
+  }
+});
+
+app.patch('/api/v1/companies/:id', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const companyId = req.params.id;
+    if (!z.string().uuid().safeParse(companyId).success) {
+      res.status(400).json({ error: 'ID perusahaan tidak valid.' });
+      return;
+    }
+    const payload = companyUpdateSchema.parse(req.body);
+    const dbUser = await getOrCreateUser(req.user!.uid, req.user!.email ?? '', req.user!.name ?? '');
+    const updated = await updateCompanySettings(companyId, dbUser.id, payload);
+    res.json({ company: updated });
+  } catch (error) {
+    handleRouteError(res, error, 'Gagal memperbarui pengaturan entitas.');
+  }
+});
+
+app.put('/api/v1/companies/:id/owners', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const companyId = req.params.id;
+    if (!z.string().uuid().safeParse(companyId).success) {
+      res.status(400).json({ error: 'ID perusahaan tidak valid.' });
+      return;
+    }
+    const payload = z.object({ owners: z.array(ownerInputSchema).min(1).max(20) }).parse(req.body);
+    const dbUser = await getOrCreateUser(req.user!.uid, req.user!.email ?? '', req.user!.name ?? '');
+    const updatedOwners = await replaceCompanyOwners(companyId, dbUser.id, payload.owners);
+    res.json({ owners: updatedOwners });
+  } catch (error) {
+    handleRouteError(res, error, 'Gagal menyimpan daftar pemilik / sekutu.');
+  }
+});
+
+// Unified workspace snapshot (reduces DB round-trips)
+app.get('/api/v1/workspace', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const companyId = getCompanyIdHeader(req);
+    if (!companyId) {
+      res.status(400).json({ error: 'Header X-Company-ID wajib diisi UUID valid.' });
+      return;
+    }
+    const fiscalYear = Number(req.query.fiscalYear ?? 2026);
+    const standardParam = req.query.standard as string | undefined;
+    const standard: AccountingStandard | undefined =
+      standardParam === 'SAK_EMKM' || standardParam === 'SAK_EP' ? standardParam : undefined;
+    const pph24 = Number(req.query.pph24 ?? 0);
+    const pph25 = Number(req.query.pph25 ?? 0);
+
+    const dbUser = await getOrCreateUser(req.user!.uid, req.user!.email ?? '', req.user!.name ?? '');
+    const data = await getCompanyReports(companyId, dbUser.id, {
+      fiscalYear: Number.isFinite(fiscalYear) ? fiscalYear : 2026,
+      standard,
+      foreignTaxCreditPph24: Number.isFinite(pph24) && pph24 >= 0 ? pph24 : 0,
+      installmentPph25Paid: Number.isFinite(pph25) && pph25 >= 0 ? pph25 : 0,
+    });
+    res.json(data);
+  } catch (error) {
+    handleRouteError(res, error, 'Gagal memuat data ruang kerja perusahaan.');
+  }
+});
+
+// Inventory & FIFO
+app.post('/api/v1/inventory/items', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const companyId = getCompanyIdHeader(req);
+    if (!companyId) {
+      res.status(400).json({ error: 'Header X-Company-ID wajib diisi UUID valid.' });
+      return;
+    }
+    const payload = itemCreateSchema.parse(req.body);
+    const dbUser = await getOrCreateUser(req.user!.uid, req.user!.email ?? '', req.user!.name ?? '');
+    const item = await createInventoryItem(companyId, dbUser.id, payload);
+    res.status(201).json({ item });
+  } catch (error) {
+    handleRouteError(res, error, 'Gagal menambahkan SKU barang.');
+  }
+});
+
+app.post('/api/v1/inventory/purchases', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const companyId = getCompanyIdHeader(req);
+    if (!companyId) {
+      res.status(400).json({ error: 'Header X-Company-ID wajib diisi UUID valid.' });
+      return;
+    }
+    const payload = purchaseSchema.parse(req.body);
+    const dbUser = await getOrCreateUser(req.user!.uid, req.user!.email ?? '', req.user!.name ?? '');
+    const result = await recordInventoryPurchase(companyId, dbUser.id, payload);
+    res.status(201).json(result);
+  } catch (error) {
+    handleRouteError(res, error, 'Gagal mencatat pembelian stok FIFO.');
+  }
+});
+
+app.post('/api/v1/inventory/sales', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const companyId = getCompanyIdHeader(req);
+    if (!companyId) {
+      res.status(400).json({ error: 'Header X-Company-ID wajib diisi UUID valid.' });
+      return;
+    }
+    const payload = saleSchema.parse(req.body);
+    const dbUser = await getOrCreateUser(req.user!.uid, req.user!.email ?? '', req.user!.name ?? '');
+    const result = await recordInventorySale(companyId, dbUser.id, payload);
+    res.status(201).json(result);
+  } catch (error) {
+    handleRouteError(res, error, 'Gagal memproses penjualan & HPP FIFO.');
+  }
+});
+
+// Expenses & Other Income
+app.post('/api/v1/journals/expenses', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const companyId = getCompanyIdHeader(req);
+    if (!companyId) {
+      res.status(400).json({ error: 'Header X-Company-ID wajib diisi UUID valid.' });
+      return;
+    }
+    const payload = expenseSchema.parse(req.body);
+    const dbUser = await getOrCreateUser(req.user!.uid, req.user!.email ?? '', req.user!.name ?? '');
+    const result = await recordExpenseOrOtherIncome(companyId, dbUser.id, payload);
+    res.status(201).json(result);
+  } catch (error) {
+    handleRouteError(res, error, 'Gagal mencatat transaksi jurnal.');
+  }
+});
+
+// Reports endpoints matching blueprint spec
+app.get('/api/v1/reports/income-statement', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const companyId = getCompanyIdHeader(req);
+    if (!companyId) {
+      res.status(400).json({ error: 'Header X-Company-ID wajib diisi UUID valid.' });
+      return;
+    }
+    const fiscalYear = Number(req.query.fiscalYear ?? 2026);
+    const standardParam = req.query.standard as string | undefined;
+    const dbUser = await getOrCreateUser(req.user!.uid, req.user!.email ?? '', req.user!.name ?? '');
+    const data = await getCompanyReports(companyId, dbUser.id, {
+      fiscalYear,
+      standard: standardParam === 'SAK_EMKM' || standardParam === 'SAK_EP' ? standardParam : undefined,
+    });
+    res.json(data.incomeStatement);
+  } catch (error) {
+    handleRouteError(res, error, 'Gagal menarik Laporan Laba Rugi.');
+  }
+});
+
+app.get('/api/v1/reports/balance-sheet', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const companyId = getCompanyIdHeader(req);
+    if (!companyId) {
+      res.status(400).json({ error: 'Header X-Company-ID wajib diisi UUID valid.' });
+      return;
+    }
+    const fiscalYear = Number(req.query.fiscalYear ?? 2026);
+    const standardParam = req.query.standard as string | undefined;
+    const dbUser = await getOrCreateUser(req.user!.uid, req.user!.email ?? '', req.user!.name ?? '');
+    const data = await getCompanyReports(companyId, dbUser.id, {
+      fiscalYear,
+      standard: standardParam === 'SAK_EMKM' || standardParam === 'SAK_EP' ? standardParam : undefined,
+    });
+    res.json(data.balanceSheet);
+  } catch (error) {
+    handleRouteError(res, error, 'Gagal menarik Neraca.');
+  }
+});
+
+// V-Tax Auto-Fiscal Engine
+app.get('/api/v1/tax/fiscal-reconciliation', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const companyId = getCompanyIdHeader(req);
+    if (!companyId) {
+      res.status(400).json({ error: 'Header X-Company-ID wajib diisi UUID valid.' });
+      return;
+    }
+    const fiscalYear = Number(req.query.fiscalYear ?? 2026);
+    const pph24 = Number(req.query.pph24 ?? 0);
+    const pph25 = Number(req.query.pph25 ?? 0);
+    const taxRegimeRaw = req.query.taxRegime as string | undefined;
+    const taxRegimeOverride: TaxRegime | undefined =
+      taxRegimeRaw === 'UMKM_FINAL_05' || taxRegimeRaw === 'PPH_BADAN_UMUM' ? taxRegimeRaw : undefined;
+    const dbUser = await getOrCreateUser(req.user!.uid, req.user!.email ?? '', req.user!.name ?? '');
+    const data = await getCompanyReports(companyId, dbUser.id, {
+      fiscalYear,
+      foreignTaxCreditPph24: Number.isFinite(pph24) && pph24 >= 0 ? pph24 : 0,
+      installmentPph25Paid: Number.isFinite(pph25) && pph25 >= 0 ? pph25 : 0,
+      taxRegimeOverride,
+    });
+    res.json(data.fiscalReconciliation);
+  } catch (error) {
+    handleRouteError(res, error, 'Gagal menghitung rekonsiliasi fiskal.');
+  }
+});
+
+app.get('/api/v1/export/coretax-csv', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const companyId = getCompanyIdHeader(req);
+    if (!companyId) {
+      res.status(400).json({ error: 'Header X-Company-ID wajib diisi UUID valid.' });
+      return;
+    }
+    const fiscalYear = Number(req.query.fiscalYear ?? 2026);
+    const dbUser = await getOrCreateUser(req.user!.uid, req.user!.email ?? '', req.user!.name ?? '');
+    const data = await getCompanyReports(companyId, dbUser.id, { fiscalYear });
+    const csv = buildCoretaxCsv(data.fiscalReconciliation, data.company.name);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="Kertas_Kerja_Coretax_${fiscalYear}.csv"`,
+    );
+    res.send(csv);
+  } catch (error) {
+    handleRouteError(res, error, 'Gagal mengekspor kertas kerja Coretax.');
+  }
+});
+
+// V-Equity & Dividend Splitter
+app.post('/api/v1/closing/distribute-profit', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const companyId = getCompanyIdHeader(req);
+    if (!companyId) {
+      res.status(400).json({ error: 'Header X-Company-ID wajib diisi UUID valid.' });
+      return;
+    }
+    const payload = closingSchema.parse(req.body);
+    const dbUser = await getOrCreateUser(req.user!.uid, req.user!.email ?? '', req.user!.name ?? '');
+    const result = await executeProfitDistribution(companyId, dbUser.id, payload);
+    res.status(201).json(result);
+  } catch (error) {
+    handleRouteError(res, error, 'Gagal menjalankan tutup buku & distribusi dividen.');
+  }
+});

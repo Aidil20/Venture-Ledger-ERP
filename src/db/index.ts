@@ -8,12 +8,25 @@ declare global {
 
 export const createPool = () => {
   if (!global._postgresPool) {
+    const host = process.env['SQL_HOST'] ?? '';
+    const isUnixSocket = host.startsWith('/');
+    const portEnv = process.env['SQL_PORT'];
+    const sslMode = process.env['SQL_SSL'];
+    const useSsl =
+      !isUnixSocket &&
+      host.length > 0 &&
+      host !== 'localhost' &&
+      host !== '127.0.0.1' &&
+      sslMode !== 'false';
+
     global._postgresPool = new Pool({
-      host: process.env['SQL_HOST'],
+      host: host || undefined,
+      port: !isUnixSocket && portEnv ? Number(portEnv) : undefined,
       user: process.env['SQL_USER'],
       password: process.env['SQL_PASSWORD'],
       database: process.env['SQL_DB_NAME'],
-      max: 10,
+      ssl: useSsl || sslMode === 'true' ? { rejectUnauthorized: true } : false,
+      max: process.env['VERCEL'] ? 3 : 10,
       connectionTimeoutMillis: 15000,
     });
 
