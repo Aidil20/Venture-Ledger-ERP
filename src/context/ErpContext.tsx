@@ -1,0 +1,1122 @@
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
+import { auth, authFetch, logOut, signInWithGoogle } from '../lib/firebase';
+import {
+  assertBalancedJournal,
+  buildAccountActivityMap,
+  buildCoaTemplate,
+  buildCoretaxCsv,
+  buildPurchaseJournalLines,
+  buildSaleJournalLines,
+  computeFifoConsumption,
+  computeVEquityDistribution,
+  createDemoWorkspace,
+  generateBalanceSheet,
+  generateIncomeStatement,
+  getSettlementAccount,
+  round2,
+  roundRupiah,
+  runVTaxFiscalReconciliation,
+} from '../shared/erp-engine';
+import type {
+  AccountingStandard,
+  BalanceSheetReport,
+  ChartOfAccount,
+  ClosingHistoryRecord,
+  CompanyOwner,
+  CompanyProfile,
+  EntityType,
+  FiscalReconciliationResult,
+  IncomeStatementReport,
+  InventoryBatch,
+  InventoryItem,
+  JournalEntry,
+  OwnerTaxType,
+  PaymentMethod,
+  TaxRegime,
+} from '../shared/erp-types';
+
+export type NavSection =
+  | 'dashboard'
+  | 'sales'
+  | 'purchases'
+  | 'expenses'
+  | 'journals'
+  | 'reports'
+  | 'tax'
+  | 'equity'
+  | 'settings';
+
+export interface SetupCompanyPayload {
+  name: string;
+  entityType: EntityType;
+  accountingStandard: AccountingStandard;
+  taxRegime: TaxRegime;
+  npwp?: string;
+  address?: string;
+  openingCash: number;
+  openingBank: number;
+  seedSampleItems: boolean;
+  owners: Array<{
+    ownerName: string;
+    ownerTaxType: OwnerTaxType;
+    role: string;
+    profitSharePercentage: number;
+    capitalContribution: number;
+  }>;
+}
+
+export interface CreateSalePayload {
+  invoiceNo: string;
+  entryDate: string;
+  paymentMethod: PaymentMethod;
+  description?: string;
+  items: Array<{ sku: string; qty: number; unitPrice: number }>;
+}
+
+export interface CreatePurchasePayload {
+  itemId: string;
+  entryDate: string;
+  referenceNo: string;
+  qty: number;
+  unitCost: number;
+  paymentMethod: PaymentMethod;
+  description?: string;
+}
+
+export interface CreateExpensePayload {
+  entryDate: string;
+  referenceNo: string;
+  accountCode: string;
+  amount: number;
+  paymentMethod: PaymentMethod;
+  description: string;
+}
+
+export interface CreateItemPayload {
+  sku: string;
+  name: string;
+  unit: string;
+  defaultSellingPrice: number;
+  reorderPoint: number;
+}
+
+interface ToastMessage {
+  id: string;
+  type: 'success' | 'error' | 'info';
+  text: string;
+}
+
+const DEMO_STORAGE_KEY = 'ventureledger_erp_demo_v1';
+
+interface DemoStoreShape {
+  activeCompanyId: string;
+  companies: CompanyProfile[];
+  accountsByCompany: Record<string, ChartOfAccount[]>;
+  ownersByCompany: Record<string, CompanyOwner[]>;
+  itemsByCompany: Record<string, InventoryItem[]>;
+  batchesByCompany: Record<string, InventoryBatch[]>;
+  journalsByCompany: Record<string, JournalEntry[]>;
+  closingByCompany: Record<string, ClosingHistoryRecord[]>;
+}
+
+function loadDemoStore(): DemoStoreShape {
+  try {
+    const raw = localStorage.getItem(DEMO_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as DemoStoreShape;
+      if (parsed?.companies?.length > 0 && parsed.activeCompanyId) {
+        return parsed;
+      }
+    }
+  } catch {
+    // ignore corrupt localStorage
+  }
+  const seed = createDemoWorkspace();
+  return {
+    activeCompanyId: seed.company.id,
+    companies: [seed.company],
+    accountsByCompany: { [seed.company.id]: seed.accounts },
+    ownersByCompany: { [seed.company.id]: seed.owners },
+    itemsByCompany: { [seed.company.id]: seed.items },
+    batchesByCompany: { [seed.company.id]: seed.batches },
+    journalsByCompany: { [seed.company.id]: seed.journals },
+    closingByCompany: { [seed.company.id]: seed.closingHistory },
+  };
+}
+
+interface ErpContextValue {
+  mode: 'landing' | 'demo' | 'auth';
+  authReady: boolean;
+  user: User | null;
+  loading: boolean;
+  error: string | null;
+  activeNav: NavSection;
+  setActiveNav: (nav: NavSection) => void;
+  fiscalYear: number;
+  setFiscalYear: (year: number) => void;
+  standardOverride: AccountingStandard | null;
+  setStandardOverride: (std: AccountingStandard) => void;
+  taxRegimeOverride: TaxRegime | null;
+  setTaxRegimeOverride: (regime: TaxRegime) => void;
+  pph24Credit: number;
+  setPph24Credit: (val: number) => void;
+  pph25Paid: number;
+  setPph25Paid: (val: number) => void;
+
+  companies: CompanyProfile[];
+  activeCompany: CompanyProfile | null;
+  switchCompany: (companyId: string) => void;
+  accounts: ChartOfAccount[];
+  owners: CompanyOwner[];
+  items: InventoryItem[];
+  batches: InventoryBatch[];
+  journals: JournalEntry[];
+  closingHistory: ClosingHistoryRecord[];
+
+  incomeStatement: IncomeStatementReport | null;
+  balanceSheet: BalanceSheetReport | null;
+  fiscalReconciliation: FiscalReconciliationResult | null;
+  inventoryValueFifo: number;
+
+  toasts: ToastMessage[];
+  dismissToast: (id: string) => void;
+  notify: (type: ToastMessage['type'], text: string) => void;
+
+  enterDemoMode: () => void;
+  handleSignIn: () => Promise<void>;
+  handleSignOut: () => Promise<void>;
+  refreshWorkspace: () => Promise<void>;
+  resetDemoData: () => void;
+
+  createCompany: (payload: SetupCompanyPayload) => Promise<void>;
+  updateCompany: (patch: Partial<Pick<CompanyProfile, 'name' | 'entityType' | 'accountingStandard' | 'taxRegime' | 'npwp' | 'address'>>) => Promise<void>;
+  saveOwners: (owners: Omit<CompanyOwner, 'id' | 'companyId'>[]) => Promise<void>;
+  addInventoryItem: (payload: CreateItemPayload) => Promise<void>;
+  submitPurchase: (payload: CreatePurchasePayload) => Promise<void>;
+  submitSale: (payload: CreateSalePayload) => Promise<void>;
+  submitExpense: (payload: CreateExpensePayload) => Promise<void>;
+  submitProfitClosing: (params: {
+    retainedEarningsPct: number;
+    reinvestDividendInId: boolean;
+  }) => Promise<void>;
+  exportCoretaxCsv: () => void;
+}
+
+const ErpContext = createContext<ErpContextValue | null>(null);
+
+export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [demoActive, setDemoActive] = useState<boolean>(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('autostart') === '1') return true;
+    return localStorage.getItem('ventureledger_mode') === 'demo';
+  });
+
+  const [demoStore, setDemoStore] = useState<DemoStoreShape>(() => loadDemoStore());
+  const [cloudCompanies, setCloudCompanies] = useState<CompanyProfile[]>([]);
+  const [cloudActiveId, setCloudActiveId] = useState<string>('');
+  const [cloudAccounts, setCloudAccounts] = useState<ChartOfAccount[]>([]);
+  const [cloudOwners, setCloudOwners] = useState<CompanyOwner[]>([]);
+  const [cloudItems, setCloudItems] = useState<InventoryItem[]>([]);
+  const [cloudBatches, setCloudBatches] = useState<InventoryBatch[]>([]);
+  const [cloudJournals, setCloudJournals] = useState<JournalEntry[]>([]);
+  const [cloudClosingHistory, setCloudClosingHistory] = useState<ClosingHistoryRecord[]>([]);
+
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [activeNav, setActiveNav] = useState<NavSection>('dashboard');
+  const [fiscalYear, setFiscalYear] = useState(2026);
+  const [standardOverride, setStandardOverrideState] = useState<AccountingStandard | null>(null);
+  const [taxRegimeOverride, setTaxRegimeOverrideState] = useState<TaxRegime | null>(null);
+  const [pph24Credit, setPph24Credit] = useState(0);
+  const [pph25Paid, setPph25Paid] = useState(0);
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  const mode: 'landing' | 'demo' | 'auth' = user ? 'auth' : demoActive ? 'demo' : 'landing';
+
+  const notify = useCallback((type: ToastMessage['type'], text: string) => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setToasts((prev) => [...prev, { id, type, text }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4500);
+  }, []);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  // Persist demo store
+  useEffect(() => {
+    if (demoActive) {
+      try {
+        localStorage.setItem(DEMO_STORAGE_KEY, JSON.stringify(demoStore));
+      } catch {
+        // ignore storage quota errors
+      }
+    }
+  }, [demoStore, demoActive]);
+
+  // Listen to Firebase Auth state
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (firebaseUser) => {
+      setUser(firebaseUser);
+      setAuthReady(true);
+      if (firebaseUser) {
+        setDemoActive(false);
+        localStorage.setItem('ventureledger_mode', 'auth');
+      }
+    });
+    return unsub;
+  }, []);
+
+  const loadCloudWorkspace = useCallback(
+    async (companyId: string) => {
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await authFetch(
+          `/api/v1/workspace?fiscalYear=${fiscalYear}&pph24=${pph24Credit}&pph25=${pph25Paid}`,
+          { headers: { 'X-Company-ID': companyId } },
+        );
+        const body = await res.json();
+        if (!res.ok) {
+          throw new Error(body.error || 'Gagal memuat data perusahaan.');
+        }
+        setCloudAccounts(body.accounts ?? []);
+        setCloudOwners(body.owners ?? []);
+        setCloudItems(body.items ?? []);
+        setCloudBatches(body.batches ?? []);
+        setCloudJournals(body.journals ?? []);
+        setCloudClosingHistory(body.closingHistory ?? []);
+        setCloudCompanies((prev) =>
+          prev.map((c) => (c.id === companyId ? body.company : c)),
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Gagal memuat data cloud.';
+        setError(msg);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [fiscalYear, pph24Credit, pph25Paid],
+  );
+
+  const bootstrapAuthUser = useCallback(async () => {
+    if (!user) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await authFetch('/api/v1/auth/me');
+      const body = await res.json();
+      if (!res.ok) {
+        throw new Error(body.error || 'Gagal memuat akun.');
+      }
+      const list = (body.companies ?? []) as CompanyProfile[];
+      setCloudCompanies(list);
+      if (list.length > 0) {
+        const chosen = list.find((c) => c.id === cloudActiveId)?.id ?? list[0].id;
+        setCloudActiveId(chosen);
+      } else {
+        setCloudActiveId('');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal menghubungkan ke server.';
+      setError(msg);
+    } finally {
+      setLoading(false);
+    }
+  }, [user, cloudActiveId]);
+
+  useEffect(() => {
+    if (user) {
+      void bootstrapAuthUser();
+    }
+  }, [user]);
+
+  useEffect(() => {
+    if (user && cloudActiveId) {
+      void loadCloudWorkspace(cloudActiveId);
+    }
+  }, [user, cloudActiveId, loadCloudWorkspace]);
+
+  const companies = mode === 'demo' ? demoStore.companies : cloudCompanies;
+  const activeCompanyId = mode === 'demo' ? demoStore.activeCompanyId : cloudActiveId;
+  const activeCompany = useMemo(
+    () => companies.find((c) => c.id === activeCompanyId) ?? companies[0] ?? null,
+    [companies, activeCompanyId],
+  );
+
+  const accounts = useMemo(
+    () =>
+      mode === 'demo' && activeCompany
+        ? demoStore.accountsByCompany[activeCompany.id] ?? []
+        : cloudAccounts,
+    [mode, activeCompany, demoStore.accountsByCompany, cloudAccounts],
+  );
+
+  const owners = useMemo(
+    () =>
+      mode === 'demo' && activeCompany
+        ? demoStore.ownersByCompany[activeCompany.id] ?? []
+        : cloudOwners,
+    [mode, activeCompany, demoStore.ownersByCompany, cloudOwners],
+  );
+
+  const items = useMemo(
+    () =>
+      mode === 'demo' && activeCompany
+        ? demoStore.itemsByCompany[activeCompany.id] ?? []
+        : cloudItems,
+    [mode, activeCompany, demoStore.itemsByCompany, cloudItems],
+  );
+
+  const batches = useMemo(
+    () =>
+      mode === 'demo' && activeCompany
+        ? demoStore.batchesByCompany[activeCompany.id] ?? []
+        : cloudBatches,
+    [mode, activeCompany, demoStore.batchesByCompany, cloudBatches],
+  );
+
+  const journals = useMemo(
+    () =>
+      mode === 'demo' && activeCompany
+        ? demoStore.journalsByCompany[activeCompany.id] ?? []
+        : cloudJournals,
+    [mode, activeCompany, demoStore.journalsByCompany, cloudJournals],
+  );
+
+  const closingHistory = useMemo(
+    () =>
+      mode === 'demo' && activeCompany
+        ? demoStore.closingByCompany[activeCompany.id] ?? []
+        : cloudClosingHistory,
+    [mode, activeCompany, demoStore.closingByCompany, cloudClosingHistory],
+  );
+
+  const effectiveStandard: AccountingStandard =
+    standardOverride ?? activeCompany?.accountingStandard ?? 'SAK_EP';
+  const effectiveTaxRegime: TaxRegime =
+    taxRegimeOverride ?? activeCompany?.taxRegime ?? 'PPH_BADAN_UMUM';
+
+  const incomeStatement = useMemo(() => {
+    if (!activeCompany || accounts.length === 0) return null;
+    return generateIncomeStatement(
+      accounts,
+      journals,
+      effectiveStandard,
+      `${fiscalYear}-01-01`,
+      `${fiscalYear}-12-31`,
+    );
+  }, [activeCompany, accounts, journals, effectiveStandard, fiscalYear]);
+
+  const balanceSheet = useMemo(() => {
+    if (!activeCompany || accounts.length === 0) return null;
+    return generateBalanceSheet(
+      accounts,
+      journals,
+      effectiveStandard,
+      `${fiscalYear}-01-01`,
+      `${fiscalYear}-12-31`,
+    );
+  }, [activeCompany, accounts, journals, effectiveStandard, fiscalYear]);
+
+  const fiscalReconciliation = useMemo(() => {
+    if (!activeCompany || accounts.length === 0) return null;
+    const activity = buildAccountActivityMap(
+      accounts,
+      journals,
+      `${fiscalYear}-01-01`,
+      `${fiscalYear}-12-31`,
+    );
+    const taxAccounts = accounts
+      .filter((a) => a.category === 'REVENUE' || a.category === 'COGS' || a.category === 'EXPENSE')
+      .map((a) => ({
+        code: a.code,
+        name: a.name,
+        category: a.category,
+        commercialAmount: round2(activity.get(a.code) ?? 0),
+        fiscalRuleCode: a.fiscalRuleCode,
+      }));
+    return runVTaxFiscalReconciliation({
+      fiscalYear,
+      accounts: taxAccounts,
+      taxRegime: effectiveTaxRegime,
+      foreignTaxCreditPph24: pph24Credit,
+      installmentPph25Paid: pph25Paid,
+    });
+  }, [activeCompany, accounts, journals, fiscalYear, effectiveTaxRegime, pph24Credit, pph25Paid]);
+
+  const inventoryValueFifo = useMemo(
+    () => roundRupiah(batches.reduce((s, b) => s + b.qtyRemaining * b.unitCost, 0)),
+    [batches],
+  );
+
+  const enterDemoMode = useCallback(() => {
+    setDemoActive(true);
+    localStorage.setItem('ventureledger_mode', 'demo');
+    setActiveNav('dashboard');
+  }, []);
+
+  const handleSignIn = useCallback(async () => {
+    try {
+      await signInWithGoogle();
+      notify('success', 'Berhasil masuk ke akun Google Anda.');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal masuk dengan Google.';
+      notify('error', msg);
+    }
+  }, [notify]);
+
+  const handleSignOut = useCallback(async () => {
+    if (user) {
+      await logOut();
+      setCloudCompanies([]);
+      setCloudActiveId('');
+    }
+    setDemoActive(false);
+    localStorage.removeItem('ventureledger_mode');
+    setStandardOverrideState(null);
+    setTaxRegimeOverrideState(null);
+    notify('info', 'Anda telah keluar dari ruang kerja.');
+  }, [user, notify]);
+
+  const switchCompany = useCallback(
+    (companyId: string) => {
+      setStandardOverrideState(null);
+      setTaxRegimeOverrideState(null);
+      if (mode === 'demo') {
+        setDemoStore((prev) => ({ ...prev, activeCompanyId: companyId }));
+      } else {
+        setCloudActiveId(companyId);
+      }
+    },
+    [mode],
+  );
+
+  const refreshWorkspace = useCallback(async () => {
+    if (mode === 'auth' && activeCompany) {
+      await loadCloudWorkspace(activeCompany.id);
+    }
+  }, [mode, activeCompany, loadCloudWorkspace]);
+
+  const resetDemoData = useCallback(() => {
+    const seed = createDemoWorkspace();
+    const fresh: DemoStoreShape = {
+      activeCompanyId: seed.company.id,
+      companies: [seed.company],
+      accountsByCompany: { [seed.company.id]: seed.accounts },
+      ownersByCompany: { [seed.company.id]: seed.owners },
+      itemsByCompany: { [seed.company.id]: seed.items },
+      batchesByCompany: { [seed.company.id]: seed.batches },
+      journalsByCompany: { [seed.company.id]: seed.journals },
+      closingByCompany: { [seed.company.id]: seed.closingHistory },
+    };
+    setDemoStore(fresh);
+    setPph24Credit(0);
+    setPph25Paid(0);
+    setStandardOverrideState(null);
+    setTaxRegimeOverrideState(null);
+    notify('info', 'Data simulasi demo dikembalikan ke kondisi awal.');
+  }, [notify]);
+
+  const setStandardOverride = useCallback(
+    (std: AccountingStandard) => {
+      setStandardOverrideState(std);
+      if (activeCompany) {
+        if (mode === 'demo') {
+          setDemoStore((prev) => ({
+            ...prev,
+            companies: prev.companies.map((c) =>
+              c.id === activeCompany.id ? { ...c, accountingStandard: std } : c,
+            ),
+          }));
+        } else {
+          void authFetch(`/api/v1/companies/${activeCompany.id}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ accountingStandard: std }),
+          }).then(() => {
+            setCloudCompanies((prev) =>
+              prev.map((c) => (c.id === activeCompany.id ? { ...c, accountingStandard: std } : c)),
+            );
+          });
+        }
+      }
+    },
+    [activeCompany, mode],
+  );
+
+  const setTaxRegimeOverride = useCallback(
+    (regime: TaxRegime) => {
+      setTaxRegimeOverrideState(regime);
+      if (activeCompany) {
+        if (mode === 'demo') {
+          setDemoStore((prev) => ({
+            ...prev,
+            companies: prev.companies.map((c) =>
+              c.id === activeCompany.id ? { ...c, taxRegime: regime } : c,
+            ),
+          }));
+        } else {
+          void authFetch(`/api/v1/companies/${activeCompany.id}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ taxRegime: regime }),
+          }).then(() => {
+            setCloudCompanies((prev) =>
+              prev.map((c) => (c.id === activeCompany.id ? { ...c, taxRegime: regime } : c)),
+            );
+          });
+        }
+      }
+    },
+    [activeCompany, mode],
+  );
+
+  const createCompany = useCallback(
+    async (payload: SetupCompanyPayload) => {
+      if (mode === 'demo') {
+        const companyId = `demo-co-${Date.now()}`;
+        const newCo: CompanyProfile = {
+          id: companyId,
+          name: payload.name.trim(),
+          entityType: payload.entityType,
+          accountingStandard: payload.accountingStandard,
+          inventoryMethod: 'FIFO',
+          taxRegime: payload.taxRegime,
+          npwp: payload.npwp ?? '',
+          address: payload.address ?? '',
+          fiscalYearStartMonth: 1,
+        };
+        const coa = buildCoaTemplate(payload.entityType).map((tpl, i) => ({
+          id: `${companyId}-acc-${i}`,
+          companyId,
+          ...tpl,
+        }));
+        const newOwners: CompanyOwner[] = payload.owners.map((o, i) => ({
+          id: `${companyId}-own-${i}`,
+          companyId,
+          ...o,
+        }));
+        const newJournals: JournalEntry[] = [];
+        const totalOpen = round2((payload.openingCash || 0) + (payload.openingBank || 0));
+        if (totalOpen > 0) {
+          const lines = [];
+          if (payload.openingCash > 0) {
+            lines.push({ id: `${companyId}-l1`, accountCode: '1101', accountName: 'Kas Operasional', debit: payload.openingCash, credit: 0 });
+          }
+          if (payload.openingBank > 0) {
+            lines.push({ id: `${companyId}-l2`, accountCode: '1102', accountName: 'Bank Operasional', debit: payload.openingBank, credit: 0 });
+          }
+          lines.push({ id: `${companyId}-l3`, accountCode: '3101', accountName: coa.find((a) => a.code === '3101')?.name ?? 'Modal Disetor', debit: 0, credit: totalOpen });
+          newJournals.push({
+            id: `${companyId}-jrn-open`,
+            companyId,
+            entryDate: new Date().toISOString().slice(0, 10),
+            referenceType: 'OPENING',
+            referenceNo: `OPN-${fiscalYear}-001`,
+            description: 'Saldo awal kas & bank operasional',
+            lines,
+          });
+        }
+        const newItems: InventoryItem[] = payload.seedSampleItems
+          ? [
+              { id: `${companyId}-i1`, companyId, sku: 'SKU-001', name: 'Produk Unggulan Utama', unit: 'Pcs', defaultSellingPrice: 140000, reorderPoint: 20 },
+              { id: `${companyId}-i2`, companyId, sku: 'SKU-002', name: 'Paket Bundling Grosir', unit: 'Box', defaultSellingPrice: 320000, reorderPoint: 10 },
+            ]
+          : [];
+
+        setDemoStore((prev) => ({
+          activeCompanyId: companyId,
+          companies: [...prev.companies, newCo],
+          accountsByCompany: { ...prev.accountsByCompany, [companyId]: coa },
+          ownersByCompany: { ...prev.ownersByCompany, [companyId]: newOwners },
+          itemsByCompany: { ...prev.itemsByCompany, [companyId]: newItems },
+          batchesByCompany: { ...prev.batchesByCompany, [companyId]: [] },
+          journalsByCompany: { ...prev.journalsByCompany, [companyId]: newJournals },
+          closingByCompany: { ...prev.closingByCompany, [companyId]: [] },
+        }));
+        notify('success', `Entitas "${newCo.name}" berhasil didaftarkan.`);
+        return;
+      }
+
+      const res = await authFetch('/api/v1/companies/setup', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      const body = await res.json();
+      if (!res.ok) throw new Error(body.error || 'Gagal membuat entitas baru.');
+      const created = body.company as CompanyProfile;
+      setCloudCompanies((prev) => [...prev, created]);
+      setCloudActiveId(created.id);
+      notify('success', `Entitas "${created.name}" tersimpan di PostgreSQL Cloud SQL.`);
+    },
+    [mode, fiscalYear, notify],
+  );
+
+  const updateCompany = useCallback(
+    async (patch: Partial<Pick<CompanyProfile, 'name' | 'entityType' | 'accountingStandard' | 'taxRegime' | 'npwp' | 'address'>>) => {
+      if (!activeCompany) return;
+      if (mode === 'demo') {
+        setDemoStore((prev) => ({
+          ...prev,
+          companies: prev.companies.map((c) =>
+            c.id === activeCompany.id ? { ...c, ...patch } : c,
+          ),
+        }));
+        if (patch.accountingStandard) setStandardOverrideState(patch.accountingStandard);
+        if (patch.taxRegime) setTaxRegimeOverrideState(patch.taxRegime);
+        notify('success', 'Profil & pengaturan entitas berhasil diperbarui.');
+        return;
+      }
+      const res = await authFetch(`/api/v1/companies/${activeCompany.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      });
+      const body = await res.json();
+      if (!res.ok) throw new Error(body.error || 'Gagal memperbarui entitas.');
+      setCloudCompanies((prev) =>
+        prev.map((c) => (c.id === activeCompany.id ? body.company : c)),
+      );
+      if (patch.accountingStandard) setStandardOverrideState(patch.accountingStandard);
+      if (patch.taxRegime) setTaxRegimeOverrideState(patch.taxRegime);
+      notify('success', 'Pengaturan entitas tersimpan.');
+    },
+    [activeCompany, mode, notify],
+  );
+
+  const saveOwners = useCallback(
+    async (newOwners: Omit<CompanyOwner, 'id' | 'companyId'>[]) => {
+      if (!activeCompany) return;
+      const totalPct = round2(newOwners.reduce((s, o) => s + o.profitSharePercentage, 0));
+      if (Math.abs(totalPct - 100) > 0.05) {
+        throw new Error(`Total porsi bagi hasil pemilik harus 100% (saat ini ${totalPct}%).`);
+      }
+      if (mode === 'demo') {
+        const mapped = newOwners.map((o, idx) => ({
+          id: `demo-owner-${Date.now()}-${idx}`,
+          companyId: activeCompany.id,
+          ...o,
+        }));
+        setDemoStore((prev) => ({
+          ...prev,
+          ownersByCompany: { ...prev.ownersByCompany, [activeCompany.id]: mapped },
+        }));
+        notify('success', 'Komposisi pemilik / sekutu berhasil disimpan.');
+        return;
+      }
+      const res = await authFetch(`/api/v1/companies/${activeCompany.id}/owners`, {
+        method: 'PUT',
+        body: JSON.stringify({ owners: newOwners }),
+      });
+      const body = await res.json();
+      if (!res.ok) throw new Error(body.error || 'Gagal menyimpan pemilik.');
+      setCloudOwners(body.owners);
+      notify('success', 'Komposisi pemilik / sekutu tersimpan ke database.');
+    },
+    [activeCompany, mode, notify],
+  );
+
+  const addInventoryItem = useCallback(
+    async (payload: CreateItemPayload) => {
+      if (!activeCompany) return;
+      if (mode === 'demo') {
+        const sku = payload.sku.trim().toUpperCase();
+        if (items.some((i) => i.sku === sku)) {
+          throw new Error(`SKU ${sku} sudah terdaftar.`);
+        }
+        const newItem: InventoryItem = {
+          id: `demo-item-${Date.now()}`,
+          companyId: activeCompany.id,
+          sku,
+          name: payload.name.trim(),
+          unit: payload.unit.trim() || 'Pcs',
+          defaultSellingPrice: payload.defaultSellingPrice,
+          reorderPoint: payload.reorderPoint,
+        };
+        setDemoStore((prev) => ({
+          ...prev,
+          itemsByCompany: {
+            ...prev.itemsByCompany,
+            [activeCompany.id]: [...(prev.itemsByCompany[activeCompany.id] ?? []), newItem],
+          },
+        }));
+        notify('success', `SKU ${sku} — ${newItem.name} ditambahkan.`);
+        return;
+      }
+      const res = await authFetch('/api/v1/inventory/items', {
+        method: 'POST',
+        headers: { 'X-Company-ID': activeCompany.id },
+        body: JSON.stringify(payload),
+      });
+      const body = await res.json();
+      if (!res.ok) throw new Error(body.error || 'Gagal menambahkan SKU.');
+      await loadCloudWorkspace(activeCompany.id);
+      notify('success', `SKU ${payload.sku.toUpperCase()} ditambahkan.`);
+    },
+    [activeCompany, mode, items, loadCloudWorkspace, notify],
+  );
+
+  const submitPurchase = useCallback(
+    async (payload: CreatePurchasePayload) => {
+      if (!activeCompany) return;
+      if (mode === 'demo') {
+        const item = items.find((i) => i.id === payload.itemId);
+        if (!item) throw new Error('Barang tidak ditemukan.');
+        const totalCost = round2(payload.qty * payload.unitCost);
+        const batch: InventoryBatch = {
+          id: `demo-batch-${Date.now()}`,
+          companyId: activeCompany.id,
+          itemId: item.id,
+          batchCode: `BCH-${item.sku.slice(-3)}-${Date.now().toString().slice(-4)}`,
+          receivedDate: payload.entryDate,
+          qtyReceived: payload.qty,
+          qtyRemaining: payload.qty,
+          unitCost: payload.unitCost,
+          referenceNo: payload.referenceNo,
+        };
+        const rawLines = buildPurchaseJournalLines(totalCost, payload.paymentMethod);
+        const entry: JournalEntry = {
+          id: `demo-jrn-${Date.now()}`,
+          companyId: activeCompany.id,
+          entryDate: payload.entryDate,
+          referenceType: 'PURCHASE',
+          referenceNo: payload.referenceNo,
+          description:
+            payload.description?.trim() ||
+            `Pembelian stok ${item.name} (${payload.qty} ${item.unit} @ Rp ${Math.round(payload.unitCost).toLocaleString('id-ID')})`,
+          lines: rawLines.map((l, idx) => ({ id: `dl-${Date.now()}-${idx}`, ...l })),
+        };
+        setDemoStore((prev) => ({
+          ...prev,
+          batchesByCompany: {
+            ...prev.batchesByCompany,
+            [activeCompany.id]: [...(prev.batchesByCompany[activeCompany.id] ?? []), batch],
+          },
+          journalsByCompany: {
+            ...prev.journalsByCompany,
+            [activeCompany.id]: [entry, ...(prev.journalsByCompany[activeCompany.id] ?? [])],
+          },
+        }));
+        notify('success', `Pembelian ${payload.referenceNo} berhasil diposting. Layer FIFO & jurnal diperbarui.`);
+        return;
+      }
+
+      const res = await authFetch('/api/v1/inventory/purchases', {
+        method: 'POST',
+        headers: { 'X-Company-ID': activeCompany.id },
+        body: JSON.stringify(payload),
+      });
+      const body = await res.json();
+      if (!res.ok) throw new Error(body.error || 'Gagal mencatat pembelian.');
+      await loadCloudWorkspace(activeCompany.id);
+      notify('success', `Pembelian ${payload.referenceNo} & jurnal FIFO berhasil diposting.`);
+    },
+    [activeCompany, mode, items, loadCloudWorkspace, notify],
+  );
+
+  const submitSale = useCallback(
+    async (payload: CreateSalePayload) => {
+      if (!activeCompany) return;
+      if (mode === 'demo') {
+        let totalRev = 0;
+        let totalCogs = 0;
+        const workingBatches = batches.map((b) => ({ ...b }));
+        const names: string[] = [];
+
+        for (const reqItem of payload.items) {
+          const item = items.find((i) => i.sku.toUpperCase() === reqItem.sku.toUpperCase());
+          if (!item) throw new Error(`SKU ${reqItem.sku} tidak ditemukan.`);
+          const itemBatches = workingBatches.filter((b) => b.itemId === item.id);
+          const fifo = computeFifoConsumption(itemBatches, reqItem.qty);
+          for (const upd of fifo.updatedBatches) {
+            const target = workingBatches.find((b) => b.id === upd.id);
+            if (target) target.qtyRemaining = upd.qtyRemaining;
+          }
+          totalRev += round2(reqItem.qty * reqItem.unitPrice);
+          totalCogs += fifo.totalCogs;
+          names.push(`${item.name} (${reqItem.qty} ${item.unit})`);
+        }
+
+        const rawLines = buildSaleJournalLines(totalRev, totalCogs, payload.paymentMethod);
+        const entry: JournalEntry = {
+          id: `demo-jrn-${Date.now()}`,
+          companyId: activeCompany.id,
+          entryDate: payload.entryDate,
+          referenceType: 'SALE',
+          referenceNo: payload.invoiceNo,
+          description: payload.description?.trim() || `Penjualan stok ${names.join(', ')}`,
+          lines: rawLines.map((l, idx) => ({ id: `dl-${Date.now()}-${idx}`, ...l })),
+        };
+        setDemoStore((prev) => ({
+          ...prev,
+          batchesByCompany: { ...prev.batchesByCompany, [activeCompany.id]: workingBatches },
+          journalsByCompany: {
+            ...prev.journalsByCompany,
+            [activeCompany.id]: [entry, ...(prev.journalsByCompany[activeCompany.id] ?? [])],
+          },
+        }));
+        notify(
+          'success',
+          `Penjualan ${payload.invoiceNo} diposting. 4 baris jurnal & HPP FIFO Rp ${Math.round(totalCogs).toLocaleString('id-ID')} otomatis tercatat.`,
+        );
+        return;
+      }
+
+      const res = await authFetch('/api/v1/inventory/sales', {
+        method: 'POST',
+        headers: { 'X-Company-ID': activeCompany.id },
+        body: JSON.stringify(payload),
+      });
+      const body = await res.json();
+      if (!res.ok) throw new Error(body.error || 'Gagal mencatat penjualan.');
+      await loadCloudWorkspace(activeCompany.id);
+      notify('success', body.message || 'Penjualan & HPP FIFO berhasil diposting.');
+    },
+    [activeCompany, mode, batches, items, loadCloudWorkspace, notify],
+  );
+
+  const submitExpense = useCallback(
+    async (payload: CreateExpensePayload) => {
+      if (!activeCompany) return;
+      if (mode === 'demo') {
+        const target = accounts.find((a) => a.code === payload.accountCode);
+        if (!target) throw new Error(`Kode akun ${payload.accountCode} tidak ditemukan.`);
+        const isRev = target.category === 'REVENUE';
+        const settlement = getSettlementAccount(payload.paymentMethod, isRev ? 'SALE' : 'EXPENSE');
+        const amount = round2(payload.amount);
+        const rawLines = isRev
+          ? [
+              { accountCode: settlement.code, accountName: settlement.name, debit: amount, credit: 0 },
+              { accountCode: target.code, accountName: target.name, debit: 0, credit: amount },
+            ]
+          : [
+              { accountCode: target.code, accountName: target.name, debit: amount, credit: 0 },
+              { accountCode: settlement.code, accountName: settlement.name, debit: 0, credit: amount },
+            ];
+        assertBalancedJournal(rawLines);
+        const entry: JournalEntry = {
+          id: `demo-jrn-${Date.now()}`,
+          companyId: activeCompany.id,
+          entryDate: payload.entryDate,
+          referenceType: isRev ? 'OTHER_INCOME' : 'EXPENSE',
+          referenceNo: payload.referenceNo,
+          description: payload.description,
+          lines: rawLines.map((l, idx) => ({ id: `dl-${Date.now()}-${idx}`, ...l })),
+        };
+        setDemoStore((prev) => ({
+          ...prev,
+          journalsByCompany: {
+            ...prev.journalsByCompany,
+            [activeCompany.id]: [entry, ...(prev.journalsByCompany[activeCompany.id] ?? [])],
+          },
+        }));
+        notify('success', `Jurnal ${payload.referenceNo} berhasil diposting dengan tag pajak otomatis.`);
+        return;
+      }
+
+      const res = await authFetch('/api/v1/journals/expenses', {
+        method: 'POST',
+        headers: { 'X-Company-ID': activeCompany.id },
+        body: JSON.stringify(payload),
+      });
+      const body = await res.json();
+      if (!res.ok) throw new Error(body.error || 'Gagal mencatat transaksi.');
+      await loadCloudWorkspace(activeCompany.id);
+      notify('success', `Transaksi ${payload.referenceNo} berhasil diposting ke Buku Besar.`);
+    },
+    [activeCompany, mode, accounts, loadCloudWorkspace, notify],
+  );
+
+  const submitProfitClosing = useCallback(
+    async (params: { retainedEarningsPct: number; reinvestDividendInId: boolean }) => {
+      if (!activeCompany || !fiscalReconciliation) return;
+      if (mode === 'demo') {
+        const dist = computeVEquityDistribution({
+          entityType: activeCompany.entityType,
+          fiscalYear,
+          netProfitAfterTax: fiscalReconciliation.netProfitAfterTaxForDividend,
+          retainedEarningsPct: params.retainedEarningsPct,
+          reinvestDividendInId: params.reinvestDividendInId,
+          owners,
+        });
+        const refNo = `CLS-${fiscalYear}-${Date.now().toString().slice(-4)}`;
+        const closingDate = `${fiscalYear}-12-31`;
+        const lines = [];
+        if (dist.distributableProfit > 0) {
+          lines.push({
+            id: `dl-${Date.now()}-1`,
+            accountCode: '3401',
+            accountName: accounts.find((a) => a.code === '3401')?.name ?? 'Dividen / Bagi Hasil',
+            debit: dist.distributableProfit,
+            credit: 0,
+          });
+          if (dist.totalNetDistributed > 0) {
+            lines.push({
+              id: `dl-${Date.now()}-2`,
+              accountCode: '2205',
+              accountName: 'Utang Dividen / Bagi Hasil',
+              debit: 0,
+              credit: dist.totalNetDistributed,
+            });
+          }
+          if (dist.totalPphWithheld > 0) {
+            lines.push({
+              id: `dl-${Date.now()}-3`,
+              accountCode: '2202',
+              accountName: 'Utang PPh',
+              debit: 0,
+              credit: dist.totalPphWithheld,
+            });
+          }
+        }
+        const entry: JournalEntry | null =
+          lines.length >= 2
+            ? {
+                id: `demo-cls-${Date.now()}`,
+                companyId: activeCompany.id,
+                entryDate: closingDate,
+                referenceType: 'CLOSING',
+                referenceNo: refNo,
+                description: `Tutup buku & distribusi dividen Tahun Pajak ${fiscalYear} (Laba Ditahan ${params.retainedEarningsPct}%)`,
+                lines,
+              }
+            : null;
+        const record: ClosingHistoryRecord = {
+          id: `demo-hist-${Date.now()}`,
+          companyId: activeCompany.id,
+          fiscalYear,
+          closingDate,
+          netProfitAfterTax: dist.netProfitAfterTax,
+          retainedEarningsPct: dist.retainedEarningsPct,
+          retainedEarningsAmount: dist.retainedEarningsAmount,
+          distributableProfit: dist.distributableProfit,
+          reinvestDividendInId: dist.reinvestDividendInId,
+          totalPphWithheld: dist.totalPphWithheld,
+          journalReferenceNo: refNo,
+          allocations: dist.allocations,
+        };
+        setDemoStore((prev) => ({
+          ...prev,
+          journalsByCompany: {
+            ...prev.journalsByCompany,
+            [activeCompany.id]: entry
+              ? [entry, ...(prev.journalsByCompany[activeCompany.id] ?? [])]
+              : prev.journalsByCompany[activeCompany.id] ?? [],
+          },
+          closingByCompany: {
+            ...prev.closingByCompany,
+            [activeCompany.id]: [record, ...(prev.closingByCompany[activeCompany.id] ?? [])],
+          },
+        }));
+        notify('success', `Tutup buku ${fiscalYear} selesai. Jurnal distribusi ${refNo} telah diposting.`);
+        return;
+      }
+
+      const res = await authFetch('/api/v1/closing/distribute-profit', {
+        method: 'POST',
+        headers: { 'X-Company-ID': activeCompany.id },
+        body: JSON.stringify({
+          fiscalYear,
+          retainedEarningsPct: params.retainedEarningsPct,
+          reinvestDividendInId: params.reinvestDividendInId,
+          foreignTaxCreditPph24: pph24Credit,
+          installmentPph25Paid: pph25Paid,
+          taxRegimeOverride: effectiveTaxRegime,
+        }),
+      });
+      const body = await res.json();
+      if (!res.ok) throw new Error(body.error || 'Gagal menjalankan tutup buku.');
+      await loadCloudWorkspace(activeCompany.id);
+      notify('success', `Tutup buku ${fiscalYear} berhasil. Jurnal ${body.journalReferenceNo} diposting.`);
+    },
+    [
+      activeCompany,
+      fiscalReconciliation,
+      mode,
+      fiscalYear,
+      owners,
+      accounts,
+      pph24Credit,
+      pph25Paid,
+      effectiveTaxRegime,
+      loadCloudWorkspace,
+      notify,
+    ],
+  );
+
+  const exportCoretaxCsv = useCallback(() => {
+    if (!fiscalReconciliation || !activeCompany) return;
+    const csv = buildCoretaxCsv(fiscalReconciliation, activeCompany.name);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `Kertas_Kerja_Coretax_${activeCompany.name.replace(/[^a-zA-Z0-9]/g, '_')}_${fiscalYear}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    notify('success', 'Kertas Kerja Rekonsiliasi Fiskal (CSV/Excel) berhasil diunduh.');
+  }, [fiscalReconciliation, activeCompany, fiscalYear, notify]);
+
+  const value: ErpContextValue = {
+    mode,
+    authReady,
+    user,
+    loading,
+    error,
+    activeNav,
+    setActiveNav,
+    fiscalYear,
+    setFiscalYear,
+    standardOverride: effectiveStandard,
+    setStandardOverride,
+    taxRegimeOverride: effectiveTaxRegime,
+    setTaxRegimeOverride,
+    pph24Credit,
+    setPph24Credit,
+    pph25Paid,
+    setPph25Paid,
+    companies,
+    activeCompany,
+    switchCompany,
+    accounts,
+    owners,
+    items,
+    batches,
+    journals,
+    closingHistory,
+    incomeStatement,
+    balanceSheet,
+    fiscalReconciliation,
+    inventoryValueFifo,
+    toasts,
+    dismissToast,
+    notify,
+    enterDemoMode,
+    handleSignIn,
+    handleSignOut,
+    refreshWorkspace,
+    resetDemoData,
+    createCompany,
+    updateCompany,
+    saveOwners,
+    addInventoryItem,
+    submitPurchase,
+    submitSale,
+    submitExpense,
+    submitProfitClosing,
+    exportCoretaxCsv,
+  };
+
+  return <ErpContext.Provider value={value}>{children}</ErpContext.Provider>;
+};
+
+export function useErp(): ErpContextValue {
+  const ctx = useContext(ErpContext);
+  if (!ctx) throw new Error('useErp must be used within ErpProvider');
+  return ctx;
+}

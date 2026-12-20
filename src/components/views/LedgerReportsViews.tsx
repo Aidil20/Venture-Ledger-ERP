@@ -1,0 +1,422 @@
+import React, { useMemo, useState } from 'react';
+import { CheckCircle2, Printer, Search } from 'lucide-react';
+import { useErp } from '../../context/ErpContext';
+import {
+  FISCAL_RULES_MAP,
+  buildAccountActivityMap,
+  formatIDR,
+} from '../../shared/erp-engine';
+
+export const JournalLedgerView: React.FC = () => {
+  const { journals, accounts } = useErp();
+  const [tab, setTab] = useState<'journals' | 'coa'>('journals');
+  const [search, setSearch] = useState('');
+  const [typeFilter, setTypeFilter] = useState<string>('ALL');
+
+  const balances = useMemo(() => buildAccountActivityMap(accounts, journals), [accounts, journals]);
+
+  const filteredJournals = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return journals.filter((j) => {
+      if (typeFilter !== 'ALL' && j.referenceType !== typeFilter) return false;
+      if (!q) return true;
+      return (
+        j.referenceNo.toLowerCase().includes(q) ||
+        j.description.toLowerCase().includes(q) ||
+        j.lines.some((l) => l.accountCode.includes(q) || l.accountName.toLowerCase().includes(q))
+      );
+    });
+  }, [journals, search, typeFilter]);
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <div className="inline-flex p-1 bg-slate-200/70 rounded-lg self-start">
+          <button
+            type="button"
+            onClick={() => setTab('journals')}
+            className={`px-4 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              tab === 'journals' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Jurnal Umum ({journals.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('coa')}
+            className={`px-4 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              tab === 'coa' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Daftar Akun / COA ({accounts.length})
+          </button>
+        </div>
+
+        {tab === 'journals' && (
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="search"
+                aria-label="Cari jurnal"
+                placeholder="Cari bukti atau akun..."
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                className="pl-8 pr-3 py-1.5 text-xs border border-slate-300 rounded-md bg-white w-48"
+              />
+            </div>
+            <select
+              aria-label="Filter tipe jurnal"
+              value={typeFilter}
+              onChange={(e) => setTypeFilter(e.target.value)}
+              className="px-3 py-1.5 text-xs border border-slate-300 rounded-md bg-white"
+            >
+              <option value="ALL">Semua Tipe</option>
+              <option value="SALE">Penjualan</option>
+              <option value="PURCHASE">Pembelian</option>
+              <option value="EXPENSE">Biaya</option>
+              <option value="OTHER_INCOME">Pendapatan Lain</option>
+              <option value="OPENING">Saldo Awal</option>
+              <option value="CLOSING">Tutup Buku</option>
+            </select>
+          </div>
+        )}
+      </div>
+
+      {tab === 'journals' ? (
+        <div className="space-y-4">
+          {filteredJournals.length === 0 ? (
+            <div className="bg-white border border-slate-200 rounded-lg p-10 text-center text-xs text-slate-500">
+              Tidak ada jurnal yang cocok dengan pencarian Anda.
+            </div>
+          ) : (
+            filteredJournals.map((j) => {
+              const sumD = j.lines.reduce((s, l) => s + l.debit, 0);
+              const sumK = j.lines.reduce((s, l) => s + l.credit, 0);
+              return (
+                <article key={j.id} className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+                  <div className="px-5 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-x-2 text-xs">
+                      <span className="font-mono font-semibold text-slate-900">{j.referenceNo}</span>
+                      <span aria-hidden="true" className="text-slate-400">·</span>
+                      <span className="font-mono tabular-nums text-slate-600">{j.entryDate}</span>
+                      <span aria-hidden="true" className="text-slate-400">·</span>
+                      <span className="text-slate-700">{j.description}</span>
+                    </div>
+                    <span className="text-xs text-emerald-700 font-medium inline-flex items-center gap-1 whitespace-nowrap">
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      {Math.abs(sumD - sumK) < 1 ? 'Seimbang' : 'Cek Selisih'}
+                    </span>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs">
+                      <thead>
+                        <tr className="border-b border-slate-100 text-slate-500 text-left">
+                          <th className="py-2 px-5 font-medium w-24">Kode</th>
+                          <th className="py-2 px-4 font-medium">Nama Akun</th>
+                          <th className="py-2 px-4 font-medium text-right w-40">Debit (Rp)</th>
+                          <th className="py-2 px-5 font-medium text-right w-40">Kredit (Rp)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {j.lines.map((l) => (
+                          <tr key={l.id}>
+                            <td className="py-2 px-5 font-mono text-slate-600">{l.accountCode}</td>
+                            <td className={`py-2 px-4 text-slate-800 ${l.credit > 0 ? 'pl-10' : ''}`}>
+                              {l.accountName}
+                            </td>
+                            <td className="py-2 px-4 font-mono tabular-nums text-right text-slate-900">
+                              {l.debit > 0 ? formatIDR(l.debit) : '—'}
+                            </td>
+                            <td className="py-2 px-5 font-mono tabular-nums text-right text-slate-900">
+                              {l.credit > 0 ? formatIDR(l.credit) : '—'}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </article>
+              );
+            })
+          )}
+        </div>
+      ) : (
+        <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead>
+                <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 text-left">
+                  <th className="py-2.5 px-4 font-medium">Kode</th>
+                  <th className="py-2.5 px-4 font-medium">Nama Akun</th>
+                  <th className="py-2.5 px-4 font-medium">Kategori</th>
+                  <th className="py-2.5 px-4 font-medium">Aturan Fiskal</th>
+                  <th className="py-2.5 px-4 font-medium text-right">Saldo Saat Ini</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {accounts.map((acc) => {
+                  const rule = FISCAL_RULES_MAP[acc.fiscalRuleCode];
+                  const bal = balances.get(acc.code) ?? 0;
+                  return (
+                    <tr key={acc.id} className="hover:bg-slate-50">
+                      <td className="py-2.5 px-4 font-mono font-medium text-slate-900">{acc.code}</td>
+                      <td className="py-2.5 px-4 text-slate-800">{acc.name}</td>
+                      <td className="py-2.5 px-4 text-slate-600">{acc.category}</td>
+                      <td className="py-2.5 px-4 text-slate-600">{rule?.legalCitation ?? acc.fiscalRuleCode}</td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-right font-medium text-slate-900">
+                        {formatIDR(bal)}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+    </div>
+  );
+};
+
+export const FinancialReportsView: React.FC = () => {
+  const {
+    activeCompany,
+    standardOverride,
+    setStandardOverride,
+    incomeStatement,
+    balanceSheet,
+    fiscalYear,
+  } = useErp();
+
+  const [reportTab, setReportTab] = useState<'income' | 'balance'>('income');
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-3 no-print">
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="inline-flex p-1 bg-slate-200/70 rounded-lg">
+            <button
+              type="button"
+              onClick={() => setReportTab('income')}
+              className={`px-4 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                reportTab === 'income' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+              }`}
+            >
+              Laporan Laba Rugi
+            </button>
+            <button
+              type="button"
+              onClick={() => setReportTab('balance')}
+              className={`px-4 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                reportTab === 'balance' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+              }`}
+            >
+              Laporan Posisi Keuangan (Neraca)
+            </button>
+          </div>
+
+          <div className="inline-flex p-1 bg-slate-200/70 rounded-lg">
+            <button
+              type="button"
+              onClick={() => setStandardOverride('SAK_EMKM')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                standardOverride === 'SAK_EMKM'
+                  ? 'bg-sky-600 text-white'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              SAK EMKM (Ringkas)
+            </button>
+            <button
+              type="button"
+              onClick={() => setStandardOverride('SAK_EP')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                standardOverride === 'SAK_EP'
+                  ? 'bg-sky-600 text-white'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              SAK EP (Rinci)
+            </button>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => window.print()}
+          className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-md whitespace-nowrap"
+        >
+          <Printer className="w-3.5 h-3.5" />
+          Cetak / Simpan PDF
+        </button>
+      </div>
+
+      {reportTab === 'income' && incomeStatement && (
+        <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+          <div className="px-6 py-5 border-b border-slate-200">
+            <div className="text-xs text-slate-500">
+              {activeCompany?.name} · Standar {incomeStatement.standard.replace('_', ' ')}
+            </div>
+            <h2 className="text-lg font-semibold text-slate-900 mt-0.5">
+              Laporan Laba Rugi — Tahun Buku {fiscalYear}
+            </h2>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="bg-slate-50 border-b border-slate-200 text-xs text-slate-600 text-left">
+                  <th className="py-2.5 px-6 font-medium w-28">Kode</th>
+                  <th className="py-2.5 px-4 font-medium">Pos Laporan Keuangan</th>
+                  <th className="py-2.5 px-4 font-medium">Kategori</th>
+                  <th className="py-2.5 px-6 font-medium text-right">Nominal (Rp)</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {incomeStatement.lines.map((line) => (
+                  <tr key={`${line.reportCode}-${line.lineItem}`}>
+                    <td className="py-3 px-6 font-mono text-xs text-slate-600">{line.reportCode}</td>
+                    <td className="py-3 px-4 text-slate-800">{line.lineItem}</td>
+                    <td className="py-3 px-4 text-xs text-slate-500">{line.category}</td>
+                    <td className="py-3 px-6 font-mono tabular-nums text-right text-slate-900">
+                      {line.category === 'REVENUE'
+                        ? formatIDR(line.amount)
+                        : formatIDR(-Math.abs(line.amount))}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+              <tfoot className="bg-slate-50 border-t border-slate-200 text-sm">
+                <tr>
+                  <td colSpan={3} className="py-3 px-6 font-medium text-slate-700">
+                    Laba Kotor (Pendapatan - HPP)
+                  </td>
+                  <td className="py-3 px-6 font-mono tabular-nums text-right font-semibold text-slate-900">
+                    {formatIDR(incomeStatement.grossProfit)}
+                  </td>
+                </tr>
+                <tr className="border-t border-slate-200">
+                  <td colSpan={3} className="py-3.5 px-6 font-semibold text-slate-900">
+                    Laba Bersih Komersial Sebelum Pajak
+                  </td>
+                  <td className="py-3.5 px-6 font-mono tabular-nums text-right font-bold text-slate-900">
+                    {formatIDR(incomeStatement.netProfitBeforeTax)}
+                  </td>
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {reportTab === 'balance' && balanceSheet && (
+        <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+          <div className="px-6 py-5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-xs text-slate-500">
+                {activeCompany?.name} · Per {balanceSheet.asOfDate} · Standar{' '}
+                {balanceSheet.standard.replace('_', ' ')}
+              </div>
+              <h2 className="text-lg font-semibold text-slate-900 mt-0.5">
+                Laporan Posisi Keuangan (Neraca)
+              </h2>
+            </div>
+            <span
+              className={`text-xs font-semibold inline-flex items-center gap-1.5 ${
+                balanceSheet.isBalanced ? 'text-emerald-700' : 'text-red-700'
+              }`}
+            >
+              <CheckCircle2 className="w-4 h-4" />
+              {balanceSheet.isBalanced
+                ? 'Seimbang (Aset = Liabilitas + Ekuitas)'
+                : `Selisih ${formatIDR(balanceSheet.difference)}`}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-slate-200">
+            <div className="p-6 space-y-3">
+              <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">Aset</h3>
+              <div className="divide-y divide-slate-100">
+                {balanceSheet.assets.map((row) => (
+                  <div key={row.reportCode} className="py-2.5 flex items-center justify-between text-sm gap-4">
+                    <span className="text-slate-800">
+                      <span className="font-mono text-xs text-slate-500 mr-2">{row.reportCode}</span>
+                      {row.lineItem}
+                    </span>
+                    <span className="font-mono tabular-nums text-slate-900 whitespace-nowrap">
+                      {formatIDR(row.amount)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+              <div className="pt-3 border-t border-slate-300 flex items-center justify-between text-sm font-bold text-slate-900">
+                <span>Total Aset</span>
+                <span className="font-mono tabular-nums">{formatIDR(balanceSheet.totalAssets)}</span>
+              </div>
+            </div>
+
+            <div className="p-6 space-y-5">
+              <div>
+                <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500 mb-2">
+                  Liabilitas
+                </h3>
+                <div className="divide-y divide-slate-100">
+                  {balanceSheet.liabilities.length === 0 ? (
+                    <div className="py-2 text-xs text-slate-400">Tidak ada saldo liabilitas.</div>
+                  ) : (
+                    balanceSheet.liabilities.map((row) => (
+                      <div key={row.reportCode} className="py-2.5 flex items-center justify-between text-sm gap-4">
+                        <span className="text-slate-800">
+                          <span className="font-mono text-xs text-slate-500 mr-2">{row.reportCode}</span>
+                          {row.lineItem}
+                        </span>
+                        <span className="font-mono tabular-nums text-slate-900 whitespace-nowrap">
+                          {formatIDR(row.amount)}
+                        </span>
+                      </div>
+                    ))
+                  )}
+                </div>
+                <div className="pt-2 border-t border-slate-200 flex items-center justify-between text-xs font-semibold text-slate-700">
+                  <span>Total Liabilitas</span>
+                  <span className="font-mono tabular-nums">{formatIDR(balanceSheet.totalLiabilities)}</span>
+                </div>
+              </div>
+
+              <div>
+                <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500 mb-2">
+                  Ekuitas
+                </h3>
+                <div className="divide-y divide-slate-100">
+                  {balanceSheet.equity.map((row) => (
+                    <div key={row.reportCode} className="py-2.5 flex items-center justify-between text-sm gap-4">
+                      <span className="text-slate-800">
+                        <span className="font-mono text-xs text-slate-500 mr-2">{row.reportCode}</span>
+                        {row.lineItem}
+                      </span>
+                      <span className="font-mono tabular-nums text-slate-900 whitespace-nowrap">
+                        {formatIDR(row.amount)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+                <div className="pt-2 border-t border-slate-200 flex items-center justify-between text-xs font-semibold text-slate-700">
+                  <span>Total Ekuitas</span>
+                  <span className="font-mono tabular-nums">{formatIDR(balanceSheet.totalEquity)}</span>
+                </div>
+              </div>
+
+              <div className="pt-3 border-t border-slate-300 flex items-center justify-between text-sm font-bold text-slate-900">
+                <span>Total Liabilitas &amp; Ekuitas</span>
+                <span className="font-mono tabular-nums">
+                  {formatIDR(balanceSheet.totalLiabilitiesAndEquity)}
+                </span>
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
+    </div>
+  );
+};

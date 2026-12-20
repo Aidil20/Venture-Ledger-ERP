@@ -1,0 +1,1067 @@
+import type {
+  AccountCategory,
+  AccountingStandard,
+  BalanceSheetReport,
+  ChartOfAccount,
+  ClosingHistoryRecord,
+  CoaTemplateItem,
+  CompanyOwner,
+  CompanyProfile,
+  EntityType,
+  EquityDistributionResult,
+  FifoConsumptionResult,
+  FinancialReportLine,
+  FiscalReconciliationResult,
+  FiscalRuleDef,
+  IncomeStatementReport,
+  InventoryBatch,
+  InventoryItem,
+  JournalEntry,
+  JournalLine,
+  PaymentMethod,
+  TaxRegime,
+  TaxWorksheetRow,
+} from './erp-types.ts';
+
+/** Round half-up to 2 decimals, mirroring Python Decimal(..., ROUND_HALF_UP). */
+export function round2(value: number): number {
+  const factor = 100;
+  const scaled = value * factor;
+  const epsilon = scaled >= 0 ? 1e-9 : -1e-9;
+  return Math.sign(scaled) * Math.floor(Math.abs(scaled) + 0.5 + Math.abs(epsilon)) / factor;
+}
+
+/** Round to whole Rupiah (half-up) for clean display and tax figures. */
+export function roundRupiah(value: number): number {
+  return Math.round(value + (value >= 0 ? 1e-9 : -1e-9));
+}
+
+export const UMKM_TURNOVER_THRESHOLD = 4_800_000_000;
+
+export const FISCAL_RULES: FiscalRuleDef[] = [
+  {
+    ruleCode: 'NON_TAX_BS',
+    adjustmentType: 'NONE',
+    legalCitation: 'Pasal 10 UU PPh',
+    description: 'Akun Neraca (Aset, Liabilitas, Ekuitas) — tidak masuk perhitungan Laba Rugi fiskal.',
+  },
+  {
+    ruleCode: 'REVENUE_NON_FINAL',
+    adjustmentType: 'NONE',
+    legalCitation: 'Pasal 4 ayat (1) UU PPh / PP 55/2022',
+    description: 'Penghasilan usaha utama — objek PPh Umum (Pasal 31E/17) atau PPh Final UMKM 0,5%.',
+  },
+  {
+    ruleCode: 'INCOME_FINAL_INTEREST',
+    adjustmentType: 'NEGATIVE',
+    legalCitation: 'Pasal 4 ayat (2) huruf a UU PPh',
+    description: 'Pendapatan bunga deposito / jasa giro bank telah dipotong PPh Final 20% — koreksi negatif.',
+  },
+  {
+    ruleCode: 'INCOME_NON_OBJECT_DIVIDEND',
+    adjustmentType: 'NEGATIVE',
+    legalCitation: 'Pasal 4 ayat (3) huruf f UU PPh',
+    description: 'Dividen saham dalam negeri (WP Badan) bukan objek PPh — koreksi negatif penuh.',
+  },
+  {
+    ruleCode: 'DEDUCTIBLE_COGS',
+    adjustmentType: 'NONE',
+    legalCitation: 'Pasal 6 ayat (1) huruf a UU PPh',
+    description: 'Harga Pokok Penjualan metode FIFO — biaya yang dapat dikurangkan penuh.',
+  },
+  {
+    ruleCode: 'DEDUCTIBLE_OPEX',
+    adjustmentType: 'PROPORTIONAL',
+    legalCitation: 'Pasal 6 ayat (1) UU PPh',
+    description: 'Beban operasional usaha — dikurangkan secara proporsional bila terdapat penghasilan final.',
+  },
+  {
+    ruleCode: 'DEPRECIATION_FISCAL',
+    adjustmentType: 'NONE',
+    legalCitation: 'Pasal 11 UU PPh (Kelompok 1–4)',
+    description: 'Penyusutan aset tetap sesuai tarif fiskal UU PPh.',
+  },
+  {
+    ruleCode: 'NON_DEDUCTIBLE_PENALTY',
+    adjustmentType: 'POSITIVE',
+    legalCitation: 'Pasal 9 ayat (1) huruf k UU PPh',
+    description: 'Sanksi administrasi, denda, dan bunga pajak — tidak boleh dikurangkan (koreksi positif).',
+  },
+  {
+    ruleCode: 'NON_DEDUCTIBLE_BENEFIT',
+    adjustmentType: 'POSITIVE',
+    legalCitation: 'Pasal 9 ayat (1) huruf b & i UU PPh',
+    description: 'Beban kepentingan pribadi pemilik atau kenikmatan non-deductible — koreksi positif.',
+  },
+  {
+    ruleCode: 'NON_DEDUCTIBLE_TAX',
+    adjustmentType: 'POSITIVE',
+    legalCitation: 'Pasal 9 ayat (1) huruf h UU PPh',
+    description: 'Beban Pajak Penghasilan (PPh Final / PPh Badan) — koreksi positif penuh.',
+  },
+];
+
+export const FISCAL_RULES_MAP: Record<string, FiscalRuleDef> = Object.fromEntries(
+  FISCAL_RULES.map((r) => [r.ruleCode, r]),
+);
+
+export function getEquityAccountName(entityType: EntityType): {
+  capitalName: string;
+  priveName: string;
+  retainedName: string;
+  dividendName: string;
+} {
+  switch (entityType) {
+    case 'PT_UMUM':
+      return {
+        capitalName: 'Modal Disetor Pemegang Saham',
+        priveName: 'Cadangan Wajib',
+        retainedName: 'Saldo Laba Ditahan',
+        dividendName: 'Dividen Saham',
+      };
+    case 'PT_PERORANGAN':
+      return {
+        capitalName: 'Modal Disetor Tunggal',
+        priveName: 'Penarikan Pemilik Tunggal',
+        retainedName: 'Saldo Laba Ditahan',
+        dividendName: 'Dividen Pemilik Tunggal',
+      };
+    case 'CV':
+      return {
+        capitalName: 'Modal Sekutu Aktif & Pasif',
+        priveName: 'Prive Sekutu',
+        retainedName: 'Ikhtisar Saldo Laba CV',
+        dividendName: 'Bagian Laba Sekutu CV',
+      };
+    case 'FIRMA':
+      return {
+        capitalName: 'Modal Sekutu Firma',
+        priveName: 'Prive Sekutu Firma',
+        retainedName: 'Ikhtisar Saldo Laba Firma',
+        dividendName: 'Bagian Laba Sekutu Firma',
+      };
+  }
+}
+
+export function buildCoaTemplate(entityType: EntityType): CoaTemplateItem[] {
+  const eq = getEquityAccountName(entityType);
+  return [
+    { code: '1101', name: 'Kas Operasional', category: 'ASSET', normalBalance: 'DEBIT', fiscalRuleCode: 'NON_TAX_BS' },
+    { code: '1102', name: 'Bank Operasional', category: 'ASSET', normalBalance: 'DEBIT', fiscalRuleCode: 'NON_TAX_BS' },
+    { code: '1201', name: 'Piutang Usaha', category: 'ASSET', normalBalance: 'DEBIT', fiscalRuleCode: 'NON_TAX_BS' },
+    { code: '1301', name: 'Persediaan Barang Dagang (FIFO)', category: 'ASSET', normalBalance: 'DEBIT', fiscalRuleCode: 'NON_TAX_BS' },
+    { code: '1501', name: 'PPN Masukan', category: 'ASSET', normalBalance: 'DEBIT', fiscalRuleCode: 'NON_TAX_BS' },
+    { code: '1502', name: 'Kredit Pajak (PPh 22/23/24/25)', category: 'ASSET', normalBalance: 'DEBIT', fiscalRuleCode: 'NON_TAX_BS' },
+    { code: '1601', name: 'Aset Tetap (Peralatan & Kendaraan)', category: 'ASSET', normalBalance: 'DEBIT', fiscalRuleCode: 'NON_TAX_BS' },
+    { code: '2101', name: 'Utang Usaha', category: 'LIABILITY', normalBalance: 'CREDIT', fiscalRuleCode: 'NON_TAX_BS' },
+    { code: '2201', name: 'Utang PPN', category: 'LIABILITY', normalBalance: 'CREDIT', fiscalRuleCode: 'NON_TAX_BS' },
+    { code: '2202', name: 'Utang PPh', category: 'LIABILITY', normalBalance: 'CREDIT', fiscalRuleCode: 'NON_TAX_BS' },
+    { code: '2205', name: 'Utang Dividen / Bagi Hasil', category: 'LIABILITY', normalBalance: 'CREDIT', fiscalRuleCode: 'NON_TAX_BS' },
+    { code: '3101', name: eq.capitalName, category: 'EQUITY', normalBalance: 'CREDIT', fiscalRuleCode: 'NON_TAX_BS' },
+    { code: '3202', name: eq.priveName, category: 'EQUITY', normalBalance: 'CREDIT', fiscalRuleCode: 'NON_TAX_BS' },
+    { code: '3301', name: eq.retainedName, category: 'EQUITY', normalBalance: 'CREDIT', fiscalRuleCode: 'NON_TAX_BS' },
+    { code: '3401', name: eq.dividendName, category: 'EQUITY', normalBalance: 'CREDIT', fiscalRuleCode: 'NON_TAX_BS' },
+    { code: '4101', name: 'Penjualan Barang Dagang', category: 'REVENUE', normalBalance: 'CREDIT', fiscalRuleCode: 'REVENUE_NON_FINAL' },
+    { code: '4102', name: 'Retur & Potongan Penjualan', category: 'REVENUE', normalBalance: 'CREDIT', fiscalRuleCode: 'REVENUE_NON_FINAL' },
+    { code: '4201', name: 'Pendapatan Bunga Deposito / Giro', category: 'REVENUE', normalBalance: 'CREDIT', fiscalRuleCode: 'INCOME_FINAL_INTEREST' },
+    { code: '4202', name: 'Pendapatan Dividen Saham DN', category: 'REVENUE', normalBalance: 'CREDIT', fiscalRuleCode: 'INCOME_NON_OBJECT_DIVIDEND' },
+    { code: '5101', name: 'Beban Pokok Penjualan (HPP FIFO)', category: 'COGS', normalBalance: 'DEBIT', fiscalRuleCode: 'DEDUCTIBLE_COGS' },
+    { code: '6101', name: 'Beban Gaji & Tunjangan', category: 'EXPENSE', normalBalance: 'DEBIT', fiscalRuleCode: 'DEDUCTIBLE_OPEX' },
+    { code: '6102', name: 'Beban Sewa Kantor & Gudang', category: 'EXPENSE', normalBalance: 'DEBIT', fiscalRuleCode: 'DEDUCTIBLE_OPEX' },
+    { code: '6103', name: 'Beban Listrik, Internet & Pemasaran', category: 'EXPENSE', normalBalance: 'DEBIT', fiscalRuleCode: 'DEDUCTIBLE_OPEX' },
+    { code: '6104', name: 'Beban Penyusutan Aset Tetap', category: 'EXPENSE', normalBalance: 'DEBIT', fiscalRuleCode: 'DEPRECIATION_FISCAL' },
+    { code: '6105', name: 'Beban Sanksi & Denda Pajak', category: 'EXPENSE', normalBalance: 'DEBIT', fiscalRuleCode: 'NON_DEDUCTIBLE_PENALTY' },
+    { code: '6106', name: 'Beban Kenikmatan / Pribadi Pemilik', category: 'EXPENSE', normalBalance: 'DEBIT', fiscalRuleCode: 'NON_DEDUCTIBLE_BENEFIT' },
+    { code: '6201', name: 'Beban Pajak Penghasilan', category: 'EXPENSE', normalBalance: 'DEBIT', fiscalRuleCode: 'NON_DEDUCTIBLE_TAX' },
+  ];
+}
+
+export function assertBalancedJournal(lines: Array<{ debit: number; credit: number }>): {
+  totalDebit: number;
+  totalCredit: number;
+  isBalanced: boolean;
+} {
+  if (lines.length < 2) {
+    throw new Error('Jurnal double-entry minimal harus memiliki 2 baris (debit dan kredit).');
+  }
+  let totalDebit = 0;
+  let totalCredit = 0;
+  for (const line of lines) {
+    if (line.debit < 0 || line.credit < 0) {
+      throw new Error('Nominal debit dan kredit tidak boleh negatif.');
+    }
+    if ((line.debit > 0 && line.credit > 0) || (line.debit === 0 && line.credit === 0)) {
+      throw new Error('Setiap baris jurnal wajib mengisi salah satu sisi: debit ATAU kredit.');
+    }
+    totalDebit += line.debit;
+    totalCredit += line.credit;
+  }
+  const roundedDebit = round2(totalDebit);
+  const roundedCredit = round2(totalCredit);
+  if (Math.abs(roundedDebit - roundedCredit) > 0.01) {
+    throw new Error(
+      `Jurnal tidak seimbang: Total Debit (${roundedDebit}) != Total Kredit (${roundedCredit}).`,
+    );
+  }
+  return { totalDebit: roundedDebit, totalCredit: roundedCredit, isBalanced: true };
+}
+
+export function computeFifoConsumption(
+  batches: InventoryBatch[],
+  qtyToSell: number,
+): FifoConsumptionResult {
+  if (qtyToSell <= 0 || !Number.isFinite(qtyToSell)) {
+    throw new Error('Kuantitas penjualan harus lebih besar dari 0.');
+  }
+
+  const ordered = [...batches]
+    .filter((b) => b.qtyRemaining > 0)
+    .sort((a, b) => {
+      const dateCmp = a.receivedDate.localeCompare(b.receivedDate);
+      if (dateCmp !== 0) return dateCmp;
+      return a.batchCode.localeCompare(b.batchCode);
+    });
+
+  const available = round2(ordered.reduce((sum, b) => sum + b.qtyRemaining, 0));
+  if (qtyToSell > available + 1e-6) {
+    throw new Error(
+      `Stok FIFO tidak mencukupi. Tersedia: ${available}, diminta: ${qtyToSell}.`,
+    );
+  }
+
+  let remainingToAllocate = qtyToSell;
+  let totalCogs = 0;
+  const allocations: FifoConsumptionResult['allocations'] = [];
+  const updatedBatches: FifoConsumptionResult['updatedBatches'] = [];
+
+  for (const batch of ordered) {
+    if (remainingToAllocate <= 1e-9) break;
+    const takeQty = Math.min(batch.qtyRemaining, remainingToAllocate);
+    const subtotalCost = round2(takeQty * batch.unitCost);
+    allocations.push({
+      batchId: batch.id,
+      batchCode: batch.batchCode,
+      receivedDate: batch.receivedDate,
+      qtyUsed: round2(takeQty),
+      unitCost: batch.unitCost,
+      subtotalCost,
+    });
+    updatedBatches.push({
+      id: batch.id,
+      qtyRemaining: round2(batch.qtyRemaining - takeQty),
+    });
+    totalCogs += subtotalCost;
+    remainingToAllocate = round2(remainingToAllocate - takeQty);
+  }
+
+  return {
+    totalQtyUsed: round2(qtyToSell),
+    totalCogs: round2(totalCogs),
+    allocations,
+    updatedBatches,
+  };
+}
+
+export function getSettlementAccount(method: PaymentMethod, kind: 'SALE' | 'PURCHASE' | 'EXPENSE'): {
+  code: string;
+  name: string;
+} {
+  if (method === 'CASH') return { code: '1101', name: 'Kas Operasional' };
+  if (method === 'BANK') return { code: '1102', name: 'Bank Operasional' };
+  if (kind === 'SALE') return { code: '1201', name: 'Piutang Usaha' };
+  return { code: '2101', name: 'Utang Usaha' };
+}
+
+export function buildPurchaseJournalLines(
+  totalCost: number,
+  paymentMethod: PaymentMethod,
+): Omit<JournalLine, 'id'>[] {
+  const amount = round2(totalCost);
+  const settlement = getSettlementAccount(paymentMethod, 'PURCHASE');
+  const lines = [
+    { accountCode: '1301', accountName: 'Persediaan Barang Dagang (FIFO)', debit: amount, credit: 0 },
+    { accountCode: settlement.code, accountName: settlement.name, debit: 0, credit: amount },
+  ];
+  assertBalancedJournal(lines);
+  return lines;
+}
+
+export function buildSaleJournalLines(
+  totalRevenue: number,
+  totalCogs: number,
+  paymentMethod: PaymentMethod,
+): Omit<JournalLine, 'id'>[] {
+  const revenue = round2(totalRevenue);
+  const cogs = round2(totalCogs);
+  const settlement = getSettlementAccount(paymentMethod, 'SALE');
+  const lines: Omit<JournalLine, 'id'>[] = [
+    { accountCode: settlement.code, accountName: settlement.name, debit: revenue, credit: 0 },
+    { accountCode: '4101', accountName: 'Penjualan Barang Dagang', debit: 0, credit: revenue },
+    { accountCode: '5101', accountName: 'Beban Pokok Penjualan (HPP FIFO)', debit: cogs, credit: 0 },
+    { accountCode: '1301', accountName: 'Persediaan Barang Dagang (FIFO)', debit: 0, credit: cogs },
+  ];
+  assertBalancedJournal(lines);
+  return lines;
+}
+
+export function buildAccountActivityMap(
+  accounts: ChartOfAccount[],
+  entries: JournalEntry[],
+  startDate?: string,
+  endDate?: string,
+): Map<string, number> {
+  const accountByCode = new Map(accounts.map((a) => [a.code, a]));
+  const totals = new Map<string, number>();
+
+  for (const entry of entries) {
+    if (startDate && entry.entryDate < startDate) continue;
+    if (endDate && entry.entryDate > endDate) continue;
+    for (const line of entry.lines) {
+      const acc = accountByCode.get(line.accountCode);
+      if (!acc) continue;
+      const delta =
+        acc.normalBalance === 'DEBIT'
+          ? line.debit - line.credit
+          : line.credit - line.debit;
+      totals.set(acc.code, round2((totals.get(acc.code) ?? 0) + delta));
+    }
+  }
+  return totals;
+}
+
+export function generateIncomeStatement(
+  accounts: ChartOfAccount[],
+  entries: JournalEntry[],
+  standard: AccountingStandard,
+  startDate: string,
+  endDate: string,
+): IncomeStatementReport {
+  const activity = buildAccountActivityMap(accounts, entries, startDate, endDate);
+  const plAccounts = accounts.filter((a) =>
+    a.category === 'REVENUE' || a.category === 'COGS' || a.category === 'EXPENSE',
+  );
+
+  const grouped = new Map<string, FinancialReportLine>();
+  let totalRevenue = 0;
+  let totalCogs = 0;
+  let totalOperatingExpense = 0;
+  let totalTaxExpense = 0;
+
+  for (const acc of plAccounts) {
+    const amount = round2(activity.get(acc.code) ?? 0);
+    if (acc.category === 'REVENUE') totalRevenue += amount;
+    if (acc.category === 'COGS') totalCogs += amount;
+    if (acc.category === 'EXPENSE') {
+      if (acc.code.startsWith('62')) totalTaxExpense += amount;
+      else totalOperatingExpense += amount;
+    }
+
+    let reportCode = acc.code;
+    let lineItem = acc.name;
+    if (standard === 'SAK_EMKM') {
+      if (acc.category === 'REVENUE') {
+        reportCode = '4000';
+        lineItem = 'Pendapatan Usaha';
+      } else if (acc.category === 'COGS') {
+        reportCode = '5000';
+        lineItem = 'Beban Pokok Penjualan (HPP)';
+      } else if (acc.code.startsWith('61')) {
+        reportCode = '6100';
+        lineItem = 'Beban Operasional';
+      } else if (acc.code.startsWith('62')) {
+        reportCode = '6200';
+        lineItem = 'Beban Pajak Penghasilan';
+      }
+    }
+
+    const key = `${reportCode}|${lineItem}|${acc.category}`;
+    const existing = grouped.get(key);
+    if (existing) {
+      existing.amount = round2(existing.amount + amount);
+    } else {
+      grouped.set(key, {
+        reportCode,
+        lineItem,
+        category: acc.category,
+        amount,
+        fiscalRuleCode: standard === 'SAK_EP' ? acc.fiscalRuleCode : undefined,
+      });
+    }
+  }
+
+  const lines = Array.from(grouped.values())
+    .filter((l) => Math.abs(l.amount) > 0.001 || standard === 'SAK_EMKM')
+    .sort((a, b) => a.reportCode.localeCompare(b.reportCode));
+
+  const grossProfit = round2(totalRevenue - totalCogs);
+  const netProfitBeforeTax = round2(grossProfit - totalOperatingExpense);
+  const netProfitAfterTax = round2(netProfitBeforeTax - totalTaxExpense);
+
+  return {
+    standard,
+    startDate,
+    endDate,
+    lines,
+    totalRevenue: round2(totalRevenue),
+    totalCogs: round2(totalCogs),
+    grossProfit,
+    totalOperatingExpense: round2(totalOperatingExpense),
+    totalTaxExpense: round2(totalTaxExpense),
+    netProfitBeforeTax,
+    netProfitAfterTax,
+  };
+}
+
+export function generateBalanceSheet(
+  accounts: ChartOfAccount[],
+  entries: JournalEntry[],
+  standard: AccountingStandard,
+  fiscalYearStart: string,
+  asOfDate: string,
+): BalanceSheetReport {
+  const balances = buildAccountActivityMap(accounts, entries, undefined, asOfDate);
+  const pl = generateIncomeStatement(accounts, entries, 'SAK_EP', fiscalYearStart, asOfDate);
+  const currentYearEarnings = round2(pl.netProfitAfterTax);
+
+  const grouped = new Map<string, FinancialReportLine>();
+  const bsAccounts = accounts.filter(
+    (a) => a.category === 'ASSET' || a.category === 'LIABILITY' || a.category === 'EQUITY',
+  );
+
+  const addLine = (
+    code: string,
+    name: string,
+    category: AccountCategory,
+    amount: number,
+  ) => {
+    let reportCode = code;
+    let lineItem = name;
+    if (standard === 'SAK_EMKM') {
+      if (code.startsWith('11') || code.startsWith('12') || code.startsWith('13') || code.startsWith('15')) {
+        reportCode = '1100';
+        lineItem = 'Kas, Piutang & Persediaan Lancar';
+      } else if (code.startsWith('16')) {
+        reportCode = '1600';
+        lineItem = 'Aset Tetap (Neto)';
+      } else if (code.startsWith('21')) {
+        reportCode = '2100';
+        lineItem = 'Utang Usaha & Akrual';
+      } else if (code.startsWith('22')) {
+        reportCode = '2200';
+        lineItem = 'Utang Pajak & Dividen';
+      } else if (code.startsWith('31')) {
+        reportCode = '3100';
+        lineItem = 'Modal Disetor';
+      } else if (['3201', '3202', '3301', '3401', '3990', '3999'].includes(code)) {
+        reportCode = '3300';
+        lineItem = 'Saldo Laba & Tahun Berjalan';
+      }
+    }
+
+    const key = `${reportCode}|${lineItem}|${category}`;
+    const existing = grouped.get(key);
+    if (existing) {
+      existing.amount = round2(existing.amount + amount);
+    } else {
+      grouped.set(key, { reportCode, lineItem, category, amount: round2(amount) });
+    }
+  };
+
+  for (const acc of bsAccounts) {
+    const val = round2(balances.get(acc.code) ?? 0);
+    if (Math.abs(val) > 0.001) {
+      addLine(acc.code, acc.name, acc.category, val);
+    }
+  }
+
+  if (Math.abs(currentYearEarnings) > 0.001) {
+    addLine('3990', 'Laba (Rugi) Tahun Berjalan', 'EQUITY', currentYearEarnings);
+  }
+
+  const allLines = Array.from(grouped.values()).sort((a, b) =>
+    a.reportCode.localeCompare(b.reportCode),
+  );
+  const assets = allLines.filter((l) => l.category === 'ASSET');
+  const liabilities = allLines.filter((l) => l.category === 'LIABILITY');
+  const equity = allLines.filter((l) => l.category === 'EQUITY');
+
+  const totalAssets = round2(assets.reduce((s, l) => s + l.amount, 0));
+  const totalLiabilities = round2(liabilities.reduce((s, l) => s + l.amount, 0));
+  const totalEquity = round2(equity.reduce((s, l) => s + l.amount, 0));
+  const totalLiabilitiesAndEquity = round2(totalLiabilities + totalEquity);
+  const difference = round2(totalAssets - totalLiabilitiesAndEquity);
+
+  return {
+    standard,
+    asOfDate,
+    assets,
+    liabilities,
+    equity,
+    totalAssets,
+    totalLiabilities,
+    totalEquity,
+    totalLiabilitiesAndEquity,
+    isBalanced: Math.abs(difference) < 1,
+    difference,
+  };
+}
+
+export interface VTaxAccountInput {
+  code: string;
+  name: string;
+  category: AccountCategory;
+  commercialAmount: number;
+  fiscalRuleCode: string;
+}
+
+/**
+ * Direct TypeScript port of VTaxAutoFiscalEngine from the Master Blueprint (Pages 8–9).
+ * Uses HALF_UP rounding matching Python's Decimal(..., ROUND_HALF_UP).
+ */
+export function runVTaxFiscalReconciliation(params: {
+  fiscalYear: number;
+  accounts: VTaxAccountInput[];
+  taxRegime: TaxRegime;
+  foreignTaxCreditPph24?: number;
+  installmentPph25Paid?: number;
+}): FiscalReconciliationResult {
+  const {
+    fiscalYear,
+    accounts,
+    taxRegime,
+    foreignTaxCreditPph24 = 0,
+    installmentPph25Paid = 0,
+  } = params;
+
+  const activeAccounts = accounts.filter(
+    (a) =>
+      (a.category === 'REVENUE' || a.category === 'COGS' || a.category === 'EXPENSE') &&
+      Math.abs(a.commercialAmount) > 0.001,
+  );
+
+  const totalRev = activeAccounts
+    .filter((a) => a.category === 'REVENUE')
+    .reduce((sum, a) => sum + a.commercialAmount, 0);
+
+  const nonFinalRev = activeAccounts
+    .filter((a) => {
+      const rule = FISCAL_RULES_MAP[a.fiscalRuleCode];
+      return a.category === 'REVENUE' && (!rule || rule.adjustmentType === 'NONE');
+    })
+    .reduce((sum, a) => sum + a.commercialAmount, 0);
+
+  const grossTurnover = round2(Math.max(0, nonFinalRev));
+  const nonFinalRatio = totalRev > 0 ? nonFinalRev / totalRev : 1;
+
+  let commercialNetProfit = 0;
+  let fiscalNetProfit = 0;
+  let totalPositiveCorrection = 0;
+  let totalNegativeCorrection = 0;
+  const worksheet: TaxWorksheetRow[] = [];
+  const citationSet = new Set<string>();
+
+  for (const acc of activeAccounts) {
+    const rule = FISCAL_RULES_MAP[acc.fiscalRuleCode] ?? FISCAL_RULES_MAP.DEDUCTIBLE_OPEX;
+    const commVal = round2(acc.commercialAmount);
+    let posCorr = 0;
+    let negCorr = 0;
+    let fiscalVal = commVal;
+
+    if (acc.category === 'REVENUE') {
+      commercialNetProfit += commVal;
+      if (rule.adjustmentType === 'NEGATIVE') {
+        negCorr = commVal;
+      }
+      fiscalVal = round2(commVal - negCorr);
+      fiscalNetProfit += fiscalVal;
+    } else {
+      commercialNetProfit -= commVal;
+      if (rule.adjustmentType === 'POSITIVE') {
+        posCorr = commVal;
+      } else if (rule.adjustmentType === 'PROPORTIONAL') {
+        const deductible = round2(commVal * nonFinalRatio);
+        posCorr = round2(commVal - deductible);
+      }
+      fiscalVal = round2(commVal - posCorr);
+      fiscalNetProfit -= fiscalVal;
+    }
+
+    totalPositiveCorrection += posCorr;
+    totalNegativeCorrection += negCorr;
+    citationSet.add(rule.legalCitation);
+
+    worksheet.push({
+      code: acc.code,
+      accountName: acc.name,
+      category: acc.category,
+      commercial: acc.category === 'REVENUE' ? commVal : -commVal,
+      positiveCorrection: round2(posCorr),
+      negativeCorrection: round2(negCorr),
+      fiscal: acc.category === 'REVENUE' ? fiscalVal : -fiscalVal,
+      adjustmentType: rule.adjustmentType,
+      legalCitation: rule.legalCitation,
+    });
+  }
+
+  let taxPayable = 0;
+  let appliedRule = '';
+
+  if (taxRegime === 'UMKM_FINAL_05') {
+    taxPayable = roundRupiah(grossTurnover * 0.005);
+    appliedRule = 'PP 55/2022 (PPh Final UMKM 0,5% dari Peredaran Bruto)';
+    citationSet.add('PP 55/2022 — Tarif Final UMKM 0,5%');
+  } else {
+    if (fiscalNetProfit <= 0) {
+      taxPayable = 0;
+      appliedRule = 'Rugi Fiskal — Nihil PPh Badan Terutang';
+    } else if (grossTurnover <= UMKM_TURNOVER_THRESHOLD) {
+      taxPayable = roundRupiah(fiscalNetProfit * 0.11);
+      appliedRule = 'Pasal 31E UU PPh (Fasilitas Pengurangan Tarif 50% -> Efektif 11%)';
+      citationSet.add('Pasal 31E UU PPh — Fasilitas Tarif Efektif 11%');
+    } else {
+      const fasilitasPart = (UMKM_TURNOVER_THRESHOLD / grossTurnover) * fiscalNetProfit;
+      const nonFasilitasPart = fiscalNetProfit - fasilitasPart;
+      taxPayable = roundRupiah(fasilitasPart * 0.11 + nonFasilitasPart * 0.22);
+      appliedRule = 'Pasal 17 & Pasal 31E UU PPh (Tarif Proporsional 11% & 22%)';
+      citationSet.add('Pasal 17 & 31E UU PPh — Tarif Proporsional 11% / 22%');
+    }
+  }
+
+  const pph29Underpayment = roundRupiah(
+    Math.max(0, taxPayable - foreignTaxCreditPph24 - installmentPph25Paid),
+  );
+  const netProfitAfterTaxForDividend = roundRupiah(commercialNetProfit - taxPayable);
+
+  return {
+    engine: 'V-Tax Auto-Fiscal Engine by VentureAM Group',
+    fiscalYear,
+    taxRegime,
+    grossTurnover,
+    commercialNetProfit: roundRupiah(commercialNetProfit),
+    fiscalNetProfit: roundRupiah(fiscalNetProfit),
+    totalPositiveCorrection: roundRupiah(totalPositiveCorrection),
+    totalNegativeCorrection: roundRupiah(totalNegativeCorrection),
+    taxPayable,
+    foreignTaxCreditPph24: roundRupiah(foreignTaxCreditPph24),
+    installmentPph25Paid: roundRupiah(installmentPph25Paid),
+    pph29Underpayment,
+    netProfitAfterTaxForDividend,
+    appliedRule,
+    appliedLegalBasis: Array.from(citationSet),
+    worksheet,
+  };
+}
+
+export function computeVEquityDistribution(params: {
+  entityType: EntityType;
+  fiscalYear: number;
+  netProfitAfterTax: number;
+  retainedEarningsPct: number;
+  reinvestDividendInId: boolean;
+  owners: CompanyOwner[];
+}): EquityDistributionResult {
+  const {
+    entityType,
+    fiscalYear,
+    netProfitAfterTax,
+    retainedEarningsPct,
+    reinvestDividendInId,
+    owners,
+  } = params;
+
+  if (retainedEarningsPct < 0 || retainedEarningsPct > 100) {
+    throw new Error('Persentase Laba Ditahan harus di antara 0% sampai 100%.');
+  }
+  const totalPct = round2(owners.reduce((s, o) => s + o.profitSharePercentage, 0));
+  if (owners.length === 0 || Math.abs(totalPct - 100) > 0.05) {
+    throw new Error(`Total porsi bagi hasil pemilik harus 100% (saat ini ${totalPct}%).`);
+  }
+
+  const baseProfit = Math.max(0, roundRupiah(netProfitAfterTax));
+  const retainedEarningsAmount = roundRupiah((baseProfit * retainedEarningsPct) / 100);
+  const distributableProfit = Math.max(0, baseProfit - retainedEarningsAmount);
+
+  let totalPphWithheld = 0;
+  let totalNetDistributed = 0;
+
+  const allocations = owners.map((owner) => {
+    const grossDividend = roundRupiah((distributableProfit * owner.profitSharePercentage) / 100);
+    let pphFinal10 = 0;
+    let taxTreatmentNote = '';
+
+    if (entityType === 'CV' || entityType === 'FIRMA') {
+      pphFinal10 = 0;
+      taxTreatmentNote = `Bukan Objek PPh (Bagian laba ${entityType === 'CV' ? 'CV' : 'Firma'})`;
+    } else if (owner.ownerTaxType === 'WP_BADAN') {
+      pphFinal10 = 0;
+      taxTreatmentNote = 'PPh 0% (Dividen WP Badan DN — Pasal 4(3)f UU PPh)';
+    } else if (reinvestDividendInId) {
+      pphFinal10 = 0;
+      taxTreatmentNote = 'PPh 0% (Reinvestasi UU HPP)';
+    } else {
+      pphFinal10 = roundRupiah(grossDividend * 0.1);
+      taxTreatmentNote = 'PPh Final 10% (Pasal 17 ayat 2c UU PPh)';
+    }
+
+    const netReceived = grossDividend - pphFinal10;
+    totalPphWithheld += pphFinal10;
+    totalNetDistributed += netReceived;
+
+    return {
+      ownerId: owner.id,
+      ownerName: owner.ownerName,
+      role: owner.role,
+      ownerTaxType: owner.ownerTaxType,
+      profitSharePercentage: owner.profitSharePercentage,
+      grossDividend,
+      pphFinal10,
+      netReceived,
+      taxTreatmentNote,
+    };
+  });
+
+  return {
+    entityType,
+    fiscalYear,
+    netProfitAfterTax: baseProfit,
+    retainedEarningsPct,
+    retainedEarningsAmount,
+    distributableProfit,
+    reinvestDividendInId,
+    totalPphWithheld,
+    totalNetDistributed,
+    allocations,
+  };
+}
+
+export function formatIDR(amount: number, showSign = false): string {
+  const abs = Math.abs(Math.round(amount));
+  const formatted = new Intl.NumberFormat('id-ID').format(abs);
+  if (amount < 0) return `-Rp ${formatted}`;
+  if (showSign && amount > 0) return `+Rp ${formatted}`;
+  return `Rp ${formatted}`;
+}
+
+export function formatShortIDR(amount: number): string {
+  const abs = Math.abs(amount);
+  const sign = amount < 0 ? '-' : '';
+  if (abs >= 1_000_000_000) return `${sign}Rp ${(abs / 1_000_000_000).toFixed(2).replace('.', ',')} M`;
+  if (abs >= 1_000_000) return `${sign}Rp ${(abs / 1_000_000).toFixed(1).replace('.', ',')} Jt`;
+  return formatIDR(amount);
+}
+
+export function escapeCsvCell(value: string | number): string {
+  const raw = String(value);
+  // Mitigate CSV formula injection
+  const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+  return `"${safe.replace(/"/g, '""')}"`;
+}
+
+export function buildCoretaxCsv(reconciliation: FiscalReconciliationResult, companyName: string): string {
+  const lines: string[] = [];
+  lines.push(['VentureLedger ERP by VentureAM Group — Kertas Kerja Rekonsiliasi Fiskal Coretax'].map(escapeCsvCell).join(','));
+  lines.push(['Nama Entitas', companyName, 'Tahun Pajak', reconciliation.fiscalYear, 'Rezim Pajak', reconciliation.taxRegime].map(escapeCsvCell).join(','));
+  lines.push('');
+  lines.push(['Kode Akun', 'Nama Akun', 'Kategori', 'Komersial (Rp)', 'Koreksi Positif (Rp)', 'Koreksi Negatif (Rp)', 'Fiskal (Rp)', 'Dasar Pasal UU PPh'].map(escapeCsvCell).join(','));
+  for (const row of reconciliation.worksheet) {
+    lines.push([
+      row.code,
+      row.accountName,
+      row.category,
+      row.commercial,
+      row.positiveCorrection,
+      row.negativeCorrection,
+      row.fiscal,
+      row.legalCitation,
+    ].map(escapeCsvCell).join(','));
+  }
+  lines.push('');
+  lines.push(['Laba Bersih Komersial', reconciliation.commercialNetProfit].map(escapeCsvCell).join(','));
+  lines.push(['Total Koreksi Positif', reconciliation.totalPositiveCorrection].map(escapeCsvCell).join(','));
+  lines.push(['Total Koreksi Negatif', reconciliation.totalNegativeCorrection].map(escapeCsvCell).join(','));
+  lines.push(['Penghasilan Neto Fiskal', reconciliation.fiscalNetProfit].map(escapeCsvCell).join(','));
+  lines.push(['PPh Terutang', reconciliation.taxPayable].map(escapeCsvCell).join(','));
+  lines.push(['Kredit Pajak PPh 24', reconciliation.foreignTaxCreditPph24].map(escapeCsvCell).join(','));
+  lines.push(['Angsuran PPh 25', reconciliation.installmentPph25Paid].map(escapeCsvCell).join(','));
+  lines.push(['PPh Pasal 29 Kurang Bayar', reconciliation.pph29Underpayment].map(escapeCsvCell).join(','));
+  lines.push(['Dasar Aturan', reconciliation.appliedRule].map(escapeCsvCell).join(','));
+  return '\uFEFF' + lines.join('\r\n');
+}
+
+export interface DemoWorkspaceState {
+  company: CompanyProfile;
+  accounts: ChartOfAccount[];
+  owners: CompanyOwner[];
+  items: InventoryItem[];
+  batches: InventoryBatch[];
+  journals: JournalEntry[];
+  closingHistory: ClosingHistoryRecord[];
+}
+
+export function createDemoWorkspace(): DemoWorkspaceState {
+  const companyId = 'demo-ventuream-nusantara';
+  const company: CompanyProfile = {
+    id: companyId,
+    name: 'PT Kopi Nusantara Mandiri',
+    entityType: 'PT_UMUM',
+    accountingStandard: 'SAK_EP',
+    inventoryMethod: 'FIFO',
+    taxRegime: 'PPH_BADAN_UMUM',
+    npwp: '09.452.810.3-014.000',
+    address: 'Jl. Kemang Raya No. 42, Jakarta Selatan',
+    fiscalYearStartMonth: 1,
+  };
+
+  const accounts: ChartOfAccount[] = buildCoaTemplate(company.entityType).map((tpl, idx) => ({
+    id: `demo-acc-${idx + 1}`,
+    companyId,
+    ...tpl,
+  }));
+
+  const owners: CompanyOwner[] = [
+    {
+      id: 'demo-owner-1',
+      companyId,
+      ownerName: 'Rendra Pratama',
+      ownerTaxType: 'WP_OP',
+      role: 'Direktur Utama',
+      profitSharePercentage: 60,
+      capitalContribution: 300_000_000,
+    },
+    {
+      id: 'demo-owner-2',
+      companyId,
+      ownerName: 'Nadia Kartika',
+      ownerTaxType: 'WP_OP',
+      role: 'Komisaris / Investor',
+      profitSharePercentage: 40,
+      capitalContribution: 200_000_000,
+    },
+  ];
+
+  const items: InventoryItem[] = [
+    {
+      id: 'demo-item-1',
+      companyId,
+      sku: 'SKU-001',
+      name: 'Kopi Arabika Gayo 1Kg',
+      unit: 'Kg',
+      defaultSellingPrice: 140_000,
+      reorderPoint: 150,
+    },
+    {
+      id: 'demo-item-2',
+      companyId,
+      sku: 'SKU-002',
+      name: 'Kopi Robusta Temanggung 1Kg',
+      unit: 'Kg',
+      defaultSellingPrice: 95_000,
+      reorderPoint: 200,
+    },
+    {
+      id: 'demo-item-3',
+      companyId,
+      sku: 'SKU-003',
+      name: 'Kemasan Valve Premium (Box 500pcs)',
+      unit: 'Box',
+      defaultSellingPrice: 620_000,
+      reorderPoint: 20,
+    },
+  ];
+
+  const batches: InventoryBatch[] = [
+    {
+      id: 'demo-batch-1',
+      companyId,
+      itemId: 'demo-item-1',
+      batchCode: 'BCH-GYO-2601',
+      receivedDate: '2026-01-12',
+      qtyReceived: 1_200,
+      qtyRemaining: 740,
+      unitCost: 88_000,
+      referenceNo: 'PO-2026-001',
+    },
+    {
+      id: 'demo-batch-2',
+      companyId,
+      itemId: 'demo-item-1',
+      batchCode: 'BCH-GYO-2604',
+      receivedDate: '2026-04-08',
+      qtyReceived: 900,
+      qtyRemaining: 900,
+      unitCost: 92_000,
+      referenceNo: 'PO-2026-014',
+    },
+    {
+      id: 'demo-batch-3',
+      companyId,
+      itemId: 'demo-item-2',
+      batchCode: 'BCH-RBT-2602',
+      receivedDate: '2026-02-05',
+      qtyReceived: 1_500,
+      qtyRemaining: 820,
+      unitCost: 58_000,
+      referenceNo: 'PO-2026-005',
+    },
+    {
+      id: 'demo-batch-4',
+      companyId,
+      itemId: 'demo-item-3',
+      batchCode: 'BCH-KMS-2603',
+      receivedDate: '2026-03-19',
+      qtyReceived: 120,
+      qtyRemaining: 50,
+      unitCost: 400_000,
+      referenceNo: 'PO-2026-009',
+    },
+  ];
+
+  const journals: JournalEntry[] = [
+    {
+      id: 'demo-jrn-1',
+      companyId,
+      entryDate: '2026-01-02',
+      referenceType: 'OPENING',
+      referenceNo: 'OPN-2026-001',
+      description: 'Setoran modal awal & saldo kas operasional tahun berjalan',
+      lines: [
+        { id: 'dl-1', accountCode: '1102', accountName: 'Bank Operasional', debit: 380_000_000, credit: 0 },
+        { id: 'dl-2', accountCode: '1101', accountName: 'Kas Operasional', debit: 40_000_000, credit: 0 },
+        { id: 'dl-3', accountCode: '1601', accountName: 'Aset Tetap (Peralatan & Kendaraan)', debit: 80_000_000, credit: 0 },
+        { id: 'dl-4', accountCode: '3101', accountName: 'Modal Disetor Pemegang Saham', debit: 0, credit: 500_000_000 },
+      ],
+    },
+    {
+      id: 'demo-jrn-2',
+      companyId,
+      entryDate: '2026-01-12',
+      referenceType: 'PURCHASE',
+      referenceNo: 'PO-2026-001',
+      description: 'Pembelian batch awal Kopi Arabika Gayo, Robusta & Kemasan',
+      lines: [
+        { id: 'dl-5', accountCode: '1301', accountName: 'Persediaan Barang Dagang (FIFO)', debit: 275_400_000, credit: 0 },
+        { id: 'dl-6', accountCode: '1102', accountName: 'Bank Operasional', debit: 0, credit: 205_400_000 },
+        { id: 'dl-7', accountCode: '2101', accountName: 'Utang Usaha', debit: 0, credit: 70_000_000 },
+      ],
+    },
+    {
+      id: 'demo-jrn-3',
+      companyId,
+      entryDate: '2026-02-20',
+      referenceType: 'SALE',
+      referenceNo: 'INV-2026-018',
+      description: 'Penjualan grosir Kopi Arabika Gayo & Robusta ke jaringan kedai Jakarta',
+      lines: [
+        { id: 'dl-8', accountCode: '1102', accountName: 'Bank Operasional', debit: 460_000_000, credit: 0 },
+        { id: 'dl-9', accountCode: '4101', accountName: 'Penjualan Barang Dagang', debit: 0, credit: 460_000_000 },
+        { id: 'dl-10', accountCode: '5101', accountName: 'Beban Pokok Penjualan (HPP FIFO)', debit: 256_000_000, credit: 0 },
+        { id: 'dl-11', accountCode: '1301', accountName: 'Persediaan Barang Dagang (FIFO)', debit: 0, credit: 256_000_000 },
+      ],
+    },
+    {
+      id: 'demo-jrn-4',
+      companyId,
+      entryDate: '2026-03-14',
+      referenceType: 'PURCHASE',
+      referenceNo: 'PO-2026-014',
+      description: 'Restok layer ke-2 Kopi Arabika Gayo 900 Kg @ Rp 92.000',
+      lines: [
+        { id: 'dl-12', accountCode: '1301', accountName: 'Persediaan Barang Dagang (FIFO)', debit: 196_080_000, credit: 0 },
+        { id: 'dl-13', accountCode: '1102', accountName: 'Bank Operasional', debit: 0, credit: 146_080_000 },
+        { id: 'dl-14', accountCode: '2101', accountName: 'Utang Usaha', debit: 0, credit: 50_000_000 },
+      ],
+    },
+    {
+      id: 'demo-jrn-5',
+      companyId,
+      entryDate: '2026-06-25',
+      referenceType: 'SALE',
+      referenceNo: 'INV-2026-074',
+      description: 'Penjualan B2B Horeca Q2 & Kemasan Valve Premium',
+      lines: [
+        { id: 'dl-15', accountCode: '1102', accountName: 'Bank Operasional', debit: 340_000_000, credit: 0 },
+        { id: 'dl-16', accountCode: '1201', accountName: 'Piutang Usaha', debit: 50_000_000, credit: 0 },
+        { id: 'dl-17', accountCode: '4101', accountName: 'Penjualan Barang Dagang', debit: 0, credit: 390_000_000 },
+        { id: 'dl-18', accountCode: '5101', accountName: 'Beban Pokok Penjualan (HPP FIFO)', debit: 214_000_000, credit: 0 },
+        { id: 'dl-19', accountCode: '1301', accountName: 'Persediaan Barang Dagang (FIFO)', debit: 0, credit: 214_000_000 },
+      ],
+    },
+    {
+      id: 'demo-jrn-6',
+      companyId,
+      entryDate: '2026-08-30',
+      referenceType: 'EXPENSE',
+      referenceNo: 'EXP-2026-041',
+      description: 'Beban gaji tim, sewa roastery, listrik, internet & promosi digital',
+      lines: [
+        { id: 'dl-20', accountCode: '6101', accountName: 'Beban Gaji & Tunjangan', debit: 96_000_000, credit: 0 },
+        { id: 'dl-21', accountCode: '6102', accountName: 'Beban Sewa Kantor & Gudang', debit: 36_000_000, credit: 0 },
+        { id: 'dl-22', accountCode: '6103', accountName: 'Beban Listrik, Internet & Pemasaran', debit: 15_000_000, credit: 0 },
+        { id: 'dl-23', accountCode: '1102', accountName: 'Bank Operasional', debit: 0, credit: 147_000_000 },
+      ],
+    },
+    {
+      id: 'demo-jrn-7',
+      companyId,
+      entryDate: '2026-09-10',
+      referenceType: 'OTHER_INCOME',
+      referenceNo: 'INC-2026-003',
+      description: 'Penerimaan dividen saham dalam negeri dari penyertaan PT Mitra Distribusi',
+      lines: [
+        { id: 'dl-24', accountCode: '1102', accountName: 'Bank Operasional', debit: 10_000_000, credit: 0 },
+        { id: 'dl-25', accountCode: '4202', accountName: 'Pendapatan Dividen Saham DN', debit: 0, credit: 10_000_000 },
+      ],
+    },
+    {
+      id: 'demo-jrn-8',
+      companyId,
+      entryDate: '2026-10-05',
+      referenceType: 'EXPENSE',
+      referenceNo: 'EXP-2026-052',
+      description: 'Denda keterlambatan pelaporan SPT Masa (koreksi fiskal positif)',
+      lines: [
+        { id: 'dl-26', accountCode: '6105', accountName: 'Beban Sanksi & Denda Pajak', debit: 3_000_000, credit: 0 },
+        { id: 'dl-27', accountCode: '1101', accountName: 'Kas Operasional', debit: 0, credit: 3_000_000 },
+      ],
+    },
+  ];
+
+  // Wait: verify inventory batch value matches 1301 balance!
+  // Let's check exact sum of batches:
+  // 740*88,000 = 65,120,000
+  // 900*92,000 = 82,800,000
+  // 820*58,000 = 47,560,000
+  // 50*400,000 = 20,000,000
+  // Total = 215,480,000.
+  // Journal 1301: 275,400,000 + 196,080,000 - 256,000,000 - 214,000,000 = 1,480,000! Oops!
+  // Fix PO-2026-014 and PO-2026-001 so 1301 ledger balance == exact FIFO inventory sum (215,480,000)!
+  // Sales HPP total = 256M + 214M = 470M. Needed purchases = 470M + 215,480,000 = 685,480,000!
+  // Make PO-2026-001 = 435,480,000 (cash 365,480,000 + utang 70,000,000) and PO-2026-014 = 250,000,000 (cash 200,000,000 + utang 50,000,000)
+  // And ensure Bank stays positive: Opening Bank 680,000,000 -> Capital 800,000,000
+  journals[0].lines = [
+    { id: 'dl-1', accountCode: '1102', accountName: 'Bank Operasional', debit: 680_000_000, credit: 0 },
+    { id: 'dl-2', accountCode: '1101', accountName: 'Kas Operasional', debit: 40_000_000, credit: 0 },
+    { id: 'dl-3', accountCode: '1601', accountName: 'Aset Tetap (Peralatan & Kendaraan)', debit: 80_000_000, credit: 0 },
+    { id: 'dl-4', accountCode: '3101', accountName: 'Modal Disetor Pemegang Saham', debit: 0, credit: 800_000_000 },
+  ];
+  journals[1].lines = [
+    { id: 'dl-5', accountCode: '1301', accountName: 'Persediaan Barang Dagang (FIFO)', debit: 435_480_000, credit: 0 },
+    { id: 'dl-6', accountCode: '1102', accountName: 'Bank Operasional', debit: 0, credit: 365_480_000 },
+    { id: 'dl-7', accountCode: '2101', accountName: 'Utang Usaha', debit: 0, credit: 70_000_000 },
+  ];
+  journals[3].lines = [
+    { id: 'dl-12', accountCode: '1301', accountName: 'Persediaan Barang Dagang (FIFO)', debit: 250_000_000, credit: 0 },
+    { id: 'dl-13', accountCode: '1102', accountName: 'Bank Operasional', debit: 0, credit: 200_000_000 },
+    { id: 'dl-14', accountCode: '2101', accountName: 'Utang Usaha', debit: 0, credit: 50_000_000 },
+  ];
+
+  return {
+    company,
+    accounts,
+    owners,
+    items,
+    batches,
+    journals: [...journals].reverse(),
+    closingHistory: [],
+  };
+}

@@ -1,0 +1,6 @@
+{
+  "name": "VentureLedger ERP by VentureAM Group",
+  "description": "Platform akuntansi, kartu stok FIFO, buku besar otomatis SAK EMKM & SAK EP, rekonsiliasi fiskal V-Tax Coretax, dan pembagian dividen multi-owner untuk UMKM Indonesia.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
