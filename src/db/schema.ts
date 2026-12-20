@@ -146,3 +146,27 @@ export const closingDistributions = pgTable('closing_distributions', {
   allocationsJson: text('allocations_json').notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
+
+export const stockMovements = pgTable('stock_movements', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  companyId: uuid('company_id')
+    .references(() => companies.id, { onDelete: 'cascade' })
+    .notNull(),
+  itemId: uuid('item_id')
+    .references(() => inventoryItems.id, { onDelete: 'cascade' })
+    .notNull(),
+  movementDate: text('movement_date').notNull(), // YYYY-MM-DD
+  direction: text('direction').notNull(), // IN | OUT
+  reason: text('reason').notNull(), // PURCHASE | SALE | INTERNAL_USAGE | DAMAGED | RETURN_IN | RETURN_OUT | PRODUCTION_IN | ADJUSTMENT_IN | ADJUSTMENT_OUT
+  referenceNo: text('reference_no').notNull(),
+  qty: numeric('qty', { precision: 14, scale: 2 }).notNull(),
+  unitCost: numeric('unit_cost', { precision: 18, scale: 2 }).notNull().default('0'),
+  totalValue: numeric('total_value', { precision: 18, scale: 2 }).notNull().default('0'),
+  balanceAfter: numeric('balance_after', { precision: 14, scale: 2 }).notNull().default('0'),
+  notes: text('notes').notNull().default(''),
+  journalEntryId: uuid('journal_entry_id').references(() => journalEntries.id, {
+    onDelete: 'set null',
+  }),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+

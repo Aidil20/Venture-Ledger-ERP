@@ -7,6 +7,8 @@ import type {
   CoaTemplateItem,
   CompanyOwner,
   CompanyProfile,
+  DailyStockMutationReport,
+  DailyStockMutationRow,
   EntityType,
   EquityDistributionResult,
   FifoConsumptionResult,
@@ -16,9 +18,14 @@ import type {
   IncomeStatementReport,
   InventoryBatch,
   InventoryItem,
+  ItemStockSummary,
   JournalEntry,
   JournalLine,
   PaymentMethod,
+  StockAlertStatus,
+  StockMovementDirection,
+  StockMovementReason,
+  StockMovementRecord,
   TaxRegime,
   TaxWorksheetRow,
 } from './erp-types.ts';
@@ -788,6 +795,303 @@ export function buildCoretaxCsv(reconciliation: FiscalReconciliationResult, comp
   return '\uFEFF' + lines.join('\r\n');
 }
 
+export const STOCK_REASON_LABELS: Record<StockMovementReason, string> = {
+  PURCHASE: 'Pembelian Stok',
+  SALE: 'Penjualan (POS / Faktur)',
+  RETURN_IN: 'Retur Pelanggan',
+  PRODUCTION_IN: 'Hasil Produksi',
+  ADJUSTMENT_IN: 'Penyesuaian Masuk',
+  INTERNAL_USAGE: 'Pemakaian Internal',
+  DAMAGED: 'Barang Rusak / Kedaluwarsa',
+  RETURN_OUT: 'Retur Pembelian',
+  ADJUSTMENT_OUT: 'Penyesuaian Keluar',
+};
+
+export function buildStockInJournalLines(
+  totalCost: number,
+  reason: StockMovementReason,
+  paymentMethod: PaymentMethod = 'BANK',
+): Omit<JournalLine, 'id'>[] {
+  const amount = round2(totalCost);
+  if (reason === 'PURCHASE') {
+    return buildPurchaseJournalLines(amount, paymentMethod);
+  }
+  const lines = [
+    { accountCode: '1301', accountName: 'Persediaan Barang Dagang (FIFO)', debit: amount, credit: 0 },
+    { accountCode: '5101', accountName: 'Beban Pokok Penjualan (HPP FIFO)', debit: 0, credit: amount },
+  ];
+  assertBalancedJournal(lines);
+  return lines;
+}
+
+export function buildStockOutJournalLines(
+  totalCogs: number,
+  reason: StockMovementReason,
+  paymentMethod: PaymentMethod = 'CREDIT',
+): Omit<JournalLine, 'id'>[] {
+  const amount = round2(totalCogs);
+  let debitAccount = { code: '5101', name: 'Beban Pokok Penjualan (HPP FIFO)' };
+  if (reason === 'INTERNAL_USAGE') {
+    debitAccount = { code: '6103', name: 'Beban Listrik, Internet & Pemasaran' };
+  } else if (reason === 'RETURN_OUT') {
+    const settlement = getSettlementAccount(paymentMethod, 'PURCHASE');
+    debitAccount = settlement;
+  }
+  const lines = [
+    { accountCode: debitAccount.code, accountName: debitAccount.name, debit: amount, credit: 0 },
+    { accountCode: '1301', accountName: 'Persediaan Barang Dagang (FIFO)', debit: 0, credit: amount },
+  ];
+  assertBalancedJournal(lines);
+  return lines;
+}
+
+export function computeStockSummaryAndAlerts(
+  items: InventoryItem[],
+  batches: InventoryBatch[],
+): ItemStockSummary[] {
+  const batchesByItem = new Map<string, InventoryBatch[]>();
+  for (const b of batches) {
+    const list = batchesByItem.get(b.itemId) ?? [];
+    list.push(b);
+    batchesByItem.set(b.itemId, list);
+  }
+
+  const summaries: ItemStockSummary[] = items.map((item) => {
+    const itemBatches = batchesByItem.get(item.id) ?? [];
+    const activeBatches = itemBatches.filter((b) => b.qtyRemaining > 0);
+    const currentStock = round2(itemBatches.reduce((s, b) => s + b.qtyRemaining, 0));
+    const fifoValue = roundRupiah(
+      itemBatches.reduce((s, b) => s + b.qtyRemaining * b.unitCost, 0),
+    );
+    const avgUnitCost = currentStock > 0 ? round2(fifoValue / currentStock) : 0;
+
+    let status: StockAlertStatus = 'SAFE';
+    if (currentStock <= 0) {
+      status = 'OUT_OF_STOCK';
+    } else if (currentStock <= item.reorderPoint) {
+      status = 'LOW_STOCK';
+    }
+    const shortageQty = status === 'SAFE' ? 0 : round2(Math.max(0, item.reorderPoint - currentStock));
+
+    return {
+      item,
+      currentStock,
+      fifoValue,
+      avgUnitCost,
+      activeBatchCount: activeBatches.length,
+      status,
+      shortageQty,
+    };
+  });
+
+  const severityOrder: Record<StockAlertStatus, number> = {
+    OUT_OF_STOCK: 0,
+    LOW_STOCK: 1,
+    SAFE: 2,
+  };
+
+  return summaries.sort((a, b) => {
+    const sev = severityOrder[a.status] - severityOrder[b.status];
+    if (sev !== 0) return sev;
+    return a.item.sku.localeCompare(b.item.sku);
+  });
+}
+
+export function computeDailyStockMutationReport(
+  items: InventoryItem[],
+  batches: InventoryBatch[],
+  movements: StockMovementRecord[],
+  filters: {
+    startDate: string;
+    endDate: string;
+    itemId?: string | 'ALL';
+    direction?: 'ALL' | StockMovementDirection;
+  },
+): DailyStockMutationReport {
+  const itemIdFilter = filters.itemId && filters.itemId !== 'ALL' ? filters.itemId : 'ALL';
+  const dirFilter = filters.direction && filters.direction !== 'ALL' ? filters.direction : 'ALL';
+
+  const currentStockByItem = new Map<string, number>();
+  for (const item of items) currentStockByItem.set(item.id, 0);
+  for (const b of batches) {
+    currentStockByItem.set(b.itemId, round2((currentStockByItem.get(b.itemId) ?? 0) + b.qtyRemaining));
+  }
+
+  const targetItems =
+    itemIdFilter === 'ALL' ? items : items.filter((i) => i.id === itemIdFilter);
+  const targetItemIds = new Set(targetItems.map((i) => i.id));
+  const itemMap = new Map(items.map((i) => [i.id, i]));
+
+  // Compute opening stock on startDate by rolling back all movements >= startDate from currentStock
+  const netSinceStartByItem = new Map<string, number>();
+  for (const m of movements) {
+    if (!targetItemIds.has(m.itemId)) continue;
+    if (m.movementDate >= filters.startDate) {
+      const delta = m.direction === 'IN' ? m.qty : -m.qty;
+      netSinceStartByItem.set(m.itemId, round2((netSinceStartByItem.get(m.itemId) ?? 0) + delta));
+    }
+  }
+
+  const runningBalance = new Map<string, number>();
+  for (const item of targetItems) {
+    const cur = currentStockByItem.get(item.id) ?? 0;
+    const netSinceStart = netSinceStartByItem.get(item.id) ?? 0;
+    runningBalance.set(item.id, round2(Math.max(0, cur - netSinceStart)));
+  }
+
+  // Group all in-range movements by date + itemId in chronological order for accurate daily roll-forward
+  const inRangeAll = movements
+    .filter(
+      (m) =>
+        targetItemIds.has(m.itemId) &&
+        m.movementDate >= filters.startDate &&
+        m.movementDate <= filters.endDate,
+    )
+    .sort((a, b) => {
+      const d = a.movementDate.localeCompare(b.movementDate);
+      if (d !== 0) return d;
+      return (a.createdAt ?? a.id).localeCompare(b.createdAt ?? b.id);
+    });
+
+  const bucketMap = new Map<
+    string,
+    { date: string; itemId: string; qtyIn: number; qtyOut: number; valueIn: number; valueOut: number; txCount: number }
+  >();
+  for (const m of inRangeAll) {
+    const key = `${m.movementDate}__${m.itemId}`;
+    const existing = bucketMap.get(key) ?? {
+      date: m.movementDate,
+      itemId: m.itemId,
+      qtyIn: 0,
+      qtyOut: 0,
+      valueIn: 0,
+      valueOut: 0,
+      txCount: 0,
+    };
+    if (m.direction === 'IN') {
+      existing.qtyIn = round2(existing.qtyIn + m.qty);
+      existing.valueIn = round2(existing.valueIn + m.totalValue);
+    } else {
+      existing.qtyOut = round2(existing.qtyOut + m.qty);
+      existing.valueOut = round2(existing.valueOut + m.totalValue);
+    }
+    existing.txCount += 1;
+    bucketMap.set(key, existing);
+  }
+
+  const orderedBuckets = Array.from(bucketMap.values()).sort((a, b) => {
+    const d = a.date.localeCompare(b.date);
+    if (d !== 0) return d;
+    const skuA = itemMap.get(a.itemId)?.sku ?? '';
+    const skuB = itemMap.get(b.itemId)?.sku ?? '';
+    return skuA.localeCompare(skuB);
+  });
+
+  const dailyRowsAll: DailyStockMutationRow[] = orderedBuckets.map((b) => {
+    const item = itemMap.get(b.itemId)!;
+    const openingStock = runningBalance.get(b.itemId) ?? 0;
+    const closingStock = round2(openingStock + b.qtyIn - b.qtyOut);
+    runningBalance.set(b.itemId, closingStock);
+    return {
+      date: b.date,
+      itemId: b.itemId,
+      sku: item.sku,
+      itemName: item.name,
+      unit: item.unit,
+      openingStock,
+      qtyIn: b.qtyIn,
+      qtyOut: b.qtyOut,
+      closingStock,
+      valueIn: roundRupiah(b.valueIn),
+      valueOut: roundRupiah(b.valueOut),
+      txCount: b.txCount,
+    };
+  });
+
+  const rows = dailyRowsAll
+    .filter((r) => {
+      if (dirFilter === 'IN') return r.qtyIn > 0;
+      if (dirFilter === 'OUT') return r.qtyOut > 0;
+      return true;
+    })
+    .reverse(); // Newest date first in table
+
+  const filteredMovements = inRangeAll
+    .filter((m) => (dirFilter === 'ALL' ? true : m.direction === dirFilter))
+    .reverse();
+
+  const totalQtyIn = round2(filteredMovements.filter((m) => m.direction === 'IN').reduce((s, m) => s + m.qty, 0));
+  const totalQtyOut = round2(filteredMovements.filter((m) => m.direction === 'OUT').reduce((s, m) => s + m.qty, 0));
+  const totalValueIn = roundRupiah(
+    filteredMovements.filter((m) => m.direction === 'IN').reduce((s, m) => s + m.totalValue, 0),
+  );
+  const totalValueOut = roundRupiah(
+    filteredMovements.filter((m) => m.direction === 'OUT').reduce((s, m) => s + m.totalValue, 0),
+  );
+
+  return {
+    startDate: filters.startDate,
+    endDate: filters.endDate,
+    itemId: itemIdFilter,
+    direction: dirFilter,
+    totalQtyIn,
+    totalQtyOut,
+    totalValueIn,
+    totalValueOut,
+    totalTransactions: filteredMovements.length,
+    rows,
+    movements: filteredMovements,
+  };
+}
+
+export function buildStockMutationCsv(report: DailyStockMutationReport, companyName: string): string {
+  const lines: string[] = [];
+  lines.push(['VentureLedger ERP by VentureAM Group — Laporan Mutasi Stok Harian'].map(escapeCsvCell).join(','));
+  lines.push(['Nama Entitas', companyName, 'Periode', `${report.startDate} s.d. ${report.endDate}`].map(escapeCsvCell).join(','));
+  lines.push('');
+  lines.push(['RINGKASAN MUTASI HARIAN'].map(escapeCsvCell).join(','));
+  lines.push(
+    ['Tanggal', 'SKU', 'Nama Barang', 'Satuan', 'Stok Awal', 'Masuk (+)', 'Keluar (-)', 'Stok Akhir', 'Nilai Masuk (Rp)', 'Nilai Keluar (Rp)', 'Jumlah Transaksi']
+      .map(escapeCsvCell)
+      .join(','),
+  );
+  for (const r of report.rows) {
+    lines.push(
+      [r.date, r.sku, r.itemName, r.unit, r.openingStock, r.qtyIn, r.qtyOut, r.closingStock, r.valueIn, r.valueOut, r.txCount]
+        .map(escapeCsvCell)
+        .join(','),
+    );
+  }
+  lines.push('');
+  lines.push(['RINCIAN TRANSAKSI MUTASI STOK'].map(escapeCsvCell).join(','));
+  lines.push(
+    ['Tanggal', 'No. Referensi', 'SKU', 'Nama Barang', 'Arah', 'Keterangan / Jenis', 'Qty', 'Satuan', 'Harga Pokok / Unit (Rp)', 'Total Nilai (Rp)', 'Saldo Akhir', 'Catatan']
+      .map(escapeCsvCell)
+      .join(','),
+  );
+  for (const m of report.movements) {
+    lines.push(
+      [
+        m.movementDate,
+        m.referenceNo,
+        m.sku,
+        m.itemName,
+        m.direction === 'IN' ? 'MASUK' : 'KELUAR',
+        STOCK_REASON_LABELS[m.reason] ?? m.reason,
+        m.qty,
+        m.unit,
+        m.unitCost,
+        m.totalValue,
+        m.balanceAfter,
+        m.notes,
+      ]
+        .map(escapeCsvCell)
+        .join(','),
+    );
+  }
+  return '\uFEFF' + lines.join('\r\n');
+}
+
 export interface DemoWorkspaceState {
   company: CompanyProfile;
   accounts: ChartOfAccount[];
@@ -796,6 +1100,7 @@ export interface DemoWorkspaceState {
   batches: InventoryBatch[];
   journals: JournalEntry[];
   closingHistory: ClosingHistoryRecord[];
+  stockMovements: StockMovementRecord[];
 }
 
 export function createDemoWorkspace(): DemoWorkspaceState {
@@ -865,7 +1170,7 @@ export function createDemoWorkspace(): DemoWorkspaceState {
       name: 'Kemasan Valve Premium (Box 500pcs)',
       unit: 'Box',
       defaultSellingPrice: 620_000,
-      reorderPoint: 20,
+      reorderPoint: 60,
     },
   ];
 
@@ -1055,6 +1360,161 @@ export function createDemoWorkspace(): DemoWorkspaceState {
     { id: 'dl-14', accountCode: '2101', accountName: 'Utang Usaha', debit: 0, credit: 50_000_000 },
   ];
 
+  const stockMovements: StockMovementRecord[] = [
+    {
+      id: 'demo-mov-7',
+      companyId,
+      itemId: 'demo-item-3',
+      sku: 'SKU-003',
+      itemName: 'Kemasan Valve Premium (Box 500pcs)',
+      unit: 'Box',
+      movementDate: '2026-06-25',
+      direction: 'OUT',
+      reason: 'SALE',
+      referenceNo: 'INV-2026-074',
+      qty: 70,
+      unitCost: 400_000,
+      totalValue: 28_000_000,
+      balanceAfter: 50,
+      notes: 'Penjualan B2B Horeca Q2',
+      journalEntryId: 'demo-jrn-5',
+      createdAt: '2026-06-25T10:30:00.000Z',
+    },
+    {
+      id: 'demo-mov-6',
+      companyId,
+      itemId: 'demo-item-2',
+      sku: 'SKU-002',
+      itemName: 'Kopi Robusta Temanggung 1Kg',
+      unit: 'Kg',
+      movementDate: '2026-06-25',
+      direction: 'OUT',
+      reason: 'SALE',
+      referenceNo: 'INV-2026-074',
+      qty: 380,
+      unitCost: 58_000,
+      totalValue: 22_040_000,
+      balanceAfter: 820,
+      notes: 'Penjualan B2B Horeca Q2',
+      journalEntryId: 'demo-jrn-5',
+      createdAt: '2026-06-25T10:15:00.000Z',
+    },
+    {
+      id: 'demo-mov-5',
+      companyId,
+      itemId: 'demo-item-1',
+      sku: 'SKU-001',
+      itemName: 'Kopi Arabika Gayo 1Kg',
+      unit: 'Kg',
+      movementDate: '2026-04-08',
+      direction: 'IN',
+      reason: 'PURCHASE',
+      referenceNo: 'PO-2026-014',
+      qty: 900,
+      unitCost: 92_000,
+      totalValue: 82_800_000,
+      balanceAfter: 1_640,
+      notes: 'Restok layer ke-2 Arabika Gayo',
+      journalEntryId: 'demo-jrn-4',
+      createdAt: '2026-04-08T09:00:00.000Z',
+    },
+    {
+      id: 'demo-mov-4',
+      companyId,
+      itemId: 'demo-item-3',
+      sku: 'SKU-003',
+      itemName: 'Kemasan Valve Premium (Box 500pcs)',
+      unit: 'Box',
+      movementDate: '2026-03-19',
+      direction: 'IN',
+      reason: 'PURCHASE',
+      referenceNo: 'PO-2026-009',
+      qty: 120,
+      unitCost: 400_000,
+      totalValue: 48_000_000,
+      balanceAfter: 120,
+      notes: 'Pembelian kemasan valve dari pemasok',
+      journalEntryId: 'demo-jrn-2',
+      createdAt: '2026-03-19T08:45:00.000Z',
+    },
+    {
+      id: 'demo-mov-3',
+      companyId,
+      itemId: 'demo-item-2',
+      sku: 'SKU-002',
+      itemName: 'Kopi Robusta Temanggung 1Kg',
+      unit: 'Kg',
+      movementDate: '2026-02-20',
+      direction: 'OUT',
+      reason: 'SALE',
+      referenceNo: 'INV-2026-018',
+      qty: 300,
+      unitCost: 58_000,
+      totalValue: 17_400_000,
+      balanceAfter: 1_200,
+      notes: 'Penjualan grosir jaringan kedai Jakarta',
+      journalEntryId: 'demo-jrn-3',
+      createdAt: '2026-02-20T14:20:00.000Z',
+    },
+    {
+      id: 'demo-mov-2',
+      companyId,
+      itemId: 'demo-item-1',
+      sku: 'SKU-001',
+      itemName: 'Kopi Arabika Gayo 1Kg',
+      unit: 'Kg',
+      movementDate: '2026-02-20',
+      direction: 'OUT',
+      reason: 'SALE',
+      referenceNo: 'INV-2026-018',
+      qty: 460,
+      unitCost: 88_000,
+      totalValue: 40_480_000,
+      balanceAfter: 740,
+      notes: 'Penjualan grosir jaringan kedai Jakarta',
+      journalEntryId: 'demo-jrn-3',
+      createdAt: '2026-02-20T14:00:00.000Z',
+    },
+    {
+      id: 'demo-mov-1b',
+      companyId,
+      itemId: 'demo-item-2',
+      sku: 'SKU-002',
+      itemName: 'Kopi Robusta Temanggung 1Kg',
+      unit: 'Kg',
+      movementDate: '2026-02-05',
+      direction: 'IN',
+      reason: 'PURCHASE',
+      referenceNo: 'PO-2026-005',
+      qty: 1_500,
+      unitCost: 58_000,
+      totalValue: 87_000_000,
+      balanceAfter: 1_500,
+      notes: 'Pembelian batch awal Kopi Robusta Temanggung',
+      journalEntryId: 'demo-jrn-2',
+      createdAt: '2026-02-05T09:10:00.000Z',
+    },
+    {
+      id: 'demo-mov-1a',
+      companyId,
+      itemId: 'demo-item-1',
+      sku: 'SKU-001',
+      itemName: 'Kopi Arabika Gayo 1Kg',
+      unit: 'Kg',
+      movementDate: '2026-01-12',
+      direction: 'IN',
+      reason: 'PURCHASE',
+      referenceNo: 'PO-2026-001',
+      qty: 1_200,
+      unitCost: 88_000,
+      totalValue: 105_600_000,
+      balanceAfter: 1_200,
+      notes: 'Pembelian batch awal Kopi Arabika Gayo',
+      journalEntryId: 'demo-jrn-2',
+      createdAt: '2026-01-12T08:30:00.000Z',
+    },
+  ];
+
   return {
     company,
     accounts,
@@ -1063,5 +1523,6 @@ export function createDemoWorkspace(): DemoWorkspaceState {
     batches,
     journals: [...journals].reverse(),
     closingHistory: [],
+    stockMovements,
   };
 }

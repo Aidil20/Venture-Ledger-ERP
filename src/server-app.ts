@@ -6,17 +6,20 @@ import {
   createInventoryItem,
   executeProfitDistribution,
   getCompanyReports,
+  getDailyStockMutations,
   getOrCreateUser,
   listUserCompanies,
   recordExpenseOrOtherIncome,
   recordInventoryPurchase,
   recordInventorySale,
+  recordStockMovement,
   replaceCompanyOwners,
   setupCompany,
   updateCompanySettings,
+  updateInventoryItem,
 } from './db/erp-service.ts';
-import { buildCoretaxCsv } from './shared/erp-engine.ts';
-import type { AccountingStandard, TaxRegime } from './shared/erp-types.ts';
+import { buildCoretaxCsv, buildStockMutationCsv } from './shared/erp-engine.ts';
+import type { AccountingStandard, StockMovementDirection, TaxRegime } from './shared/erp-types.ts';
 
 dotenv.config();
 
@@ -68,6 +71,36 @@ const itemCreateSchema = z.object({
   unit: z.string().min(1).max(24).default('Pcs'),
   defaultSellingPrice: z.number().min(0),
   reorderPoint: z.number().min(0).default(10),
+});
+
+const itemUpdateSchema = z.object({
+  name: z.string().min(2).max(160).optional(),
+  unit: z.string().min(1).max(24).optional(),
+  defaultSellingPrice: z.number().min(0).optional(),
+  reorderPoint: z.number().min(0).optional(),
+});
+
+const stockMovementSchema = z.object({
+  itemId: z.string().uuid(),
+  movementDate: z.string().regex(dateRegex),
+  direction: z.enum(['IN', 'OUT']),
+  reason: z.enum([
+    'PURCHASE',
+    'SALE',
+    'INTERNAL_USAGE',
+    'DAMAGED',
+    'RETURN_IN',
+    'RETURN_OUT',
+    'PRODUCTION_IN',
+    'ADJUSTMENT_IN',
+    'ADJUSTMENT_OUT',
+  ]),
+  referenceNo: z.string().min(2).max(60),
+  qty: z.number().positive(),
+  unitCost: z.number().min(0).optional(),
+  paymentMethod: z.enum(['CASH', 'BANK', 'CREDIT']).optional(),
+  notes: z.string().max(300).optional(),
+  postJournal: z.boolean().default(true),
 });
 
 const purchaseSchema = z.object({
@@ -291,6 +324,113 @@ app.post('/api/v1/inventory/sales', requireAuth, async (req: AuthRequest, res) =
     res.status(201).json(result);
   } catch (error) {
     handleRouteError(res, error, 'Gagal memproses penjualan & HPP FIFO.');
+  }
+});
+
+app.patch('/api/v1/inventory/items/:id', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const companyId = getCompanyIdHeader(req);
+    if (!companyId) {
+      res.status(400).json({ error: 'Header X-Company-ID wajib diisi UUID valid.' });
+      return;
+    }
+    const itemId = req.params.id;
+    if (!z.string().uuid().safeParse(itemId).success) {
+      res.status(400).json({ error: 'ID barang tidak valid.' });
+      return;
+    }
+    const payload = itemUpdateSchema.parse(req.body);
+    const dbUser = await getOrCreateUser(req.user!.uid, req.user!.email ?? '', req.user!.name ?? '');
+    const item = await updateInventoryItem(companyId, dbUser.id, itemId, payload);
+    res.json({ item });
+  } catch (error) {
+    handleRouteError(res, error, 'Gagal memperbarui pengaturan barang & stok minimum.');
+  }
+});
+
+app.post('/api/v1/inventory/movements', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const companyId = getCompanyIdHeader(req);
+    if (!companyId) {
+      res.status(400).json({ error: 'Header X-Company-ID wajib diisi UUID valid.' });
+      return;
+    }
+    const payload = stockMovementSchema.parse(req.body);
+    const dbUser = await getOrCreateUser(req.user!.uid, req.user!.email ?? '', req.user!.name ?? '');
+    const result = await recordStockMovement(companyId, dbUser.id, payload);
+    res.status(201).json(result);
+  } catch (error) {
+    handleRouteError(res, error, 'Gagal mencatat mutasi barang masuk / keluar.');
+  }
+});
+
+app.get('/api/v1/inventory/mutations', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const companyId = getCompanyIdHeader(req);
+    if (!companyId) {
+      res.status(400).json({ error: 'Header X-Company-ID wajib diisi UUID valid.' });
+      return;
+    }
+    const startDate = String(req.query.startDate ?? '2026-01-01');
+    const endDate = String(req.query.endDate ?? '2026-12-31');
+    if (!dateRegex.test(startDate) || !dateRegex.test(endDate)) {
+      res.status(400).json({ error: 'Format tanggal harus YYYY-MM-DD.' });
+      return;
+    }
+    const itemIdRaw = String(req.query.itemId ?? 'ALL');
+    const dirRaw = String(req.query.direction ?? 'ALL');
+    const direction: 'ALL' | StockMovementDirection =
+      dirRaw === 'IN' || dirRaw === 'OUT' ? dirRaw : 'ALL';
+    const itemId = itemIdRaw !== 'ALL' && z.string().uuid().safeParse(itemIdRaw).success ? itemIdRaw : 'ALL';
+
+    const dbUser = await getOrCreateUser(req.user!.uid, req.user!.email ?? '', req.user!.name ?? '');
+    const { report } = await getDailyStockMutations(companyId, dbUser.id, {
+      startDate,
+      endDate,
+      itemId,
+      direction,
+    });
+    res.json(report);
+  } catch (error) {
+    handleRouteError(res, error, 'Gagal memuat laporan mutasi stok harian.');
+  }
+});
+
+app.get('/api/v1/export/stock-mutations-csv', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const companyId = getCompanyIdHeader(req);
+    if (!companyId) {
+      res.status(400).json({ error: 'Header X-Company-ID wajib diisi UUID valid.' });
+      return;
+    }
+    const startDate = String(req.query.startDate ?? '2026-01-01');
+    const endDate = String(req.query.endDate ?? '2026-12-31');
+    if (!dateRegex.test(startDate) || !dateRegex.test(endDate)) {
+      res.status(400).json({ error: 'Format tanggal harus YYYY-MM-DD.' });
+      return;
+    }
+    const itemIdRaw = String(req.query.itemId ?? 'ALL');
+    const dirRaw = String(req.query.direction ?? 'ALL');
+    const direction: 'ALL' | StockMovementDirection =
+      dirRaw === 'IN' || dirRaw === 'OUT' ? dirRaw : 'ALL';
+    const itemId = itemIdRaw !== 'ALL' && z.string().uuid().safeParse(itemIdRaw).success ? itemIdRaw : 'ALL';
+
+    const dbUser = await getOrCreateUser(req.user!.uid, req.user!.email ?? '', req.user!.name ?? '');
+    const { company, report } = await getDailyStockMutations(companyId, dbUser.id, {
+      startDate,
+      endDate,
+      itemId,
+      direction,
+    });
+    const csv = buildStockMutationCsv(report, company.name);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="Mutasi_Stok_${startDate}_${endDate}.csv"`,
+    );
+    res.send(csv);
+  } catch (error) {
+    handleRouteError(res, error, 'Gagal mengekspor laporan mutasi stok.');
   }
 });
 

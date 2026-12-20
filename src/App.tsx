@@ -5,6 +5,7 @@ import { Sidebar } from './components/Sidebar';
 import { LandingGate } from './components/LandingGate';
 import { CompanySetupModal } from './components/CompanySetupModal';
 import { DashboardView } from './components/views/DashboardView';
+import { InventoryManagementView } from './components/views/InventoryManagementView';
 import { PurchasesView, SalesView } from './components/views/InventoryViews';
 import { ExpensesView } from './components/views/ExpensesView';
 import { FinancialReportsView, JournalLedgerView } from './components/views/LedgerReportsViews';
@@ -14,6 +15,7 @@ import type { AccountingStandard } from './shared/erp-types';
 
 const SECTION_TITLES: Record<NavSection, string> = {
   dashboard: 'Dasbor Ringkasan',
+  inventory: 'Manajemen Inventori',
   sales: 'Penjualan Stok (POS / Faktur)',
   purchases: 'Pembelian Stok (FIFO)',
   expenses: 'Catat Biaya & Pendapatan Lainnya',
@@ -139,6 +141,7 @@ const WorkspaceShell: React.FC = () => {
           ) : (
             <>
               {activeNav === 'dashboard' && <DashboardView />}
+              {activeNav === 'inventory' && <InventoryManagementView />}
               {activeNav === 'sales' && <SalesView />}
               {activeNav === 'purchases' && <PurchasesView />}
               {activeNav === 'expenses' && <ExpensesView />}

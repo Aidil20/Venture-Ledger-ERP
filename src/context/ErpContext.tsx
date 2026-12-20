@@ -8,7 +8,12 @@ import {
   buildCoretaxCsv,
   buildPurchaseJournalLines,
   buildSaleJournalLines,
+  buildStockInJournalLines,
+  buildStockMutationCsv,
+  buildStockOutJournalLines,
+  computeDailyStockMutationReport,
   computeFifoConsumption,
+  computeStockSummaryAndAlerts,
   computeVEquityDistribution,
   createDemoWorkspace,
   generateBalanceSheet,
@@ -30,14 +35,19 @@ import type {
   IncomeStatementReport,
   InventoryBatch,
   InventoryItem,
+  ItemStockSummary,
   JournalEntry,
   OwnerTaxType,
   PaymentMethod,
+  StockMovementDirection,
+  StockMovementReason,
+  StockMovementRecord,
   TaxRegime,
 } from '../shared/erp-types';
 
 export type NavSection =
   | 'dashboard'
+  | 'inventory'
   | 'sales'
   | 'purchases'
   | 'expenses'
@@ -101,6 +111,19 @@ export interface CreateItemPayload {
   reorderPoint: number;
 }
 
+export interface CreateStockMovementPayload {
+  itemId: string;
+  movementDate: string;
+  direction: StockMovementDirection;
+  reason: StockMovementReason;
+  referenceNo: string;
+  qty: number;
+  unitCost?: number;
+  paymentMethod?: PaymentMethod;
+  notes?: string;
+  postJournal?: boolean;
+}
+
 interface ToastMessage {
   id: string;
   type: 'success' | 'error' | 'info';
@@ -118,21 +141,25 @@ interface DemoStoreShape {
   batchesByCompany: Record<string, InventoryBatch[]>;
   journalsByCompany: Record<string, JournalEntry[]>;
   closingByCompany: Record<string, ClosingHistoryRecord[]>;
+  stockMovementsByCompany?: Record<string, StockMovementRecord[]>;
 }
 
 function loadDemoStore(): DemoStoreShape {
+  const seed = createDemoWorkspace();
   try {
     const raw = localStorage.getItem(DEMO_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as DemoStoreShape;
       if (parsed?.companies?.length > 0 && parsed.activeCompanyId) {
+        if (!parsed.stockMovementsByCompany) {
+          parsed.stockMovementsByCompany = { [seed.company.id]: seed.stockMovements };
+        }
         return parsed;
       }
     }
   } catch {
     // ignore corrupt localStorage
   }
-  const seed = createDemoWorkspace();
   return {
     activeCompanyId: seed.company.id,
     companies: [seed.company],
@@ -142,6 +169,7 @@ function loadDemoStore(): DemoStoreShape {
     batchesByCompany: { [seed.company.id]: seed.batches },
     journalsByCompany: { [seed.company.id]: seed.journals },
     closingByCompany: { [seed.company.id]: seed.closingHistory },
+    stockMovementsByCompany: { [seed.company.id]: seed.stockMovements },
   };
 }
 
@@ -171,6 +199,9 @@ interface ErpContextValue {
   owners: CompanyOwner[];
   items: InventoryItem[];
   batches: InventoryBatch[];
+  stockMovements: StockMovementRecord[];
+  stockSummaries: ItemStockSummary[];
+  lowStockCount: number;
   journals: JournalEntry[];
   closingHistory: ClosingHistoryRecord[];
 
@@ -193,6 +224,8 @@ interface ErpContextValue {
   updateCompany: (patch: Partial<Pick<CompanyProfile, 'name' | 'entityType' | 'accountingStandard' | 'taxRegime' | 'npwp' | 'address'>>) => Promise<void>;
   saveOwners: (owners: Omit<CompanyOwner, 'id' | 'companyId'>[]) => Promise<void>;
   addInventoryItem: (payload: CreateItemPayload) => Promise<void>;
+  updateInventoryItem: (itemId: string, patch: Partial<Pick<InventoryItem, 'name' | 'unit' | 'defaultSellingPrice' | 'reorderPoint'>>) => Promise<void>;
+  submitStockMovement: (payload: CreateStockMovementPayload) => Promise<void>;
   submitPurchase: (payload: CreatePurchasePayload) => Promise<void>;
   submitSale: (payload: CreateSalePayload) => Promise<void>;
   submitExpense: (payload: CreateExpensePayload) => Promise<void>;
@@ -201,6 +234,12 @@ interface ErpContextValue {
     reinvestDividendInId: boolean;
   }) => Promise<void>;
   exportCoretaxCsv: () => void;
+  exportStockMutationsCsv: (filters: {
+    startDate: string;
+    endDate: string;
+    itemId?: string | 'ALL';
+    direction?: 'ALL' | StockMovementDirection;
+  }) => void;
 }
 
 const ErpContext = createContext<ErpContextValue | null>(null);
@@ -221,6 +260,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [cloudOwners, setCloudOwners] = useState<CompanyOwner[]>([]);
   const [cloudItems, setCloudItems] = useState<InventoryItem[]>([]);
   const [cloudBatches, setCloudBatches] = useState<InventoryBatch[]>([]);
+  const [cloudStockMovements, setCloudStockMovements] = useState<StockMovementRecord[]>([]);
   const [cloudJournals, setCloudJournals] = useState<JournalEntry[]>([]);
   const [cloudClosingHistory, setCloudClosingHistory] = useState<ClosingHistoryRecord[]>([]);
 
@@ -289,6 +329,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setCloudOwners(body.owners ?? []);
         setCloudItems(body.items ?? []);
         setCloudBatches(body.batches ?? []);
+        setCloudStockMovements(body.stockMovements ?? []);
         setCloudJournals(body.journals ?? []);
         setCloudClosingHistory(body.closingHistory ?? []);
         setCloudCompanies((prev) =>
@@ -379,6 +420,24 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ? demoStore.batchesByCompany[activeCompany.id] ?? []
         : cloudBatches,
     [mode, activeCompany, demoStore.batchesByCompany, cloudBatches],
+  );
+
+  const stockMovements = useMemo(
+    () =>
+      mode === 'demo' && activeCompany
+        ? demoStore.stockMovementsByCompany?.[activeCompany.id] ?? []
+        : cloudStockMovements,
+    [mode, activeCompany, demoStore.stockMovementsByCompany, cloudStockMovements],
+  );
+
+  const stockSummaries = useMemo(
+    () => computeStockSummaryAndAlerts(items, batches),
+    [items, batches],
+  );
+
+  const lowStockCount = useMemo(
+    () => stockSummaries.filter((s) => s.status !== 'SAFE').length,
+    [stockSummaries],
   );
 
   const journals = useMemo(
@@ -514,6 +573,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       batchesByCompany: { [seed.company.id]: seed.batches },
       journalsByCompany: { [seed.company.id]: seed.journals },
       closingByCompany: { [seed.company.id]: seed.closingHistory },
+      stockMovementsByCompany: { [seed.company.id]: seed.stockMovements },
     };
     setDemoStore(fresh);
     setPph24Credit(0);
@@ -637,6 +697,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           batchesByCompany: { ...prev.batchesByCompany, [companyId]: [] },
           journalsByCompany: { ...prev.journalsByCompany, [companyId]: newJournals },
           closingByCompany: { ...prev.closingByCompany, [companyId]: [] },
+          stockMovementsByCompany: { ...(prev.stockMovementsByCompany ?? {}), [companyId]: [] },
         }));
         notify('success', `Entitas "${newCo.name}" berhasil didaftarkan.`);
         return;
@@ -759,12 +820,174 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [activeCompany, mode, items, loadCloudWorkspace, notify],
   );
 
+  const updateInventoryItem = useCallback(
+    async (
+      itemId: string,
+      patch: Partial<Pick<InventoryItem, 'name' | 'unit' | 'defaultSellingPrice' | 'reorderPoint'>>,
+    ) => {
+      if (!activeCompany) return;
+      if (mode === 'demo') {
+        setDemoStore((prev) => ({
+          ...prev,
+          itemsByCompany: {
+            ...prev.itemsByCompany,
+            [activeCompany.id]: (prev.itemsByCompany[activeCompany.id] ?? []).map((i) =>
+              i.id === itemId ? { ...i, ...patch } : i,
+            ),
+          },
+        }));
+        notify('success', 'Pengaturan stok minimum barang diperbarui.');
+        return;
+      }
+      const res = await authFetch(`/api/v1/inventory/items/${itemId}`, {
+        method: 'PATCH',
+        headers: { 'X-Company-ID': activeCompany.id },
+        body: JSON.stringify(patch),
+      });
+      const body = await res.json();
+      if (!res.ok) throw new Error(body.error || 'Gagal memperbarui barang.');
+      await loadCloudWorkspace(activeCompany.id);
+      notify('success', 'Pengaturan stok minimum barang tersimpan.');
+    },
+    [activeCompany, mode, loadCloudWorkspace, notify],
+  );
+
+  const submitStockMovement = useCallback(
+    async (payload: CreateStockMovementPayload) => {
+      if (!activeCompany) return;
+      if (mode === 'demo') {
+        const item = items.find((i) => i.id === payload.itemId);
+        if (!item) throw new Error('SKU barang tidak ditemukan.');
+        if (payload.qty <= 0) throw new Error('Kuantitas wajib lebih besar dari 0.');
+
+        const workingBatches = batches.map((b) => ({ ...b }));
+        const beforeQty = round2(
+          workingBatches.filter((b) => b.itemId === item.id).reduce((s, b) => s + b.qtyRemaining, 0),
+        );
+        let unitCost = round2(payload.unitCost ?? 0);
+        let totalValue = 0;
+        let balanceAfter = beforeQty;
+        let newJournal: JournalEntry | null = null;
+        const shouldPost = payload.postJournal !== false;
+
+        if (payload.direction === 'IN') {
+          if (unitCost <= 0) throw new Error('Harga pokok satuan barang masuk wajib lebih besar dari 0.');
+          totalValue = round2(payload.qty * unitCost);
+          workingBatches.push({
+            id: `demo-batch-${Date.now()}`,
+            companyId: activeCompany.id,
+            itemId: item.id,
+            batchCode: `BCH-${item.sku.slice(-3)}-${Date.now().toString().slice(-4)}`,
+            receivedDate: payload.movementDate,
+            qtyReceived: payload.qty,
+            qtyRemaining: payload.qty,
+            unitCost,
+            referenceNo: payload.referenceNo,
+          });
+          balanceAfter = round2(beforeQty + payload.qty);
+          if (shouldPost) {
+            const rawLines = buildStockInJournalLines(totalValue, payload.reason, payload.paymentMethod ?? 'BANK');
+            newJournal = {
+              id: `demo-jrn-${Date.now()}`,
+              companyId: activeCompany.id,
+              entryDate: payload.movementDate,
+              referenceType: payload.reason === 'PURCHASE' ? 'PURCHASE' : 'MANUAL',
+              referenceNo: payload.referenceNo,
+              description: payload.notes?.trim() || `Barang masuk (${payload.reason}) — ${item.name} (${payload.qty} ${item.unit})`,
+              lines: rawLines.map((l, idx) => ({ id: `dl-${Date.now()}-${idx}`, ...l })),
+            };
+          }
+        } else {
+          const itemBatches = workingBatches.filter((b) => b.itemId === item.id);
+          const fifo = computeFifoConsumption(itemBatches, payload.qty);
+          for (const upd of fifo.updatedBatches) {
+            const target = workingBatches.find((b) => b.id === upd.id);
+            if (target) target.qtyRemaining = upd.qtyRemaining;
+          }
+          totalValue = round2(fifo.totalCogs);
+          unitCost = payload.qty > 0 ? round2(totalValue / payload.qty) : 0;
+          balanceAfter = round2(Math.max(0, beforeQty - payload.qty));
+          if (shouldPost && totalValue > 0) {
+            const rawLines = buildStockOutJournalLines(totalValue, payload.reason, payload.paymentMethod ?? 'CREDIT');
+            newJournal = {
+              id: `demo-jrn-${Date.now()}`,
+              companyId: activeCompany.id,
+              entryDate: payload.movementDate,
+              referenceType: 'MANUAL',
+              referenceNo: payload.referenceNo,
+              description: payload.notes?.trim() || `Barang keluar (${payload.reason}) — ${item.name} (${payload.qty} ${item.unit})`,
+              lines: rawLines.map((l, idx) => ({ id: `dl-${Date.now()}-${idx}`, ...l })),
+            };
+          }
+        }
+
+        const movement: StockMovementRecord = {
+          id: `demo-mov-${Date.now()}`,
+          companyId: activeCompany.id,
+          itemId: item.id,
+          sku: item.sku,
+          itemName: item.name,
+          unit: item.unit,
+          movementDate: payload.movementDate,
+          direction: payload.direction,
+          reason: payload.reason,
+          referenceNo: payload.referenceNo,
+          qty: round2(payload.qty),
+          unitCost,
+          totalValue,
+          balanceAfter,
+          notes: payload.notes?.trim() || '',
+          journalEntryId: newJournal?.id ?? null,
+          createdAt: new Date().toISOString(),
+        };
+
+        setDemoStore((prev) => ({
+          ...prev,
+          batchesByCompany: { ...prev.batchesByCompany, [activeCompany.id]: workingBatches },
+          journalsByCompany: {
+            ...prev.journalsByCompany,
+            [activeCompany.id]: newJournal
+              ? [newJournal, ...(prev.journalsByCompany[activeCompany.id] ?? [])]
+              : prev.journalsByCompany[activeCompany.id] ?? [],
+          },
+          stockMovementsByCompany: {
+            ...(prev.stockMovementsByCompany ?? {}),
+            [activeCompany.id]: [movement, ...(prev.stockMovementsByCompany?.[activeCompany.id] ?? [])],
+          },
+        }));
+
+        notify(
+          'success',
+          `${payload.direction === 'IN' ? 'Barang masuk' : 'Barang keluar'} ${payload.referenceNo} (${payload.qty} ${item.unit} ${item.sku}) tercatat${newJournal ? ' & jurnal diposting.' : '.'}`,
+        );
+        return;
+      }
+
+      const res = await authFetch('/api/v1/inventory/movements', {
+        method: 'POST',
+        headers: { 'X-Company-ID': activeCompany.id },
+        body: JSON.stringify(payload),
+      });
+      const body = await res.json();
+      if (!res.ok) throw new Error(body.error || 'Gagal mencatat mutasi stok.');
+      await loadCloudWorkspace(activeCompany.id);
+      notify(
+        'success',
+        `${payload.direction === 'IN' ? 'Barang masuk' : 'Barang keluar'} ${payload.referenceNo} tersimpan ke server.`,
+      );
+    },
+    [activeCompany, mode, items, batches, loadCloudWorkspace, notify],
+  );
+
   const submitPurchase = useCallback(
     async (payload: CreatePurchasePayload) => {
       if (!activeCompany) return;
       if (mode === 'demo') {
         const item = items.find((i) => i.id === payload.itemId);
         if (!item) throw new Error('Barang tidak ditemukan.');
+        const beforeQty = round2(
+          batches.filter((b) => b.itemId === item.id).reduce((s, b) => s + b.qtyRemaining, 0),
+        );
         const totalCost = round2(payload.qty * payload.unitCost);
         const batch: InventoryBatch = {
           id: `demo-batch-${Date.now()}`,
@@ -789,6 +1012,25 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             `Pembelian stok ${item.name} (${payload.qty} ${item.unit} @ Rp ${Math.round(payload.unitCost).toLocaleString('id-ID')})`,
           lines: rawLines.map((l, idx) => ({ id: `dl-${Date.now()}-${idx}`, ...l })),
         };
+        const movement: StockMovementRecord = {
+          id: `demo-mov-${Date.now()}`,
+          companyId: activeCompany.id,
+          itemId: item.id,
+          sku: item.sku,
+          itemName: item.name,
+          unit: item.unit,
+          movementDate: payload.entryDate,
+          direction: 'IN',
+          reason: 'PURCHASE',
+          referenceNo: payload.referenceNo,
+          qty: round2(payload.qty),
+          unitCost: round2(payload.unitCost),
+          totalValue: totalCost,
+          balanceAfter: round2(beforeQty + payload.qty),
+          notes: payload.description?.trim() || `Pembelian stok ${item.name}`,
+          journalEntryId: entry.id,
+          createdAt: new Date().toISOString(),
+        };
         setDemoStore((prev) => ({
           ...prev,
           batchesByCompany: {
@@ -798,6 +1040,10 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           journalsByCompany: {
             ...prev.journalsByCompany,
             [activeCompany.id]: [entry, ...(prev.journalsByCompany[activeCompany.id] ?? [])],
+          },
+          stockMovementsByCompany: {
+            ...(prev.stockMovementsByCompany ?? {}),
+            [activeCompany.id]: [movement, ...(prev.stockMovementsByCompany?.[activeCompany.id] ?? [])],
           },
         }));
         notify('success', `Pembelian ${payload.referenceNo} berhasil diposting. Layer FIFO & jurnal diperbarui.`);
@@ -814,7 +1060,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       await loadCloudWorkspace(activeCompany.id);
       notify('success', `Pembelian ${payload.referenceNo} & jurnal FIFO berhasil diposting.`);
     },
-    [activeCompany, mode, items, loadCloudWorkspace, notify],
+    [activeCompany, mode, items, batches, loadCloudWorkspace, notify],
   );
 
   const submitSale = useCallback(
@@ -825,11 +1071,14 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         let totalCogs = 0;
         const workingBatches = batches.map((b) => ({ ...b }));
         const names: string[] = [];
+        const newMovements: StockMovementRecord[] = [];
+        const jrnId = `demo-jrn-${Date.now()}`;
 
         for (const reqItem of payload.items) {
           const item = items.find((i) => i.sku.toUpperCase() === reqItem.sku.toUpperCase());
           if (!item) throw new Error(`SKU ${reqItem.sku} tidak ditemukan.`);
           const itemBatches = workingBatches.filter((b) => b.itemId === item.id);
+          const beforeQty = round2(itemBatches.reduce((s, b) => s + b.qtyRemaining, 0));
           const fifo = computeFifoConsumption(itemBatches, reqItem.qty);
           for (const upd of fifo.updatedBatches) {
             const target = workingBatches.find((b) => b.id === upd.id);
@@ -838,11 +1087,30 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           totalRev += round2(reqItem.qty * reqItem.unitPrice);
           totalCogs += fifo.totalCogs;
           names.push(`${item.name} (${reqItem.qty} ${item.unit})`);
+          newMovements.push({
+            id: `demo-mov-${Date.now()}-${item.sku}`,
+            companyId: activeCompany.id,
+            itemId: item.id,
+            sku: item.sku,
+            itemName: item.name,
+            unit: item.unit,
+            movementDate: payload.entryDate,
+            direction: 'OUT',
+            reason: 'SALE',
+            referenceNo: payload.invoiceNo,
+            qty: round2(reqItem.qty),
+            unitCost: reqItem.qty > 0 ? round2(fifo.totalCogs / reqItem.qty) : 0,
+            totalValue: round2(fifo.totalCogs),
+            balanceAfter: round2(Math.max(0, beforeQty - reqItem.qty)),
+            notes: payload.description?.trim() || 'Penjualan stok (POS / Faktur)',
+            journalEntryId: jrnId,
+            createdAt: new Date().toISOString(),
+          });
         }
 
         const rawLines = buildSaleJournalLines(totalRev, totalCogs, payload.paymentMethod);
         const entry: JournalEntry = {
-          id: `demo-jrn-${Date.now()}`,
+          id: jrnId,
           companyId: activeCompany.id,
           entryDate: payload.entryDate,
           referenceType: 'SALE',
@@ -856,6 +1124,10 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           journalsByCompany: {
             ...prev.journalsByCompany,
             [activeCompany.id]: [entry, ...(prev.journalsByCompany[activeCompany.id] ?? [])],
+          },
+          stockMovementsByCompany: {
+            ...(prev.stockMovementsByCompany ?? {}),
+            [activeCompany.id]: [...newMovements, ...(prev.stockMovementsByCompany?.[activeCompany.id] ?? [])],
           },
         }));
         notify(
@@ -1062,6 +1334,30 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     notify('success', 'Kertas Kerja Rekonsiliasi Fiskal (CSV/Excel) berhasil diunduh.');
   }, [fiscalReconciliation, activeCompany, fiscalYear, notify]);
 
+  const exportStockMutationsCsv = useCallback(
+    (filters: {
+      startDate: string;
+      endDate: string;
+      itemId?: string | 'ALL';
+      direction?: 'ALL' | StockMovementDirection;
+    }) => {
+      if (!activeCompany) return;
+      const report = computeDailyStockMutationReport(items, batches, stockMovements, filters);
+      const csv = buildStockMutationCsv(report, activeCompany.name);
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `Mutasi_Stok_${activeCompany.name.replace(/[^a-zA-Z0-9]/g, '_')}_${filters.startDate}_${filters.endDate}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      notify('success', 'Laporan Mutasi Stok Harian (CSV) berhasil diunduh.');
+    },
+    [activeCompany, items, batches, stockMovements, notify],
+  );
+
   const value: ErpContextValue = {
     mode,
     authReady,
@@ -1087,6 +1383,9 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     owners,
     items,
     batches,
+    stockMovements,
+    stockSummaries,
+    lowStockCount,
     journals,
     closingHistory,
     incomeStatement,
@@ -1105,11 +1404,14 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     updateCompany,
     saveOwners,
     addInventoryItem,
+    updateInventoryItem,
+    submitStockMovement,
     submitPurchase,
     submitSale,
     submitExpense,
     submitProfitClosing,
     exportCoretaxCsv,
+    exportStockMutationsCsv,
   };
 
   return <ErpContext.Provider value={value}>{children}</ErpContext.Provider>;

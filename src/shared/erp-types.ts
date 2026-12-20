@@ -218,3 +218,78 @@ export interface ClosingHistoryRecord {
   journalReferenceNo: string;
   allocations: OwnerDividendResult[];
 }
+
+export type StockMovementDirection = 'IN' | 'OUT';
+
+export type StockMovementReason =
+  | 'PURCHASE'
+  | 'SALE'
+  | 'INTERNAL_USAGE'
+  | 'DAMAGED'
+  | 'RETURN_IN'
+  | 'RETURN_OUT'
+  | 'PRODUCTION_IN'
+  | 'ADJUSTMENT_IN'
+  | 'ADJUSTMENT_OUT';
+
+export type StockAlertStatus = 'OUT_OF_STOCK' | 'LOW_STOCK' | 'SAFE';
+
+export interface StockMovementRecord {
+  id: string;
+  companyId: string;
+  itemId: string;
+  sku: string;
+  itemName: string;
+  unit: string;
+  movementDate: string; // YYYY-MM-DD
+  direction: StockMovementDirection;
+  reason: StockMovementReason;
+  referenceNo: string;
+  qty: number;
+  unitCost: number;
+  totalValue: number;
+  balanceAfter: number;
+  notes: string;
+  journalEntryId?: string | null;
+  createdAt?: string;
+}
+
+export interface ItemStockSummary {
+  item: InventoryItem;
+  currentStock: number;
+  fifoValue: number;
+  avgUnitCost: number;
+  activeBatchCount: number;
+  status: StockAlertStatus;
+  shortageQty: number;
+}
+
+export interface DailyStockMutationRow {
+  date: string;
+  itemId: string;
+  sku: string;
+  itemName: string;
+  unit: string;
+  openingStock: number;
+  qtyIn: number;
+  qtyOut: number;
+  closingStock: number;
+  valueIn: number;
+  valueOut: number;
+  txCount: number;
+}
+
+export interface DailyStockMutationReport {
+  startDate: string;
+  endDate: string;
+  itemId: string | 'ALL';
+  direction: 'ALL' | StockMovementDirection;
+  totalQtyIn: number;
+  totalQtyOut: number;
+  totalValueIn: number;
+  totalValueOut: number;
+  totalTransactions: number;
+  rows: DailyStockMutationRow[];
+  movements: StockMovementRecord[];
+}
+

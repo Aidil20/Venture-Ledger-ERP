@@ -24,6 +24,7 @@ export const DashboardView: React.FC = () => {
     balanceSheet,
     fiscalReconciliation,
     inventoryValueFifo,
+    lowStockCount,
     submitSale,
     submitPurchase,
     submitExpense,
@@ -170,7 +171,18 @@ export const DashboardView: React.FC = () => {
             {formatIDR(inventoryValueFifo)}
           </div>
           <div className="mt-1 text-xs text-slate-500">
-            {items.length} SKU aktif · {batches.filter((b) => b.qtyRemaining > 0).length} layer stok
+            {items.length} SKU aktif ·{' '}
+            {lowStockCount > 0 ? (
+              <button
+                type="button"
+                onClick={() => setActiveNav('inventory')}
+                className="font-medium text-amber-700 hover:text-amber-900 underline underline-offset-2"
+              >
+                {lowStockCount} stok menipis
+              </button>
+            ) : (
+              <span>{batches.filter((b) => b.qtyRemaining > 0).length} layer stok</span>
+            )}
           </div>
         </div>
 

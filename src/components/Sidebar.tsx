@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   BookOpen,
+  Boxes,
   Building2,
   Calculator,
   FileBarChart2,
@@ -29,6 +30,7 @@ const NAV_GROUPS: NavGroup[] = [
     label: 'Operasional (V-Core)',
     items: [
       { id: 'dashboard', title: 'Dasbor Ringkasan', icon: LayoutDashboard },
+      { id: 'inventory', title: 'Manajemen Inventori', icon: Boxes },
       { id: 'sales', title: 'Penjualan Stok (POS)', icon: ShoppingCart },
       { id: 'purchases', title: 'Pembelian Stok (FIFO)', icon: PackagePlus },
       { id: 'expenses', title: 'Catat Biaya & Lainnya', icon: Receipt },
@@ -60,7 +62,7 @@ interface SidebarProps {
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onCloseMobile }) => {
-  const { activeNav, setActiveNav, mode, user, handleSignOut, handleSignIn, resetDemoData } = useErp();
+  const { activeNav, setActiveNav, lowStockCount, mode, user, handleSignOut, handleSignIn, resetDemoData } = useErp();
 
   const handleSelect = (id: NavSection) => {
     setActiveNav(id);
@@ -108,7 +110,17 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onCloseMobile }) =
                       }`}
                     >
                       <Icon className="w-4 h-4 shrink-0" />
-                      <span className="truncate">{item.title}</span>
+                      <span className="truncate flex-1">{item.title}</span>
+                      {item.id === 'inventory' && lowStockCount > 0 && (
+                        <span
+                          aria-label={`${lowStockCount} stok di bawah minimum`}
+                          className={`text-[11px] font-mono tabular-nums font-semibold shrink-0 ${
+                            active ? 'text-amber-200' : 'text-amber-400'
+                          }`}
+                        >
+                          {lowStockCount}!
+                        </span>
+                      )}
                     </button>
                   </li>
                 );

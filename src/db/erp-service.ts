@@ -10,6 +10,7 @@ import {
   inventoryItems,
   journalEntries,
   journalLines,
+  stockMovements,
   users,
 } from './schema.ts';
 import {
@@ -19,6 +20,9 @@ import {
   buildCoaTemplate,
   buildPurchaseJournalLines,
   buildSaleJournalLines,
+  buildStockInJournalLines,
+  buildStockOutJournalLines,
+  computeDailyStockMutationReport,
   computeFifoConsumption,
   computeVEquityDistribution,
   generateBalanceSheet,
@@ -43,6 +47,9 @@ import type {
   NormalBalance,
   OwnerTaxType,
   PaymentMethod,
+  StockMovementDirection,
+  StockMovementReason,
+  StockMovementRecord,
   TaxRegime,
 } from '../shared/erp-types.ts';
 
@@ -428,10 +435,57 @@ export async function getCompanyCoa(companyId: string, ownerUserId: number): Pro
   }
 }
 
+export async function getCompanyStockMovements(
+  companyId: string,
+  ownerUserId: number,
+  limitCount = 500,
+): Promise<StockMovementRecord[]> {
+  await assertCompanyOwnership(companyId, ownerUserId);
+  try {
+    const [movRows, itemRows] = await Promise.all([
+      db
+        .select()
+        .from(stockMovements)
+        .where(eq(stockMovements.companyId, companyId))
+        .orderBy(desc(stockMovements.movementDate), desc(stockMovements.createdAt))
+        .limit(limitCount),
+      db
+        .select()
+        .from(inventoryItems)
+        .where(eq(inventoryItems.companyId, companyId)),
+    ]);
+    const itemById = new Map(itemRows.map((i) => [i.id, i]));
+    return movRows.map((r) => {
+      const item = itemById.get(r.itemId);
+      return {
+        id: r.id,
+        companyId: r.companyId,
+        itemId: r.itemId,
+        sku: item?.sku ?? '-',
+        itemName: item?.name ?? 'Barang Dihapus',
+        unit: item?.unit ?? 'Pcs',
+        movementDate: r.movementDate,
+        direction: r.direction as StockMovementDirection,
+        reason: r.reason as StockMovementReason,
+        referenceNo: r.referenceNo,
+        qty: num(r.qty),
+        unitCost: num(r.unitCost),
+        totalValue: num(r.totalValue),
+        balanceAfter: num(r.balanceAfter),
+        notes: r.notes,
+        journalEntryId: r.journalEntryId,
+        createdAt: r.createdAt.toISOString(),
+      };
+    });
+  } catch (error) {
+    dbError('getCompanyStockMovements failed', error);
+  }
+}
+
 export async function getCompanyInventory(companyId: string, ownerUserId: number) {
   await assertCompanyOwnership(companyId, ownerUserId);
   try {
-    const [itemsRows, batchRows] = await Promise.all([
+    const [itemsRows, batchRows, movRows] = await Promise.all([
       db
         .select()
         .from(inventoryItems)
@@ -442,10 +496,39 @@ export async function getCompanyInventory(companyId: string, ownerUserId: number
         .from(inventoryBatches)
         .where(eq(inventoryBatches.companyId, companyId))
         .orderBy(asc(inventoryBatches.receivedDate), asc(inventoryBatches.batchCode)),
+      db
+        .select()
+        .from(stockMovements)
+        .where(eq(stockMovements.companyId, companyId))
+        .orderBy(desc(stockMovements.movementDate), desc(stockMovements.createdAt))
+        .limit(500),
     ]);
+    const itemById = new Map(itemsRows.map((i) => [i.id, i]));
     return {
       items: itemsRows.map(mapItem),
       batches: batchRows.map(mapBatch),
+      stockMovements: movRows.map((r) => {
+        const item = itemById.get(r.itemId);
+        return {
+          id: r.id,
+          companyId: r.companyId,
+          itemId: r.itemId,
+          sku: item?.sku ?? '-',
+          itemName: item?.name ?? 'Barang Dihapus',
+          unit: item?.unit ?? 'Pcs',
+          movementDate: r.movementDate,
+          direction: r.direction as StockMovementDirection,
+          reason: r.reason as StockMovementReason,
+          referenceNo: r.referenceNo,
+          qty: num(r.qty),
+          unitCost: num(r.unitCost),
+          totalValue: num(r.totalValue),
+          balanceAfter: num(r.balanceAfter),
+          notes: r.notes,
+          journalEntryId: r.journalEntryId,
+          createdAt: r.createdAt.toISOString(),
+        };
+      }),
     };
   } catch (error) {
     dbError('getCompanyInventory failed', error);
@@ -479,6 +562,42 @@ export async function createInventoryItem(
     return mapItem(row);
   } catch (error) {
     dbError('createInventoryItem failed', error);
+  }
+}
+
+export async function updateInventoryItem(
+  companyId: string,
+  ownerUserId: number,
+  itemId: string,
+  updates: {
+    name?: string;
+    unit?: string;
+    defaultSellingPrice?: number;
+    reorderPoint?: number;
+  },
+): Promise<InventoryItem> {
+  await assertCompanyOwnership(companyId, ownerUserId);
+  try {
+    const patch: Partial<typeof inventoryItems.$inferInsert> = {};
+    if (updates.name !== undefined) patch.name = updates.name.trim();
+    if (updates.unit !== undefined) patch.unit = updates.unit.trim();
+    if (updates.defaultSellingPrice !== undefined) {
+      patch.defaultSellingPrice = round2(updates.defaultSellingPrice).toFixed(2);
+    }
+    if (updates.reorderPoint !== undefined) {
+      patch.reorderPoint = round2(updates.reorderPoint).toFixed(2);
+    }
+    const [row] = await db
+      .update(inventoryItems)
+      .set(patch)
+      .where(and(eq(inventoryItems.id, itemId), eq(inventoryItems.companyId, companyId)))
+      .returning();
+    if (!row) {
+      throw new Error('VALIDATION:SKU barang tidak ditemukan.');
+    }
+    return mapItem(row);
+  } catch (error) {
+    dbError('updateInventoryItem failed', error);
   }
 }
 
@@ -557,6 +676,27 @@ export async function recordInventoryPurchase(
         })),
       );
 
+      const allItemBatches = await tx
+        .select({ qtyRemaining: inventoryBatches.qtyRemaining })
+        .from(inventoryBatches)
+        .where(and(eq(inventoryBatches.companyId, companyId), eq(inventoryBatches.itemId, item.id)));
+      const balanceAfter = round2(allItemBatches.reduce((s, b) => s + num(b.qtyRemaining), 0));
+
+      await tx.insert(stockMovements).values({
+        companyId,
+        itemId: item.id,
+        movementDate: input.entryDate,
+        direction: 'IN',
+        reason: 'PURCHASE',
+        referenceNo: input.referenceNo.trim(),
+        qty: round2(input.qty).toFixed(2),
+        unitCost: round2(input.unitCost).toFixed(2),
+        totalValue: totalCost.toFixed(2),
+        balanceAfter: balanceAfter.toFixed(2),
+        notes: input.description?.trim() || `Pembelian stok ${item.name}`,
+        journalEntryId: entry.id,
+      });
+
       return {
         batch: mapBatch(batch),
         journalEntryId: entry.id,
@@ -599,6 +739,14 @@ export async function recordInventorySale(
       const summaryParts: string[] = [];
       const allAllocations = [];
 
+      const pendingMovements: Array<{
+        itemId: string;
+        qty: number;
+        unitCost: number;
+        totalValue: number;
+        balanceAfter: number;
+      }> = [];
+
       for (const reqItem of input.items) {
         const sku = reqItem.sku.trim().toUpperCase();
         const [item] = await tx
@@ -616,6 +764,7 @@ export async function recordInventorySale(
           .where(and(eq(inventoryBatches.companyId, companyId), eq(inventoryBatches.itemId, item.id)))
           .orderBy(asc(inventoryBatches.receivedDate), asc(inventoryBatches.batchCode));
 
+        const beforeQty = batchesRaw.reduce((s, b) => s + num(b.qtyRemaining), 0);
         const fifo = computeFifoConsumption(batchesRaw.map(mapBatch), reqItem.qty);
         for (const upd of fifo.updatedBatches) {
           await tx
@@ -629,6 +778,13 @@ export async function recordInventorySale(
         totalCogs += fifo.totalCogs;
         allAllocations.push({ sku, itemName: item.name, ...fifo });
         summaryParts.push(`${item.name} (${reqItem.qty} ${item.unit})`);
+        pendingMovements.push({
+          itemId: item.id,
+          qty: round2(reqItem.qty),
+          unitCost: reqItem.qty > 0 ? round2(fifo.totalCogs / reqItem.qty) : 0,
+          totalValue: round2(fifo.totalCogs),
+          balanceAfter: round2(Math.max(0, beforeQty - reqItem.qty)),
+        });
       }
 
       const lines = buildSaleJournalLines(totalRevenue, totalCogs, input.paymentMethod);
@@ -652,6 +808,23 @@ export async function recordInventorySale(
         })),
       );
 
+      for (const mv of pendingMovements) {
+        await tx.insert(stockMovements).values({
+          companyId,
+          itemId: mv.itemId,
+          movementDate: input.entryDate,
+          direction: 'OUT',
+          reason: 'SALE',
+          referenceNo: input.invoiceNo.trim(),
+          qty: mv.qty.toFixed(2),
+          unitCost: mv.unitCost.toFixed(2),
+          totalValue: mv.totalValue.toFixed(2),
+          balanceAfter: mv.balanceAfter.toFixed(2),
+          notes: input.description?.trim() || 'Penjualan stok (POS / Faktur)',
+          journalEntryId: entry.id,
+        });
+      }
+
       return {
         status: 'success',
         system: 'VentureLedger ERP by VentureAM Group',
@@ -668,6 +841,205 @@ export async function recordInventorySale(
   } catch (error) {
     dbError('recordInventorySale failed', error);
   }
+}
+
+export async function recordStockMovement(
+  companyId: string,
+  ownerUserId: number,
+  input: {
+    itemId: string;
+    movementDate: string;
+    direction: StockMovementDirection;
+    reason: StockMovementReason;
+    referenceNo: string;
+    qty: number;
+    unitCost?: number;
+    paymentMethod?: PaymentMethod;
+    notes?: string;
+    postJournal?: boolean;
+  },
+) {
+  await assertCompanyOwnership(companyId, ownerUserId);
+  if (input.qty <= 0) {
+    throw new Error('VALIDATION:Kuantitas mutasi stok wajib lebih besar dari 0.');
+  }
+
+  try {
+    return await db.transaction(async (tx) => {
+      const [item] = await tx
+        .select()
+        .from(inventoryItems)
+        .where(and(eq(inventoryItems.id, input.itemId), eq(inventoryItems.companyId, companyId)))
+        .limit(1);
+      if (!item) {
+        throw new Error('VALIDATION:SKU barang tidak ditemukan.');
+      }
+
+      const coaRows = await tx
+        .select()
+        .from(chartOfAccounts)
+        .where(eq(chartOfAccounts.companyId, companyId));
+      const accountByCode = new Map(coaRows.map((a) => [a.code, a]));
+
+      const batchesRaw = await tx
+        .select()
+        .from(inventoryBatches)
+        .where(and(eq(inventoryBatches.companyId, companyId), eq(inventoryBatches.itemId, item.id)))
+        .orderBy(asc(inventoryBatches.receivedDate), asc(inventoryBatches.batchCode));
+      const beforeQty = round2(batchesRaw.reduce((s, b) => s + num(b.qtyRemaining), 0));
+
+      let effectiveUnitCost = round2(input.unitCost ?? 0);
+      let totalValue = 0;
+      let balanceAfter = beforeQty;
+      let journalEntryId: string | null = null;
+      const shouldPost = input.postJournal !== false;
+
+      if (input.direction === 'IN') {
+        if (effectiveUnitCost <= 0) {
+          throw new Error('VALIDATION:Harga pokok satuan barang masuk wajib lebih besar dari 0.');
+        }
+        totalValue = round2(input.qty * effectiveUnitCost);
+        const batchCode = `BCH-${item.sku.replace(/[^A-Z0-9]/g, '').slice(-4)}-${Date.now().toString().slice(-4)}`;
+        await tx.insert(inventoryBatches).values({
+          companyId,
+          itemId: item.id,
+          batchCode,
+          receivedDate: input.movementDate,
+          qtyReceived: round2(input.qty).toFixed(2),
+          qtyRemaining: round2(input.qty).toFixed(2),
+          unitCost: effectiveUnitCost.toFixed(2),
+          referenceNo: input.referenceNo.trim(),
+        });
+        balanceAfter = round2(beforeQty + input.qty);
+
+        if (shouldPost) {
+          const lines = buildStockInJournalLines(totalValue, input.reason, input.paymentMethod ?? 'BANK');
+          const [entry] = await tx
+            .insert(journalEntries)
+            .values({
+              companyId,
+              entryDate: input.movementDate,
+              referenceType: input.reason === 'PURCHASE' ? 'PURCHASE' : 'MANUAL',
+              referenceNo: input.referenceNo.trim(),
+              description:
+                input.notes?.trim() ||
+                `Barang masuk (${input.reason}) — ${item.name} (${input.qty} ${item.unit})`,
+            })
+            .returning();
+          await tx.insert(journalLines).values(
+            lines.map((l) => ({
+              journalId: entry.id,
+              accountId: accountByCode.get(l.accountCode)!.id,
+              debit: l.debit.toFixed(2),
+              credit: l.credit.toFixed(2),
+            })),
+          );
+          journalEntryId = entry.id;
+        }
+      } else {
+        const fifo = computeFifoConsumption(batchesRaw.map(mapBatch), input.qty);
+        for (const upd of fifo.updatedBatches) {
+          await tx
+            .update(inventoryBatches)
+            .set({ qtyRemaining: upd.qtyRemaining.toFixed(2) })
+            .where(eq(inventoryBatches.id, upd.id));
+        }
+        totalValue = round2(fifo.totalCogs);
+        effectiveUnitCost = input.qty > 0 ? round2(totalValue / input.qty) : 0;
+        balanceAfter = round2(Math.max(0, beforeQty - input.qty));
+
+        if (shouldPost && totalValue > 0) {
+          const lines = buildStockOutJournalLines(totalValue, input.reason, input.paymentMethod ?? 'CREDIT');
+          const [entry] = await tx
+            .insert(journalEntries)
+            .values({
+              companyId,
+              entryDate: input.movementDate,
+              referenceType: 'MANUAL',
+              referenceNo: input.referenceNo.trim(),
+              description:
+                input.notes?.trim() ||
+                `Barang keluar (${input.reason}) — ${item.name} (${input.qty} ${item.unit})`,
+            })
+            .returning();
+          await tx.insert(journalLines).values(
+            lines.map((l) => ({
+              journalId: entry.id,
+              accountId: accountByCode.get(l.accountCode)!.id,
+              debit: l.debit.toFixed(2),
+              credit: l.credit.toFixed(2),
+            })),
+          );
+          journalEntryId = entry.id;
+        }
+      }
+
+      const [movementRow] = await tx
+        .insert(stockMovements)
+        .values({
+          companyId,
+          itemId: item.id,
+          movementDate: input.movementDate,
+          direction: input.direction,
+          reason: input.reason,
+          referenceNo: input.referenceNo.trim(),
+          qty: round2(input.qty).toFixed(2),
+          unitCost: effectiveUnitCost.toFixed(2),
+          totalValue: totalValue.toFixed(2),
+          balanceAfter: balanceAfter.toFixed(2),
+          notes: input.notes?.trim() || '',
+          journalEntryId,
+        })
+        .returning();
+
+      return {
+        movement: {
+          id: movementRow.id,
+          companyId: movementRow.companyId,
+          itemId: movementRow.itemId,
+          sku: item.sku,
+          itemName: item.name,
+          unit: item.unit,
+          movementDate: movementRow.movementDate,
+          direction: movementRow.direction as StockMovementDirection,
+          reason: movementRow.reason as StockMovementReason,
+          referenceNo: movementRow.referenceNo,
+          qty: num(movementRow.qty),
+          unitCost: num(movementRow.unitCost),
+          totalValue: num(movementRow.totalValue),
+          balanceAfter: num(movementRow.balanceAfter),
+          notes: movementRow.notes,
+          journalEntryId: movementRow.journalEntryId,
+          createdAt: movementRow.createdAt.toISOString(),
+        },
+        journalEntryId,
+        autoJournalPosted: Boolean(journalEntryId),
+      };
+    });
+  } catch (error) {
+    dbError('recordStockMovement failed', error);
+  }
+}
+
+export async function getDailyStockMutations(
+  companyId: string,
+  ownerUserId: number,
+  filters: {
+    startDate: string;
+    endDate: string;
+    itemId?: string | 'ALL';
+    direction?: 'ALL' | StockMovementDirection;
+  },
+) {
+  const company = await assertCompanyOwnership(companyId, ownerUserId);
+  const inventory = await getCompanyInventory(companyId, ownerUserId);
+  const report = computeDailyStockMutationReport(
+    inventory.items,
+    inventory.batches,
+    inventory.stockMovements,
+    filters,
+  );
+  return { company, report };
 }
 
 export async function recordExpenseOrOtherIncome(
@@ -896,6 +1268,7 @@ export async function getCompanyReports(
     owners,
     items: inventory.items,
     batches: inventory.batches,
+    stockMovements: inventory.stockMovements,
     journals,
     closingHistory,
     incomeStatement,
