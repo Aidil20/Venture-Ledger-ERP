@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
-import { Download, Printer } from 'lucide-react';
+import { Download, FileDown } from 'lucide-react';
 import { useErp } from '../../context/ErpContext';
+import { downloadCoretaxPdf } from '../../lib/pdf-export';
 import { computeVEquityDistribution, formatIDR } from '../../shared/erp-engine';
 import type { TaxRegime } from '../../shared/erp-types';
 
@@ -17,9 +18,20 @@ export const VTaxView: React.FC = () => {
     fiscalYear,
     exportCoretaxCsv,
     setActiveNav,
+    notify,
   } = useErp();
 
   if (!fiscalReconciliation) return null;
+
+  const handleDownloadCoretaxPdf = () => {
+    if (!activeCompany) return;
+    try {
+      downloadCoretaxPdf(activeCompany, fiscalReconciliation);
+      notify('success', 'Kertas Kerja Coretax (PDF) berhasil diunduh.');
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Gagal membuat file PDF.');
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -166,10 +178,10 @@ export const VTaxView: React.FC = () => {
           <div className="flex flex-wrap items-center gap-2 no-print">
             <button
               type="button"
-              onClick={() => window.print()}
+              onClick={handleDownloadCoretaxPdf}
               className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-md whitespace-nowrap"
             >
-              <Printer className="w-3.5 h-3.5" />
+              <FileDown className="w-3.5 h-3.5" />
               Unduh PDF Kertas Kerja Coretax
             </button>
             <button

@@ -1,6 +1,21 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
-import { auth, authFetch, logOut, signInWithGoogle } from '../lib/firebase';
+import { auth, logOut, signInWithGoogle } from '../lib/firebase';
+import {
+  ensureUserProfileDoc,
+  fsAddInventoryItem,
+  fsExecuteProfitClosing,
+  fsListCompanies,
+  fsLoadCompanyWorkspace,
+  fsRecordExpense,
+  fsRecordPurchase,
+  fsRecordSale,
+  fsRecordStockMovement,
+  fsReplaceOwners,
+  fsSetupCompany,
+  fsUpdateCompany,
+  fsUpdateInventoryItem,
+} from '../lib/firestore-service';
 import {
   assertBalancedJournal,
   buildAccountActivityMap,
@@ -173,6 +188,25 @@ function loadDemoStore(): DemoStoreShape {
   };
 }
 
+function formatCloudError(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  if (raw.includes('Quota exceeded')) {
+    return 'Kuota akses database Firebase Firestore sedang penuh. Silakan coba beberapa saat lagi.';
+  }
+  try {
+    const parsed = JSON.parse(raw) as { error?: string; operationType?: string };
+    if (parsed && typeof parsed.error === 'string') {
+      if (parsed.error.toLowerCase().includes('permission')) {
+        return `Akses ke Firebase Firestore ditolak (${parsed.operationType ?? 'akses'}). Pastikan email Google Anda terverifikasi lalu muat ulang.`;
+      }
+      return parsed.error;
+    }
+  } catch {
+    // not JSON-serialized FirestoreErrorInfo
+  }
+  return raw || fallback;
+}
+
 interface ErpContextValue {
   mode: 'landing' | 'demo' | 'auth';
   authReady: boolean;
@@ -314,35 +348,28 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const loadCloudWorkspace = useCallback(
     async (companyId: string) => {
+      if (!user) return;
       setLoading(true);
       setError(null);
       try {
-        const res = await authFetch(
-          `/api/v1/workspace?fiscalYear=${fiscalYear}&pph24=${pph24Credit}&pph25=${pph25Paid}`,
-          { headers: { 'X-Company-ID': companyId } },
-        );
-        const body = await res.json();
-        if (!res.ok) {
-          throw new Error(body.error || 'Gagal memuat data perusahaan.');
-        }
-        setCloudAccounts(body.accounts ?? []);
-        setCloudOwners(body.owners ?? []);
-        setCloudItems(body.items ?? []);
-        setCloudBatches(body.batches ?? []);
-        setCloudStockMovements(body.stockMovements ?? []);
-        setCloudJournals(body.journals ?? []);
-        setCloudClosingHistory(body.closingHistory ?? []);
+        const ws = await fsLoadCompanyWorkspace(user.uid, companyId);
+        setCloudAccounts(ws.accounts);
+        setCloudOwners(ws.owners);
+        setCloudItems(ws.items);
+        setCloudBatches(ws.batches);
+        setCloudStockMovements(ws.stockMovements);
+        setCloudJournals(ws.journals);
+        setCloudClosingHistory(ws.closingHistory);
         setCloudCompanies((prev) =>
-          prev.map((c) => (c.id === companyId ? body.company : c)),
+          prev.map((c) => (c.id === companyId ? ws.company : c)),
         );
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Gagal memuat data cloud.';
-        setError(msg);
+        setError(formatCloudError(err, 'Gagal memuat data Firebase Firestore.'));
       } finally {
         setLoading(false);
       }
     },
-    [fiscalYear, pph24Credit, pph25Paid],
+    [user],
   );
 
   const bootstrapAuthUser = useCallback(async () => {
@@ -350,32 +377,24 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setLoading(true);
     setError(null);
     try {
-      const res = await authFetch('/api/v1/auth/me');
-      const body = await res.json();
-      if (!res.ok) {
-        throw new Error(body.error || 'Gagal memuat akun.');
-      }
-      const list = (body.companies ?? []) as CompanyProfile[];
+      await ensureUserProfileDoc(user);
+      const list = await fsListCompanies(user.uid);
       setCloudCompanies(list);
-      if (list.length > 0) {
-        const chosen = list.find((c) => c.id === cloudActiveId)?.id ?? list[0].id;
-        setCloudActiveId(chosen);
-      } else {
-        setCloudActiveId('');
-      }
+      setCloudActiveId((prev) =>
+        list.length > 0 ? list.find((c) => c.id === prev)?.id ?? list[0].id : '',
+      );
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Gagal menghubungkan ke server.';
-      setError(msg);
+      setError(formatCloudError(err, 'Gagal menghubungkan ke Firebase Firestore.'));
     } finally {
       setLoading(false);
     }
-  }, [user, cloudActiveId]);
+  }, [user]);
 
   useEffect(() => {
     if (user) {
       void bootstrapAuthUser();
     }
-  }, [user]);
+  }, [user, bootstrapAuthUser]);
 
   useEffect(() => {
     if (user && cloudActiveId) {
@@ -594,19 +613,20 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               c.id === activeCompany.id ? { ...c, accountingStandard: std } : c,
             ),
           }));
-        } else {
-          void authFetch(`/api/v1/companies/${activeCompany.id}`, {
-            method: 'PATCH',
-            body: JSON.stringify({ accountingStandard: std }),
-          }).then(() => {
-            setCloudCompanies((prev) =>
-              prev.map((c) => (c.id === activeCompany.id ? { ...c, accountingStandard: std } : c)),
-            );
-          });
+        } else if (user) {
+          void fsUpdateCompany(user.uid, activeCompany.id, { accountingStandard: std })
+            .then(() => {
+              setCloudCompanies((prev) =>
+                prev.map((c) => (c.id === activeCompany.id ? { ...c, accountingStandard: std } : c)),
+              );
+            })
+            .catch((err) => {
+              notify('error', formatCloudError(err, 'Gagal menyimpan standar akuntansi.'));
+            });
         }
       }
     },
-    [activeCompany, mode],
+    [activeCompany, mode, user, notify],
   );
 
   const setTaxRegimeOverride = useCallback(
@@ -620,19 +640,20 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               c.id === activeCompany.id ? { ...c, taxRegime: regime } : c,
             ),
           }));
-        } else {
-          void authFetch(`/api/v1/companies/${activeCompany.id}`, {
-            method: 'PATCH',
-            body: JSON.stringify({ taxRegime: regime }),
-          }).then(() => {
-            setCloudCompanies((prev) =>
-              prev.map((c) => (c.id === activeCompany.id ? { ...c, taxRegime: regime } : c)),
-            );
-          });
+        } else if (user) {
+          void fsUpdateCompany(user.uid, activeCompany.id, { taxRegime: regime })
+            .then(() => {
+              setCloudCompanies((prev) =>
+                prev.map((c) => (c.id === activeCompany.id ? { ...c, taxRegime: regime } : c)),
+              );
+            })
+            .catch((err) => {
+              notify('error', formatCloudError(err, 'Gagal menyimpan rezim pajak.'));
+            });
         }
       }
     },
-    [activeCompany, mode],
+    [activeCompany, mode, user, notify],
   );
 
   const createCompany = useCallback(
@@ -703,18 +724,17 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return;
       }
 
-      const res = await authFetch('/api/v1/companies/setup', {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      });
-      const body = await res.json();
-      if (!res.ok) throw new Error(body.error || 'Gagal membuat entitas baru.');
-      const created = body.company as CompanyProfile;
-      setCloudCompanies((prev) => [...prev, created]);
-      setCloudActiveId(created.id);
-      notify('success', `Entitas "${created.name}" tersimpan di PostgreSQL Cloud SQL.`);
+      if (!user) throw new Error('Silakan masuk dengan Google terlebih dahulu.');
+      try {
+        const created = await fsSetupCompany(user.uid, payload);
+        setCloudCompanies((prev) => [...prev, created]);
+        setCloudActiveId(created.id);
+        notify('success', `Entitas "${created.name}" tersimpan di Firebase Firestore.`);
+      } catch (err) {
+        throw new Error(formatCloudError(err, 'Gagal membuat entitas baru.'));
+      }
     },
-    [mode, fiscalYear, notify],
+    [mode, user, fiscalYear, notify],
   );
 
   const updateCompany = useCallback(
@@ -732,20 +752,20 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         notify('success', 'Profil & pengaturan entitas berhasil diperbarui.');
         return;
       }
-      const res = await authFetch(`/api/v1/companies/${activeCompany.id}`, {
-        method: 'PATCH',
-        body: JSON.stringify(patch),
-      });
-      const body = await res.json();
-      if (!res.ok) throw new Error(body.error || 'Gagal memperbarui entitas.');
-      setCloudCompanies((prev) =>
-        prev.map((c) => (c.id === activeCompany.id ? body.company : c)),
-      );
-      if (patch.accountingStandard) setStandardOverrideState(patch.accountingStandard);
-      if (patch.taxRegime) setTaxRegimeOverrideState(patch.taxRegime);
-      notify('success', 'Pengaturan entitas tersimpan.');
+      if (!user) throw new Error('Silakan masuk dengan Google terlebih dahulu.');
+      try {
+        await fsUpdateCompany(user.uid, activeCompany.id, patch);
+        setCloudCompanies((prev) =>
+          prev.map((c) => (c.id === activeCompany.id ? { ...c, ...patch } : c)),
+        );
+        if (patch.accountingStandard) setStandardOverrideState(patch.accountingStandard);
+        if (patch.taxRegime) setTaxRegimeOverrideState(patch.taxRegime);
+        notify('success', 'Pengaturan entitas tersimpan di Firebase Firestore.');
+      } catch (err) {
+        throw new Error(formatCloudError(err, 'Gagal memperbarui entitas.'));
+      }
     },
-    [activeCompany, mode, notify],
+    [activeCompany, mode, user, notify],
   );
 
   const saveOwners = useCallback(
@@ -768,16 +788,16 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         notify('success', 'Komposisi pemilik / sekutu berhasil disimpan.');
         return;
       }
-      const res = await authFetch(`/api/v1/companies/${activeCompany.id}/owners`, {
-        method: 'PUT',
-        body: JSON.stringify({ owners: newOwners }),
-      });
-      const body = await res.json();
-      if (!res.ok) throw new Error(body.error || 'Gagal menyimpan pemilik.');
-      setCloudOwners(body.owners);
-      notify('success', 'Komposisi pemilik / sekutu tersimpan ke database.');
+      if (!user) throw new Error('Silakan masuk dengan Google terlebih dahulu.');
+      try {
+        await fsReplaceOwners(user.uid, activeCompany.id, owners, newOwners);
+        await loadCloudWorkspace(activeCompany.id);
+        notify('success', 'Komposisi pemilik / sekutu tersimpan di Firebase Firestore.');
+      } catch (err) {
+        throw new Error(formatCloudError(err, 'Gagal menyimpan pemilik.'));
+      }
     },
-    [activeCompany, mode, notify],
+    [activeCompany, mode, user, owners, loadCloudWorkspace, notify],
   );
 
   const addInventoryItem = useCallback(
@@ -807,17 +827,16 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         notify('success', `SKU ${sku} — ${newItem.name} ditambahkan.`);
         return;
       }
-      const res = await authFetch('/api/v1/inventory/items', {
-        method: 'POST',
-        headers: { 'X-Company-ID': activeCompany.id },
-        body: JSON.stringify(payload),
-      });
-      const body = await res.json();
-      if (!res.ok) throw new Error(body.error || 'Gagal menambahkan SKU.');
-      await loadCloudWorkspace(activeCompany.id);
-      notify('success', `SKU ${payload.sku.toUpperCase()} ditambahkan.`);
+      if (!user) throw new Error('Silakan masuk dengan Google terlebih dahulu.');
+      try {
+        await fsAddInventoryItem(user.uid, activeCompany.id, items, payload);
+        await loadCloudWorkspace(activeCompany.id);
+        notify('success', `SKU ${payload.sku.toUpperCase()} ditambahkan.`);
+      } catch (err) {
+        throw new Error(formatCloudError(err, 'Gagal menambahkan SKU.'));
+      }
     },
-    [activeCompany, mode, items, loadCloudWorkspace, notify],
+    [activeCompany, mode, user, items, loadCloudWorkspace, notify],
   );
 
   const updateInventoryItem = useCallback(
@@ -839,17 +858,16 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         notify('success', 'Pengaturan stok minimum barang diperbarui.');
         return;
       }
-      const res = await authFetch(`/api/v1/inventory/items/${itemId}`, {
-        method: 'PATCH',
-        headers: { 'X-Company-ID': activeCompany.id },
-        body: JSON.stringify(patch),
-      });
-      const body = await res.json();
-      if (!res.ok) throw new Error(body.error || 'Gagal memperbarui barang.');
-      await loadCloudWorkspace(activeCompany.id);
-      notify('success', 'Pengaturan stok minimum barang tersimpan.');
+      if (!user) throw new Error('Silakan masuk dengan Google terlebih dahulu.');
+      try {
+        await fsUpdateInventoryItem(user.uid, activeCompany.id, itemId, patch);
+        await loadCloudWorkspace(activeCompany.id);
+        notify('success', 'Pengaturan stok minimum barang tersimpan.');
+      } catch (err) {
+        throw new Error(formatCloudError(err, 'Gagal memperbarui barang.'));
+      }
     },
-    [activeCompany, mode, loadCloudWorkspace, notify],
+    [activeCompany, mode, user, loadCloudWorkspace, notify],
   );
 
   const submitStockMovement = useCallback(
@@ -963,20 +981,19 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return;
       }
 
-      const res = await authFetch('/api/v1/inventory/movements', {
-        method: 'POST',
-        headers: { 'X-Company-ID': activeCompany.id },
-        body: JSON.stringify(payload),
-      });
-      const body = await res.json();
-      if (!res.ok) throw new Error(body.error || 'Gagal mencatat mutasi stok.');
-      await loadCloudWorkspace(activeCompany.id);
-      notify(
-        'success',
-        `${payload.direction === 'IN' ? 'Barang masuk' : 'Barang keluar'} ${payload.referenceNo} tersimpan ke server.`,
-      );
+      if (!user) throw new Error('Silakan masuk dengan Google terlebih dahulu.');
+      try {
+        await fsRecordStockMovement(user.uid, activeCompany.id, items, batches, payload);
+        await loadCloudWorkspace(activeCompany.id);
+        notify(
+          'success',
+          `${payload.direction === 'IN' ? 'Barang masuk' : 'Barang keluar'} ${payload.referenceNo} tersimpan ke Firebase Firestore.`,
+        );
+      } catch (err) {
+        throw new Error(formatCloudError(err, 'Gagal mencatat mutasi stok.'));
+      }
     },
-    [activeCompany, mode, items, batches, loadCloudWorkspace, notify],
+    [activeCompany, mode, user, items, batches, loadCloudWorkspace, notify],
   );
 
   const submitPurchase = useCallback(
@@ -1050,17 +1067,16 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return;
       }
 
-      const res = await authFetch('/api/v1/inventory/purchases', {
-        method: 'POST',
-        headers: { 'X-Company-ID': activeCompany.id },
-        body: JSON.stringify(payload),
-      });
-      const body = await res.json();
-      if (!res.ok) throw new Error(body.error || 'Gagal mencatat pembelian.');
-      await loadCloudWorkspace(activeCompany.id);
-      notify('success', `Pembelian ${payload.referenceNo} & jurnal FIFO berhasil diposting.`);
+      if (!user) throw new Error('Silakan masuk dengan Google terlebih dahulu.');
+      try {
+        await fsRecordPurchase(user.uid, activeCompany.id, items, batches, payload);
+        await loadCloudWorkspace(activeCompany.id);
+        notify('success', `Pembelian ${payload.referenceNo} & jurnal FIFO berhasil diposting.`);
+      } catch (err) {
+        throw new Error(formatCloudError(err, 'Gagal mencatat pembelian.'));
+      }
     },
-    [activeCompany, mode, items, batches, loadCloudWorkspace, notify],
+    [activeCompany, mode, user, items, batches, loadCloudWorkspace, notify],
   );
 
   const submitSale = useCallback(
@@ -1137,17 +1153,19 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return;
       }
 
-      const res = await authFetch('/api/v1/inventory/sales', {
-        method: 'POST',
-        headers: { 'X-Company-ID': activeCompany.id },
-        body: JSON.stringify(payload),
-      });
-      const body = await res.json();
-      if (!res.ok) throw new Error(body.error || 'Gagal mencatat penjualan.');
-      await loadCloudWorkspace(activeCompany.id);
-      notify('success', body.message || 'Penjualan & HPP FIFO berhasil diposting.');
+      if (!user) throw new Error('Silakan masuk dengan Google terlebih dahulu.');
+      try {
+        const totalCogs = await fsRecordSale(user.uid, activeCompany.id, items, batches, payload);
+        await loadCloudWorkspace(activeCompany.id);
+        notify(
+          'success',
+          `Penjualan ${payload.invoiceNo} diposting. 4 baris jurnal & HPP FIFO Rp ${Math.round(totalCogs).toLocaleString('id-ID')} otomatis tercatat.`,
+        );
+      } catch (err) {
+        throw new Error(formatCloudError(err, 'Gagal mencatat penjualan.'));
+      }
     },
-    [activeCompany, mode, batches, items, loadCloudWorkspace, notify],
+    [activeCompany, mode, user, batches, items, loadCloudWorkspace, notify],
   );
 
   const submitExpense = useCallback(
@@ -1189,17 +1207,16 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return;
       }
 
-      const res = await authFetch('/api/v1/journals/expenses', {
-        method: 'POST',
-        headers: { 'X-Company-ID': activeCompany.id },
-        body: JSON.stringify(payload),
-      });
-      const body = await res.json();
-      if (!res.ok) throw new Error(body.error || 'Gagal mencatat transaksi.');
-      await loadCloudWorkspace(activeCompany.id);
-      notify('success', `Transaksi ${payload.referenceNo} berhasil diposting ke Buku Besar.`);
+      if (!user) throw new Error('Silakan masuk dengan Google terlebih dahulu.');
+      try {
+        await fsRecordExpense(user.uid, activeCompany.id, accounts, payload);
+        await loadCloudWorkspace(activeCompany.id);
+        notify('success', `Transaksi ${payload.referenceNo} berhasil diposting ke Buku Besar.`);
+      } catch (err) {
+        throw new Error(formatCloudError(err, 'Gagal mencatat transaksi.'));
+      }
     },
-    [activeCompany, mode, accounts, loadCloudWorkspace, notify],
+    [activeCompany, mode, user, accounts, loadCloudWorkspace, notify],
   );
 
   const submitProfitClosing = useCallback(
@@ -1287,33 +1304,28 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return;
       }
 
-      const res = await authFetch('/api/v1/closing/distribute-profit', {
-        method: 'POST',
-        headers: { 'X-Company-ID': activeCompany.id },
-        body: JSON.stringify({
+      if (!user) throw new Error('Silakan masuk dengan Google terlebih dahulu.');
+      try {
+        const refNo = await fsExecuteProfitClosing(user.uid, activeCompany, accounts, owners, {
           fiscalYear,
+          netProfitAfterTax: fiscalReconciliation.netProfitAfterTaxForDividend,
           retainedEarningsPct: params.retainedEarningsPct,
           reinvestDividendInId: params.reinvestDividendInId,
-          foreignTaxCreditPph24: pph24Credit,
-          installmentPph25Paid: pph25Paid,
-          taxRegimeOverride: effectiveTaxRegime,
-        }),
-      });
-      const body = await res.json();
-      if (!res.ok) throw new Error(body.error || 'Gagal menjalankan tutup buku.');
-      await loadCloudWorkspace(activeCompany.id);
-      notify('success', `Tutup buku ${fiscalYear} berhasil. Jurnal ${body.journalReferenceNo} diposting.`);
+        });
+        await loadCloudWorkspace(activeCompany.id);
+        notify('success', `Tutup buku ${fiscalYear} berhasil. Jurnal ${refNo} diposting.`);
+      } catch (err) {
+        throw new Error(formatCloudError(err, 'Gagal menjalankan tutup buku.'));
+      }
     },
     [
       activeCompany,
       fiscalReconciliation,
       mode,
+      user,
       fiscalYear,
       owners,
       accounts,
-      pph24Credit,
-      pph25Paid,
-      effectiveTaxRegime,
       loadCloudWorkspace,
       notify,
     ],

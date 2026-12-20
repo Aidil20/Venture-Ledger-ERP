@@ -11,6 +11,7 @@ import { ExpensesView } from './components/views/ExpensesView';
 import { FinancialReportsView, JournalLedgerView } from './components/views/LedgerReportsViews';
 import { VEquityView, VTaxView } from './components/views/TaxAndEquityViews';
 import { CompanySettingsView } from './components/views/CompanySettingsView';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import type { AccountingStandard } from './shared/erp-types';
 
 const SECTION_TITLES: Record<NavSection, string> = {
@@ -208,8 +209,10 @@ const ToastStack: React.FC<ToastStackProps> = ({ toasts, onDismiss }) => {
 
 export default function App() {
   return (
-    <ErpProvider>
-      <WorkspaceShell />
-    </ErpProvider>
+    <ErrorBoundary>
+      <ErpProvider>
+        <WorkspaceShell />
+      </ErpProvider>
+    </ErrorBoundary>
   );
 }

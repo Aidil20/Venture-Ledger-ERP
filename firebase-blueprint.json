@@ -1,0 +1,614 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Profil privat pengguna VentureLedger ERP (terisolasi per UID).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 180
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "displayName", "createdAt", "updatedAt"]
+    },
+    "Company": {
+      "title": "Company",
+      "description": "Profil badan usaha UMKM (multi-tenant per pengguna).",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 180
+        },
+        "entityType": {
+          "type": "string",
+          "enum": ["PT_UMUM", "PT_PERORANGAN", "CV", "FIRMA"]
+        },
+        "accountingStandard": {
+          "type": "string",
+          "enum": ["SAK_EMKM", "SAK_EP"]
+        },
+        "inventoryMethod": {
+          "type": "string",
+          "enum": ["FIFO"]
+        },
+        "taxRegime": {
+          "type": "string",
+          "enum": ["UMKM_FINAL_05", "PPH_BADAN_UMUM"]
+        },
+        "npwp": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 40
+        },
+        "address": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 300
+        },
+        "fiscalYearStartMonth": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerUid",
+        "name",
+        "entityType",
+        "accountingStandard",
+        "inventoryMethod",
+        "taxRegime",
+        "npwp",
+        "address",
+        "fiscalYearStartMonth",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ChartOfAccount": {
+      "title": "ChartOfAccount",
+      "description": "Daftar akun (COA) standar SAK EMKM & SAK EP beserta kode pasal fiskal.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "code": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4,10}$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 160
+        },
+        "category": {
+          "type": "string",
+          "enum": ["ASSET", "LIABILITY", "EQUITY", "REVENUE", "COGS", "EXPENSE"]
+        },
+        "normalBalance": {
+          "type": "string",
+          "enum": ["DEBIT", "CREDIT"]
+        },
+        "fiscalRuleCode": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerUid",
+        "companyId",
+        "code",
+        "name",
+        "category",
+        "normalBalance",
+        "fiscalRuleCode",
+        "createdAt"
+      ]
+    },
+    "CompanyOwner": {
+      "title": "CompanyOwner",
+      "description": "Data pemilik saham / sekutu untuk pembagian dividen V-Equity.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "ownerTaxType": {
+          "type": "string",
+          "enum": ["WP_OP", "WP_BADAN"]
+        },
+        "role": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "profitSharePercentage": {
+          "type": "number"
+        },
+        "capitalContribution": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerUid",
+        "companyId",
+        "ownerName",
+        "ownerTaxType",
+        "role",
+        "profitSharePercentage",
+        "capitalContribution",
+        "createdAt"
+      ]
+    },
+    "InventoryItem": {
+      "title": "InventoryItem",
+      "description": "Master SKU barang inventori beserta batas stok minimum (reorderPoint).",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sku": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 160
+        },
+        "unit": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24
+        },
+        "defaultSellingPrice": {
+          "type": "number"
+        },
+        "reorderPoint": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerUid",
+        "companyId",
+        "sku",
+        "name",
+        "unit",
+        "defaultSellingPrice",
+        "reorderPoint",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "InventoryBatch": {
+      "title": "InventoryBatch",
+      "description": "Layer stok metode FIFO untuk perhitungan HPP otomatis.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "itemId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "batchCode": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "receivedDate": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "qtyReceived": {
+          "type": "number"
+        },
+        "qtyRemaining": {
+          "type": "number"
+        },
+        "unitCost": {
+          "type": "number"
+        },
+        "referenceNo": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerUid",
+        "companyId",
+        "itemId",
+        "batchCode",
+        "receivedDate",
+        "qtyReceived",
+        "qtyRemaining",
+        "unitCost",
+        "referenceNo",
+        "createdAt"
+      ]
+    },
+    "StockMovement": {
+      "title": "StockMovement",
+      "description": "Catatan mutasi stok masuk/keluar harian untuk laporan kartu stok.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "itemId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sku": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "itemName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "unit": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24
+        },
+        "movementDate": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "direction": {
+          "type": "string",
+          "enum": ["IN", "OUT"]
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "PURCHASE",
+            "SALE",
+            "INTERNAL_USAGE",
+            "DAMAGED",
+            "RETURN_IN",
+            "RETURN_OUT",
+            "PRODUCTION_IN",
+            "ADJUSTMENT_IN",
+            "ADJUSTMENT_OUT"
+          ]
+        },
+        "referenceNo": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "qty": {
+          "type": "number"
+        },
+        "unitCost": {
+          "type": "number"
+        },
+        "totalValue": {
+          "type": "number"
+        },
+        "balanceAfter": {
+          "type": "number"
+        },
+        "notes": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 300
+        },
+        "journalEntryId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerUid",
+        "companyId",
+        "itemId",
+        "sku",
+        "itemName",
+        "unit",
+        "movementDate",
+        "direction",
+        "reason",
+        "referenceNo",
+        "qty",
+        "unitCost",
+        "totalValue",
+        "balanceAfter",
+        "notes",
+        "journalEntryId",
+        "createdAt"
+      ]
+    },
+    "JournalEntry": {
+      "title": "JournalEntry",
+      "description": "Entri jurnal umum double-entry dengan baris debit/kredit terbatas (maks. 50 baris).",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "entryDate": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "referenceType": {
+          "type": "string",
+          "enum": ["OPENING", "PURCHASE", "SALE", "EXPENSE", "OTHER_INCOME", "CLOSING", "MANUAL"]
+        },
+        "referenceNo": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "lines": {
+          "type": "array",
+          "description": "Baris debit/kredit jurnal (2 sampai 50 item)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerUid",
+        "companyId",
+        "entryDate",
+        "referenceType",
+        "referenceNo",
+        "description",
+        "lines",
+        "createdAt"
+      ]
+    },
+    "ClosingDistribution": {
+      "title": "ClosingDistribution",
+      "description": "Riwayat tutup buku tahunan dan distribusi dividen multi-owner V-Equity.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fiscalYear": {
+          "type": "integer"
+        },
+        "closingDate": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "netProfitAfterTax": {
+          "type": "number"
+        },
+        "retainedEarningsPct": {
+          "type": "number"
+        },
+        "retainedEarningsAmount": {
+          "type": "number"
+        },
+        "distributableProfit": {
+          "type": "number"
+        },
+        "reinvestDividendInId": {
+          "type": "boolean"
+        },
+        "totalPphWithheld": {
+          "type": "number"
+        },
+        "journalReferenceNo": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "allocations": {
+          "type": "array",
+          "description": "Alokasi dividen per pemilik (1 sampai 20 item)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerUid",
+        "companyId",
+        "fiscalYear",
+        "closingDate",
+        "netProfitAfterTax",
+        "retainedEarningsPct",
+        "retainedEarningsAmount",
+        "distributableProfit",
+        "reinvestDividendInId",
+        "totalPphWithheld",
+        "journalReferenceNo",
+        "allocations",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Profil pengguna privat terisolasi per UID."
+    },
+    "/users/{uid}/companies/{companyId}": {
+      "schema": { "$ref": "#/entities/Company" },
+      "description": "Entitas UMKM milik pengguna."
+    },
+    "/users/{uid}/companies/{companyId}/accounts/{accountId}": {
+      "schema": { "$ref": "#/entities/ChartOfAccount" },
+      "description": "Daftar akun COA milik perusahaan."
+    },
+    "/users/{uid}/companies/{companyId}/owners/{ownerId}": {
+      "schema": { "$ref": "#/entities/CompanyOwner" },
+      "description": "Daftar pemilik/sekutu perusahaan."
+    },
+    "/users/{uid}/companies/{companyId}/items/{itemId}": {
+      "schema": { "$ref": "#/entities/InventoryItem" },
+      "description": "Master SKU barang inventori."
+    },
+    "/users/{uid}/companies/{companyId}/batches/{batchId}": {
+      "schema": { "$ref": "#/entities/InventoryBatch" },
+      "description": "Layer stok FIFO per SKU."
+    },
+    "/users/{uid}/companies/{companyId}/stockMovements/{movementId}": {
+      "schema": { "$ref": "#/entities/StockMovement" },
+      "description": "Log mutasi barang masuk/keluar harian."
+    },
+    "/users/{uid}/companies/{companyId}/journals/{journalId}": {
+      "schema": { "$ref": "#/entities/JournalEntry" },
+      "description": "Jurnal umum double-entry perusahaan."
+    },
+    "/users/{uid}/companies/{companyId}/closings/{closingId}": {
+      "schema": { "$ref": "#/entities/ClosingDistribution" },
+      "description": "Riwayat tutup buku dan pembagian dividen."
+    }
+  }
+}

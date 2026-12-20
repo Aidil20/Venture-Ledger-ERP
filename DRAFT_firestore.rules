@@ -1,0 +1,404 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---- Global Hardened Primitives ----
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isVerified() && request.auth.uid == uid;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isDateString(val) {
+      return val is string && val.size() == 10 && val.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    function isNonNegNumber(val) {
+      return val is number && val >= 0;
+    }
+
+    function companyExistsAndOwned(uid, companyId) {
+      return existsAfter(/databases/$(database)/documents/users/$(uid)/companies/$(companyId))
+        && getAfter(/databases/$(database)/documents/users/$(uid)/companies/$(companyId)).data.ownerUid == request.auth.uid;
+    }
+
+    // ---- Entity Validation Blueprints (No existing() / diff() inside) ----
+    function isValidUserProfile(data, uid) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == uid && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 180
+        && data.displayName is string && data.displayName.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCompany(data) {
+      return data.keys().hasAll([
+          'ownerUid', 'name', 'entityType', 'accountingStandard', 'inventoryMethod',
+          'taxRegime', 'npwp', 'address', 'fiscalYearStartMonth', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid', 'name', 'entityType', 'accountingStandard', 'inventoryMethod',
+          'taxRegime', 'npwp', 'address', 'fiscalYearStartMonth', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerUid is string && data.ownerUid == request.auth.uid && isValidId(data.ownerUid)
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 180
+        && data.entityType in ['PT_UMUM', 'PT_PERORANGAN', 'CV', 'FIRMA']
+        && data.accountingStandard in ['SAK_EMKM', 'SAK_EP']
+        && data.inventoryMethod in ['FIFO']
+        && data.taxRegime in ['UMKM_FINAL_05', 'PPH_BADAN_UMUM']
+        && data.npwp is string && data.npwp.size() <= 40
+        && data.address is string && data.address.size() <= 300
+        && data.fiscalYearStartMonth is int && data.fiscalYearStartMonth >= 1 && data.fiscalYearStartMonth <= 12
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChartOfAccount(data, companyId) {
+      return data.keys().hasAll([
+          'ownerUid', 'companyId', 'code', 'name', 'category',
+          'normalBalance', 'fiscalRuleCode', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid', 'companyId', 'code', 'name', 'category',
+          'normalBalance', 'fiscalRuleCode', 'createdAt'
+        ])
+        && data.ownerUid is string && data.ownerUid == request.auth.uid && isValidId(data.ownerUid)
+        && data.companyId is string && data.companyId == companyId && isValidId(data.companyId)
+        && data.code is string && data.code.size() >= 4 && data.code.size() <= 10 && data.code.matches('^[0-9]{4,10}$')
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 160
+        && data.category in ['ASSET', 'LIABILITY', 'EQUITY', 'REVENUE', 'COGS', 'EXPENSE']
+        && data.normalBalance in ['DEBIT', 'CREDIT']
+        && data.fiscalRuleCode is string && data.fiscalRuleCode.size() >= 2 && data.fiscalRuleCode.size() <= 60
+        && data.createdAt is timestamp;
+    }
+
+    function isValidCompanyOwner(data, companyId) {
+      return data.keys().hasAll([
+          'ownerUid', 'companyId', 'ownerName', 'ownerTaxType', 'role',
+          'profitSharePercentage', 'capitalContribution', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid', 'companyId', 'ownerName', 'ownerTaxType', 'role',
+          'profitSharePercentage', 'capitalContribution', 'createdAt'
+        ])
+        && data.ownerUid is string && data.ownerUid == request.auth.uid && isValidId(data.ownerUid)
+        && data.companyId is string && data.companyId == companyId && isValidId(data.companyId)
+        && data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 120
+        && data.ownerTaxType in ['WP_OP', 'WP_BADAN']
+        && data.role is string && data.role.size() >= 1 && data.role.size() <= 80
+        && data.profitSharePercentage is number && data.profitSharePercentage >= 0 && data.profitSharePercentage <= 100
+        && isNonNegNumber(data.capitalContribution)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidInventoryItem(data, companyId) {
+      return data.keys().hasAll([
+          'ownerUid', 'companyId', 'sku', 'name', 'unit',
+          'defaultSellingPrice', 'reorderPoint', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid', 'companyId', 'sku', 'name', 'unit',
+          'defaultSellingPrice', 'reorderPoint', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerUid is string && data.ownerUid == request.auth.uid && isValidId(data.ownerUid)
+        && data.companyId is string && data.companyId == companyId && isValidId(data.companyId)
+        && data.sku is string && data.sku.size() >= 2 && data.sku.size() <= 40
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 160
+        && data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 24
+        && isNonNegNumber(data.defaultSellingPrice)
+        && isNonNegNumber(data.reorderPoint)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidInventoryBatch(data, companyId) {
+      return data.keys().hasAll([
+          'ownerUid', 'companyId', 'itemId', 'batchCode', 'receivedDate',
+          'qtyReceived', 'qtyRemaining', 'unitCost', 'referenceNo', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid', 'companyId', 'itemId', 'batchCode', 'receivedDate',
+          'qtyReceived', 'qtyRemaining', 'unitCost', 'referenceNo', 'createdAt'
+        ])
+        && data.ownerUid is string && data.ownerUid == request.auth.uid && isValidId(data.ownerUid)
+        && data.companyId is string && data.companyId == companyId && isValidId(data.companyId)
+        && data.itemId is string && isValidId(data.itemId)
+        && data.batchCode is string && data.batchCode.size() >= 2 && data.batchCode.size() <= 60
+        && isDateString(data.receivedDate)
+        && data.qtyReceived is number && data.qtyReceived > 0
+        && isNonNegNumber(data.qtyRemaining) && data.qtyRemaining <= data.qtyReceived
+        && data.unitCost is number && data.unitCost > 0
+        && data.referenceNo is string && data.referenceNo.size() >= 2 && data.referenceNo.size() <= 60
+        && data.createdAt is timestamp;
+    }
+
+    function isValidStockMovement(data, companyId) {
+      return data.keys().hasAll([
+          'ownerUid', 'companyId', 'itemId', 'sku', 'itemName', 'unit',
+          'movementDate', 'direction', 'reason', 'referenceNo',
+          'qty', 'unitCost', 'totalValue', 'balanceAfter', 'notes',
+          'journalEntryId', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid', 'companyId', 'itemId', 'sku', 'itemName', 'unit',
+          'movementDate', 'direction', 'reason', 'referenceNo',
+          'qty', 'unitCost', 'totalValue', 'balanceAfter', 'notes',
+          'journalEntryId', 'createdAt'
+        ])
+        && data.ownerUid is string && data.ownerUid == request.auth.uid && isValidId(data.ownerUid)
+        && data.companyId is string && data.companyId == companyId && isValidId(data.companyId)
+        && data.itemId is string && isValidId(data.itemId)
+        && data.sku is string && data.sku.size() >= 1 && data.sku.size() <= 40
+        && data.itemName is string && data.itemName.size() >= 1 && data.itemName.size() <= 160
+        && data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 24
+        && isDateString(data.movementDate)
+        && data.direction in ['IN', 'OUT']
+        && data.reason in [
+          'PURCHASE', 'SALE', 'INTERNAL_USAGE', 'DAMAGED',
+          'RETURN_IN', 'RETURN_OUT', 'PRODUCTION_IN', 'ADJUSTMENT_IN', 'ADJUSTMENT_OUT'
+        ]
+        && data.referenceNo is string && data.referenceNo.size() >= 2 && data.referenceNo.size() <= 60
+        && data.qty is number && data.qty > 0
+        && isNonNegNumber(data.unitCost)
+        && isNonNegNumber(data.totalValue)
+        && isNonNegNumber(data.balanceAfter)
+        && data.notes is string && data.notes.size() <= 300
+        && data.journalEntryId is string && data.journalEntryId.size() <= 128
+        && data.createdAt is timestamp;
+    }
+
+    function isValidJournalEntry(data, companyId) {
+      return data.keys().hasAll([
+          'ownerUid', 'companyId', 'entryDate', 'referenceType',
+          'referenceNo', 'description', 'lines', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid', 'companyId', 'entryDate', 'referenceType',
+          'referenceNo', 'description', 'lines', 'createdAt'
+        ])
+        && data.ownerUid is string && data.ownerUid == request.auth.uid && isValidId(data.ownerUid)
+        && data.companyId is string && data.companyId == companyId && isValidId(data.companyId)
+        && isDateString(data.entryDate)
+        && data.referenceType in ['OPENING', 'PURCHASE', 'SALE', 'EXPENSE', 'OTHER_INCOME', 'CLOSING', 'MANUAL']
+        && data.referenceNo is string && data.referenceNo.size() >= 2 && data.referenceNo.size() <= 60
+        && data.description is string && data.description.size() >= 1 && data.description.size() <= 300
+        && data.lines is list && data.lines.size() >= 2 && data.lines.size() <= 50
+        && data.lines[0] is map
+        && data.createdAt is timestamp;
+    }
+
+    function isValidClosingDistribution(data, companyId) {
+      return data.keys().hasAll([
+          'ownerUid', 'companyId', 'fiscalYear', 'closingDate',
+          'netProfitAfterTax', 'retainedEarningsPct', 'retainedEarningsAmount',
+          'distributableProfit', 'reinvestDividendInId', 'totalPphWithheld',
+          'journalReferenceNo', 'allocations', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid', 'companyId', 'fiscalYear', 'closingDate',
+          'netProfitAfterTax', 'retainedEarningsPct', 'retainedEarningsAmount',
+          'distributableProfit', 'reinvestDividendInId', 'totalPphWithheld',
+          'journalReferenceNo', 'allocations', 'createdAt'
+        ])
+        && data.ownerUid is string && data.ownerUid == request.auth.uid && isValidId(data.ownerUid)
+        && data.companyId is string && data.companyId == companyId && isValidId(data.companyId)
+        && data.fiscalYear is int && data.fiscalYear >= 2020 && data.fiscalYear <= 2100
+        && isDateString(data.closingDate)
+        && isNonNegNumber(data.netProfitAfterTax)
+        && data.retainedEarningsPct is number && data.retainedEarningsPct >= 0 && data.retainedEarningsPct <= 100
+        && isNonNegNumber(data.retainedEarningsAmount)
+        && isNonNegNumber(data.distributableProfit)
+        && data.reinvestDividendInId is bool
+        && isNonNegNumber(data.totalPphWithheld)
+        && data.journalReferenceNo is string && data.journalReferenceNo.size() >= 2 && data.journalReferenceNo.size() <= 60
+        && data.allocations is list && data.allocations.size() >= 1 && data.allocations.size() <= 20
+        && data.allocations[0] is map
+        && data.createdAt is timestamp;
+    }
+
+    // ---- User Private Profile (PII Isolated) ----
+    match /users/{uid} {
+      allow get: if isOwner(uid) && isValidId(uid);
+      allow list: if false;
+      allow create: if isOwner(uid)
+        && isValidId(uid)
+        && isValidUserProfile(incoming(), uid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(uid)
+        && isValidId(uid)
+        && isValidUserProfile(incoming(), uid)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'updatedAt'])
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+
+      // ---- Companies (Multi-Tenant Root) ----
+      match /companies/{companyId} {
+        allow get: if isOwner(uid) && isValidId(companyId);
+        allow list: if isOwner(uid) && existing().ownerUid == request.auth.uid;
+        allow create: if isOwner(uid)
+          && isValidId(companyId)
+          && isValidCompany(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(uid)
+          && isValidId(companyId)
+          && isValidCompany(incoming())
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'entityType', 'accountingStandard', 'taxRegime', 'npwp', 'address', 'updatedAt'
+          ])
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().inventoryMethod == existing().inventoryMethod
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time;
+        allow delete: if false;
+
+        // ---- Chart of Accounts ----
+        match /accounts/{accountId} {
+          allow get: if isOwner(uid) && isValidId(companyId) && isValidId(accountId);
+          allow list: if isOwner(uid) && existing().ownerUid == request.auth.uid;
+          allow create: if isOwner(uid)
+            && isValidId(companyId) && isValidId(accountId)
+            && isValidChartOfAccount(incoming(), companyId)
+            && incoming().createdAt == request.time
+            && companyExistsAndOwned(uid, companyId);
+          allow update, delete: if false;
+        }
+
+        // ---- Company Owners (V-Equity) ----
+        match /owners/{ownerId} {
+          allow get: if isOwner(uid) && isValidId(companyId) && isValidId(ownerId);
+          allow list: if isOwner(uid) && existing().ownerUid == request.auth.uid;
+          allow create: if isOwner(uid)
+            && isValidId(companyId) && isValidId(ownerId)
+            && isValidCompanyOwner(incoming(), companyId)
+            && incoming().createdAt == request.time
+            && companyExistsAndOwned(uid, companyId);
+          allow update: if isOwner(uid)
+            && isValidId(companyId) && isValidId(ownerId)
+            && isValidCompanyOwner(incoming(), companyId)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'ownerName', 'ownerTaxType', 'role', 'profitSharePercentage', 'capitalContribution'
+            ])
+            && incoming().ownerUid == existing().ownerUid
+            && incoming().companyId == existing().companyId
+            && incoming().createdAt == existing().createdAt
+            && companyExistsAndOwned(uid, companyId);
+          allow delete: if isOwner(uid)
+            && isValidId(companyId) && isValidId(ownerId)
+            && companyExistsAndOwned(uid, companyId);
+        }
+
+        // ---- Inventory Items (SKU & Minimum Stock) ----
+        match /items/{itemId} {
+          allow get: if isOwner(uid) && isValidId(companyId) && isValidId(itemId);
+          allow list: if isOwner(uid) && existing().ownerUid == request.auth.uid;
+          allow create: if isOwner(uid)
+            && isValidId(companyId) && isValidId(itemId)
+            && isValidInventoryItem(incoming(), companyId)
+            && incoming().createdAt == request.time
+            && incoming().updatedAt == request.time
+            && companyExistsAndOwned(uid, companyId);
+          allow update: if isOwner(uid)
+            && isValidId(companyId) && isValidId(itemId)
+            && isValidInventoryItem(incoming(), companyId)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'unit', 'defaultSellingPrice', 'reorderPoint', 'updatedAt'
+            ])
+            && incoming().ownerUid == existing().ownerUid
+            && incoming().companyId == existing().companyId
+            && incoming().sku == existing().sku
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && companyExistsAndOwned(uid, companyId);
+          allow delete: if false;
+        }
+
+        // ---- Inventory Batches (FIFO Layers) ----
+        match /batches/{batchId} {
+          allow get: if isOwner(uid) && isValidId(companyId) && isValidId(batchId);
+          allow list: if isOwner(uid) && existing().ownerUid == request.auth.uid;
+          allow create: if isOwner(uid)
+            && isValidId(companyId) && isValidId(batchId)
+            && isValidInventoryBatch(incoming(), companyId)
+            && incoming().createdAt == request.time
+            && companyExistsAndOwned(uid, companyId);
+          allow update: if isOwner(uid)
+            && isValidId(companyId) && isValidId(batchId)
+            && isValidInventoryBatch(incoming(), companyId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['qtyRemaining'])
+            && incoming().qtyRemaining <= existing().qtyRemaining
+            && incoming().ownerUid == existing().ownerUid
+            && incoming().companyId == existing().companyId
+            && incoming().itemId == existing().itemId
+            && incoming().createdAt == existing().createdAt
+            && companyExistsAndOwned(uid, companyId);
+          allow delete: if false;
+        }
+
+        // ---- Stock Movements (Append-Only Ledger) ----
+        match /stockMovements/{movementId} {
+          allow get: if isOwner(uid) && isValidId(companyId) && isValidId(movementId);
+          allow list: if isOwner(uid) && existing().ownerUid == request.auth.uid;
+          allow create: if isOwner(uid)
+            && isValidId(companyId) && isValidId(movementId)
+            && isValidStockMovement(incoming(), companyId)
+            && incoming().createdAt == request.time
+            && companyExistsAndOwned(uid, companyId);
+          allow update, delete: if false;
+        }
+
+        // ---- Journal Entries (Append-Only Double-Entry Ledger) ----
+        match /journals/{journalId} {
+          allow get: if isOwner(uid) && isValidId(companyId) && isValidId(journalId);
+          allow list: if isOwner(uid) && existing().ownerUid == request.auth.uid;
+          allow create: if isOwner(uid)
+            && isValidId(companyId) && isValidId(journalId)
+            && isValidJournalEntry(incoming(), companyId)
+            && incoming().createdAt == request.time
+            && companyExistsAndOwned(uid, companyId);
+          allow update, delete: if false;
+        }
+
+        // ---- Closing & Dividend Distributions (Append-Only) ----
+        match /closings/{closingId} {
+          allow get: if isOwner(uid) && isValidId(companyId) && isValidId(closingId);
+          allow list: if isOwner(uid) && existing().ownerUid == request.auth.uid;
+          allow create: if isOwner(uid)
+            && isValidId(companyId) && isValidId(closingId)
+            && isValidClosingDistribution(incoming(), companyId)
+            && incoming().createdAt == request.time
+            && companyExistsAndOwned(uid, companyId);
+          allow update, delete: if false;
+        }
+      }
+    }
+  }
+}

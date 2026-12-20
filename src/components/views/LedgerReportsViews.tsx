@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
-import { CheckCircle2, Printer, Search } from 'lucide-react';
+import { CheckCircle2, FileDown, Search } from 'lucide-react';
 import { useErp } from '../../context/ErpContext';
+import { downloadBalanceSheetPdf, downloadIncomeStatementPdf } from '../../lib/pdf-export';
 import {
   FISCAL_RULES_MAP,
   buildAccountActivityMap,
@@ -187,9 +188,25 @@ export const FinancialReportsView: React.FC = () => {
     incomeStatement,
     balanceSheet,
     fiscalYear,
+    notify,
   } = useErp();
 
   const [reportTab, setReportTab] = useState<'income' | 'balance'>('income');
+
+  const handleDownloadPdf = () => {
+    if (!activeCompany) return;
+    try {
+      if (reportTab === 'income' && incomeStatement) {
+        downloadIncomeStatementPdf(activeCompany, incomeStatement, fiscalYear);
+        notify('success', 'Laporan Laba Rugi (PDF) berhasil diunduh.');
+      } else if (reportTab === 'balance' && balanceSheet) {
+        downloadBalanceSheetPdf(activeCompany, balanceSheet);
+        notify('success', 'Laporan Posisi Keuangan / Neraca (PDF) berhasil diunduh.');
+      }
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Gagal membuat file PDF.');
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -244,11 +261,11 @@ export const FinancialReportsView: React.FC = () => {
 
         <button
           type="button"
-          onClick={() => window.print()}
-          className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-md whitespace-nowrap"
+          onClick={handleDownloadPdf}
+          className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-md whitespace-nowrap"
         >
-          <Printer className="w-3.5 h-3.5" />
-          Cetak / Simpan PDF
+          <FileDown className="w-3.5 h-3.5" />
+          Unduh PDF
         </button>
       </div>
 

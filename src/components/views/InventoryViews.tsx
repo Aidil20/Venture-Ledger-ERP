@@ -1,16 +1,17 @@
 import React, { useMemo, useState } from 'react';
-import { Plus, Trash2 } from 'lucide-react';
+import { FileDown, Plus, Trash2 } from 'lucide-react';
 import { useErp } from '../../context/ErpContext';
+import { downloadSalesInvoicePdf } from '../../lib/pdf-export';
 import {
   buildSaleJournalLines,
   computeFifoConsumption,
   formatIDR,
   round2,
 } from '../../shared/erp-engine';
-import type { PaymentMethod } from '../../shared/erp-types';
+import type { JournalEntry, PaymentMethod } from '../../shared/erp-types';
 
 export const SalesView: React.FC = () => {
-  const { items, batches, journals, submitSale, notify } = useErp();
+  const { activeCompany, items, batches, stockMovements, journals, submitSale, notify } = useErp();
   const [invoiceNo, setInvoiceNo] = useState(
     () => `INV-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${Date.now().toString().slice(-3)}`,
   );
@@ -73,7 +74,37 @@ export const SalesView: React.FC = () => {
     }
     setSubmitting(true);
     try {
-      await submitSale({ invoiceNo, entryDate, paymentMethod, description, items: lines });
+      const currentInvoiceNo = invoiceNo.trim();
+      const currentLines = lines.map((l) => {
+        const it = items.find((i) => i.sku === l.sku);
+        return {
+          sku: l.sku,
+          itemName: it?.name ?? l.sku,
+          qty: l.qty,
+          unit: it?.unit ?? 'Pcs',
+          unitPrice: l.unitPrice,
+        };
+      });
+      const totalAmount = preview.totalRevenue ?? currentLines.reduce((s, l) => s + l.qty * l.unitPrice, 0);
+
+      await submitSale({ invoiceNo: currentInvoiceNo, entryDate, paymentMethod, description, items: lines });
+
+      if (activeCompany) {
+        try {
+          const fileName = downloadSalesInvoicePdf(activeCompany, {
+            invoiceNo: currentInvoiceNo,
+            entryDate,
+            paymentMethod,
+            customerNote: description,
+            lines: currentLines,
+            totalAmount,
+          });
+          notify('success', `Bukti penjualan PDF (${fileName}) otomatis diunduh.`);
+        } catch (pdfErr) {
+          notify('error', pdfErr instanceof Error ? pdfErr.message : 'Gagal membuat file invoice PDF.');
+        }
+      }
+
       setInvoiceNo(
         `INV-${entryDate.replace(/-/g, '')}-${Math.floor(100 + Math.random() * 899)}`,
       );
@@ -82,6 +113,58 @@ export const SalesView: React.FC = () => {
       notify('error', err instanceof Error ? err.message : 'Penjualan gagal disimpan.');
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleRedownloadInvoice = (j: JournalEntry) => {
+    if (!activeCompany) return;
+    const rev = j.lines.filter((l) => l.accountCode === '4101').reduce((s, l) => s + l.credit, 0);
+    const detectedPayment: PaymentMethod = j.lines.some((l) => l.accountCode === '1201' && l.debit > 0)
+      ? 'CREDIT'
+      : j.lines.some((l) => l.accountCode === '1101' && l.debit > 0)
+      ? 'CASH'
+      : 'BANK';
+    const matchedMovs = stockMovements.filter(
+      (m) => m.direction === 'OUT' && m.reason === 'SALE' && (m.journalEntryId === j.id || m.referenceNo === j.referenceNo),
+    );
+    const invoiceLines =
+      matchedMovs.length > 0
+        ? matchedMovs.map((m) => {
+            const it = items.find((i) => i.id === m.itemId || i.sku === m.sku);
+            const fallbackPrice =
+              matchedMovs.length === 1 && m.qty > 0
+                ? round2(rev / m.qty)
+                : it?.defaultSellingPrice ?? m.unitCost;
+            return {
+              sku: m.sku,
+              itemName: m.itemName,
+              qty: m.qty,
+              unit: m.unit,
+              unitPrice: fallbackPrice,
+            };
+          })
+        : [
+            {
+              sku: '-',
+              itemName: j.description || 'Penjualan Barang Dagang',
+              qty: 1,
+              unit: 'Paket',
+              unitPrice: rev,
+            },
+          ];
+
+    try {
+      const fileName = downloadSalesInvoicePdf(activeCompany, {
+        invoiceNo: j.referenceNo,
+        entryDate: j.entryDate,
+        paymentMethod: detectedPayment,
+        customerNote: j.description,
+        lines: invoiceLines,
+        totalAmount: rev,
+      });
+      notify('success', `Invoice PDF (${fileName}) berhasil diunduh.`);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Gagal membuat file invoice PDF.');
     }
   };
 
@@ -313,6 +396,7 @@ export const SalesView: React.FC = () => {
                   <th className="py-2.5 px-4 font-medium">Keterangan</th>
                   <th className="py-2.5 px-4 font-medium text-right">Penjualan</th>
                   <th className="py-2.5 px-4 font-medium text-right">HPP FIFO</th>
+                  <th className="py-2.5 px-4 font-medium text-right">Invoice</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -321,14 +405,24 @@ export const SalesView: React.FC = () => {
                   const hpp = j.lines.filter((l) => l.accountCode === '5101').reduce((s, l) => s + l.debit, 0);
                   return (
                     <tr key={j.id} className="hover:bg-slate-50">
-                      <td className="py-2.5 px-4 font-mono tabular-nums text-slate-600">{j.entryDate}</td>
-                      <td className="py-2.5 px-4 font-mono text-slate-900">{j.referenceNo}</td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-slate-600 whitespace-nowrap">{j.entryDate}</td>
+                      <td className="py-2.5 px-4 font-mono text-slate-900 whitespace-nowrap">{j.referenceNo}</td>
                       <td className="py-2.5 px-4 text-slate-700">{j.description}</td>
-                      <td className="py-2.5 px-4 font-mono tabular-nums text-right text-slate-900">
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-right text-slate-900 whitespace-nowrap">
                         {formatIDR(rev)}
                       </td>
-                      <td className="py-2.5 px-4 font-mono tabular-nums text-right text-slate-600">
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-right text-slate-600 whitespace-nowrap">
                         {formatIDR(hpp)}
+                      </td>
+                      <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => handleRedownloadInvoice(j)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-md"
+                        >
+                          <FileDown className="w-3 h-3" />
+                          PDF
+                        </button>
                       </td>
                     </tr>
                   );

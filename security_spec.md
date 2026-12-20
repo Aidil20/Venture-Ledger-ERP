@@ -1,0 +1,24 @@
+# VentureLedger ERP — Firestore Security Specification (Phase 0 TDD)
+
+## 1. Data Invariants
+1. **Strict Multi-Tenant Isolation**: Every document lives under `/users/{uid}/...` and carries `ownerUid` matching `request.auth.uid`. Cross-user reads, lists, or writes are denied.
+2. **Verified Identity**: Every authenticated read/write requires `request.auth != null && request.auth.token.email_verified == true`.
+3. **Parent Integrity (Master Gate)**: Subcollection records under `/companies/{companyId}` require the parent company document to exist and belong to `request.auth.uid`, and `data.companyId == companyId`.
+4. **Immutable Audit Fields**: `ownerUid`, `companyId`, and `createdAt` cannot be modified after creation.
+5. **Temporal Integrity**: `createdAt` must equal `request.time` on creation; `updatedAt` (where applicable) must equal `request.time` on create and update.
+6. **Bounded Payloads**: Every string enforces `.size()` limits matching `firebase-blueprint.json`; `journal.lines` is bounded to `2..50` items and `closing.allocations` to `1..20` items.
+7. **Immutable Accounting Ledger**: `journals`, `stockMovements`, and `closings` cannot be overwritten or deleted from client SDKs (append-only ledger integrity).
+
+## 2. The "Dirty Dozen" Attack Payloads (All Must Return `PERMISSION_DENIED`)
+1. **Cross-Tenant Read**: User B reads `/users/{userA}/companies/{coId}` -> DENIED (`!isOwner(uid)`).
+2. **Unverified Email Spoofing**: Attacker with `email_verified: false` attempts to create a company -> DENIED (`!isVerified()`).
+3. **Shadow Field Injection on Create**: Company create includes ghost field `{ isAdmin: true }` -> DENIED (`hasOnly(...)` gate).
+4. **Identity Spoofing on Create**: User A writes `ownerUid: userB` inside `/users/{userA}/companies/{coId}` -> DENIED (`data.ownerUid == request.auth.uid`).
+5. **Orphaned Subcollection Write**: User A writes `items/{itemId}` with non-existent `companyId` -> DENIED (`exists(companyPath)`).
+6. **ID Poisoning**: Document ID contains 1,500 characters or invalid chars `../../bad` -> DENIED (`isValidId`).
+7. **Value Poisoning on Update**: Update `InventoryItem.reorderPoint` with negative number `-10` or string `"hack"` -> DENIED (`isValidInventoryItem`).
+8. **Shadow Update**: Update `Company` adding ghost key `{ plan: "enterprise" }` -> DENIED (`affectedKeys().hasOnly(...)`).
+9. **Immutable Timestamp Tampering**: Create `Company` with client-forged `createdAt: 2020-01-01` -> DENIED (`createdAt == request.time`).
+10. **Ledger Deletion Attempt**: Delete a posted `JournalEntry` or `StockMovement` -> DENIED (`allow update, delete: if false`).
+11. **Unbounded Array Injection**: Create `JournalEntry` with `lines` array of 100 items -> DENIED (`data.lines.size() <= 50`).
+12. **Blanket List Scraping**: User B queries `collection('companies')` across `/users/{userA}` -> DENIED (`allow list` evaluates `isOwner(uid) && resource.data.ownerUid == request.auth.uid`).

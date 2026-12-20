@@ -5,12 +5,13 @@ import {
   ArrowUpRight,
   CheckCircle2,
   Download,
+  FileDown,
   Package,
   Plus,
-  Printer,
   Save,
 } from 'lucide-react';
 import { useErp } from '../../context/ErpContext';
+import { downloadStockMutationPdf } from '../../lib/pdf-export';
 import {
   STOCK_REASON_LABELS,
   buildStockInJournalLines,
@@ -1062,11 +1063,19 @@ export const InventoryManagementView: React.FC = () => {
                 </button>
                 <button
                   type="button"
-                  onClick={() => window.print()}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md whitespace-nowrap"
+                  onClick={() => {
+                    if (!activeCompany) return;
+                    try {
+                      downloadStockMutationPdf(activeCompany, mutationReport, startDate, endDate);
+                      notify('success', 'Laporan Mutasi Stok Harian (PDF) berhasil diunduh.');
+                    } catch (err) {
+                      notify('error', err instanceof Error ? err.message : 'Gagal membuat file PDF.');
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-md whitespace-nowrap"
                 >
-                  <Printer className="w-3.5 h-3.5" />
-                  Cetak PDF
+                  <FileDown className="w-3.5 h-3.5" />
+                  Unduh PDF
                 </button>
               </div>
             </div>
