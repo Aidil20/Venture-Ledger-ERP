@@ -202,10 +202,7 @@ function formatCloudError(err: unknown, fallback: string): string {
     };
     if (parsed && typeof parsed.error === 'string') {
       if (parsed.error.toLowerCase().includes('permission')) {
-        if (parsed.authInfo?.emailVerified === false) {
-          return `Akses ke Firebase Firestore ditolak (${parsed.operationType ?? 'akses'}). Pastikan email Google Anda terverifikasi lalu muat ulang.`;
-        }
-        return `Akses ke Firebase Firestore ditolak (${parsed.operationType ?? 'akses'}${parsed.path ? ` pada ${parsed.path}` : ''}). Silakan coba lagi atau muat ulang halaman.`;
+        return `Akses ke Firebase Firestore ditolak (${parsed.operationType ?? 'akses'}${parsed.path ? ` pada ${parsed.path}` : ''}). Silakan muat ulang halaman atau login ulang dengan Google lalu coba lagi.`;
       }
       return parsed.error;
     }
@@ -257,6 +254,7 @@ interface ErpContextValue {
   notify: (type: ToastMessage['type'], text: string) => void;
 
   enterDemoMode: () => void;
+  returnToLanding: () => void;
   handleSignIn: () => Promise<void>;
   handleSignOut: () => Promise<void>;
   refreshWorkspace: () => Promise<void>;
@@ -289,10 +287,13 @@ const ErpContext = createContext<ErpContextValue | null>(null);
 export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
+  const [workspaceEntered, setWorkspaceEntered] = useState<boolean>(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('autostart') === '1';
+  });
   const [demoActive, setDemoActive] = useState<boolean>(() => {
     const params = new URLSearchParams(window.location.search);
-    if (params.get('autostart') === '1') return true;
-    return localStorage.getItem('ventureledger_mode') === 'demo';
+    return params.get('autostart') === '1';
   });
 
   const [demoStore, setDemoStore] = useState<DemoStoreShape>(() => loadDemoStore());
@@ -316,7 +317,13 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [pph25Paid, setPph25Paid] = useState(0);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
-  const mode: 'landing' | 'demo' | 'auth' = user ? 'auth' : demoActive ? 'demo' : 'landing';
+  const mode: 'landing' | 'demo' | 'auth' = !workspaceEntered
+    ? 'landing'
+    : user
+    ? 'auth'
+    : demoActive
+    ? 'demo'
+    : 'landing';
 
   const notify = useCallback((type: ToastMessage['type'], text: string) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -543,19 +550,33 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const enterDemoMode = useCallback(() => {
     setDemoActive(true);
+    setWorkspaceEntered(true);
     localStorage.setItem('ventureledger_mode', 'demo');
     setActiveNav('dashboard');
   }, []);
 
+  const returnToLanding = useCallback(() => {
+    setWorkspaceEntered(false);
+  }, []);
+
   const handleSignIn = useCallback(async () => {
+    if (user || auth.currentUser) {
+      setDemoActive(false);
+      setWorkspaceEntered(true);
+      setActiveNav('dashboard');
+      return;
+    }
     try {
       await signInWithGoogle();
+      setDemoActive(false);
+      setWorkspaceEntered(true);
+      setActiveNav('dashboard');
       notify('success', 'Berhasil masuk ke akun Google Anda.');
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Gagal masuk dengan Google.';
       notify('error', msg);
     }
-  }, [notify]);
+  }, [user, notify]);
 
   const handleSignOut = useCallback(async () => {
     if (user) {
@@ -564,6 +585,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setCloudActiveId('');
     }
     setDemoActive(false);
+    setWorkspaceEntered(false);
     localStorage.removeItem('ventureledger_mode');
     setStandardOverrideState(null);
     setTaxRegimeOverrideState(null);
@@ -1416,6 +1438,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     dismissToast,
     notify,
     enterDemoMode,
+    returnToLanding,
     handleSignIn,
     handleSignOut,
     refreshWorkspace,

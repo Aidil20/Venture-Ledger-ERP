@@ -30,7 +30,6 @@ const SECTION_TITLES: Record<NavSection, string> = {
 const WorkspaceShell: React.FC = () => {
   const {
     mode,
-    authReady,
     loading,
     error,
     activeNav,
@@ -41,20 +40,13 @@ const WorkspaceShell: React.FC = () => {
     setStandardOverride,
     fiscalYear,
     setFiscalYear,
+    returnToLanding,
     toasts,
     dismissToast,
   } = useErp();
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [setupModalOpen, setSetupModalOpen] = useState(false);
-
-  if (!authReady && mode === 'landing') {
-    return (
-      <div className="min-h-screen bg-[#0F172A] flex items-center justify-center text-sm text-slate-300">
-        Memuat ruang kerja VentureLedger ERP...
-      </div>
-    );
-  }
 
   if (mode === 'landing') {
     return (
@@ -162,6 +154,7 @@ const WorkspaceShell: React.FC = () => {
         open={needsOnboarding || setupModalOpen}
         closable={!needsOnboarding}
         onClose={() => setSetupModalOpen(false)}
+        onBackToLanding={needsOnboarding ? returnToLanding : undefined}
       />
 
       <ToastStack toasts={toasts} onDismiss={dismissToast} />

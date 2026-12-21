@@ -15,12 +15,14 @@ interface CompanySetupModalProps {
   open: boolean;
   onClose?: () => void;
   closable?: boolean;
+  onBackToLanding?: () => void;
 }
 
 export const CompanySetupModal: React.FC<CompanySetupModalProps> = ({
   open,
   onClose,
   closable = true,
+  onBackToLanding,
 }) => {
   const { createCompany, notify } = useErp();
   const [name, setName] = useState('');
@@ -135,7 +137,7 @@ export const CompanySetupModal: React.FC<CompanySetupModalProps> = ({
               COA otomatis (1101–6201) & aturan pajak Coretax dimuat sesuai bentuk badan usaha.
             </p>
           </div>
-          {closable && onClose && (
+          {closable && onClose ? (
             <button
               type="button"
               onClick={onClose}
@@ -144,6 +146,16 @@ export const CompanySetupModal: React.FC<CompanySetupModalProps> = ({
             >
               <X className="w-5 h-5" />
             </button>
+          ) : (
+            onBackToLanding && (
+              <button
+                type="button"
+                onClick={onBackToLanding}
+                className="text-xs font-semibold text-slate-600 hover:text-slate-900 whitespace-nowrap shrink-0"
+              >
+                ← Kembali ke Beranda
+              </button>
+            )
           )}
         </div>
 

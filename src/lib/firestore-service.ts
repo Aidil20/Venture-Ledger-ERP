@@ -64,8 +64,8 @@ function companyBasePath(uid: string, companyId: string): string {
 }
 
 // Firestore rules limit total exists()/get()/existsAfter()/getAfter() calls to 20 per writeBatch.
-// Since companyExistsAndOwned performs 2 lookups per child document, keep each batch <= 7 child ops.
-const MAX_SUBCOLLECTION_OPS_PER_BATCH = 7;
+// Since companyExistsAndOwned performs 2 lookups per child document, keep each batch <= 5 child ops (max 10 lookups).
+const MAX_SUBCOLLECTION_OPS_PER_BATCH = 5;
 
 async function commitSubcollectionChunks(
   ops: Array<(wb: WriteBatch) => void>,
