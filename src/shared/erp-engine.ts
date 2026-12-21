@@ -2,6 +2,7 @@ import type {
   AccountCategory,
   AccountingStandard,
   BalanceSheetReport,
+  CashAccountFilter,
   ChartOfAccount,
   ClosingHistoryRecord,
   CoaTemplateItem,
@@ -12,6 +13,7 @@ import type {
   EntityType,
   EquityDistributionResult,
   FifoConsumptionResult,
+  FinancialRatiosSummary,
   FinancialReportLine,
   FiscalReconciliationResult,
   FiscalRuleDef,
@@ -21,7 +23,12 @@ import type {
   ItemStockSummary,
   JournalEntry,
   JournalLine,
+  MonthlyCashFlowPoint,
+  MonthlyCashFlowSummary,
   PaymentMethod,
+  RatioHealthStatus,
+  ReportPeriodType,
+  ResolvedReportPeriod,
   StockAlertStatus,
   StockMovementDirection,
   StockMovementReason,
@@ -755,6 +762,325 @@ export function formatShortIDR(amount: number): string {
   if (abs >= 1_000_000_000) return `${sign}Rp ${(abs / 1_000_000_000).toFixed(2).replace('.', ',')} M`;
   if (abs >= 1_000_000) return `${sign}Rp ${(abs / 1_000_000).toFixed(1).replace('.', ',')} Jt`;
   return formatIDR(amount);
+}
+
+export function formatCompactIDR(amount: number): string {
+  if (Math.abs(amount) < 1) return '0';
+  const abs = Math.abs(amount);
+  const sign = amount < 0 ? '-' : '';
+  if (abs >= 1_000_000_000) {
+    const val = abs / 1_000_000_000;
+    const str = Number.isInteger(val) ? String(val) : val.toFixed(1).replace('.', ',');
+    return `${sign}${str} M`;
+  }
+  if (abs >= 1_000_000) {
+    const val = abs / 1_000_000;
+    const str = val < 10 && Math.abs(val - Math.round(val)) >= 0.05
+      ? val.toFixed(1).replace('.', ',')
+      : String(Math.round(val));
+    return `${sign}${str} Jt`;
+  }
+  if (abs >= 1_000) {
+    return `${sign}${Math.round(abs / 1_000)} Rb`;
+  }
+  return `${sign}${Math.round(abs)}`;
+}
+
+export const MONTH_SHORT_NAMES_ID = [
+  'Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun',
+  'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des',
+] as const;
+
+export const MONTH_FULL_NAMES_ID = [
+  'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni',
+  'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember',
+] as const;
+
+export function computeMonthlyCashFlowTrend(
+  journals: JournalEntry[],
+  fiscalYear: number,
+  accountFilter: CashAccountFilter = 'ALL',
+): MonthlyCashFlowSummary {
+  const targetCodes = accountFilter === 'ALL' ? new Set(['1101', '1102']) : new Set([accountFilter]);
+  const yearPrefix = String(fiscalYear);
+  const yearStart = `${yearPrefix}-01-01`;
+  const yearEnd = `${yearPrefix}-12-31`;
+
+  let openingBalance = 0;
+  const monthlyBuckets = Array.from({ length: 12 }, () => ({
+    inflow: 0,
+    outflow: 0,
+    txCount: 0,
+  }));
+
+  for (const entry of journals) {
+    const matchingLines = entry.lines.filter((l) => targetCodes.has(l.accountCode));
+    if (matchingLines.length === 0) continue;
+
+    // Prior-year activity or explicit OPENING entry for the active fiscal year seeds openingBalance
+    if (entry.entryDate < yearStart || (entry.entryDate >= yearStart && entry.entryDate <= yearEnd && entry.referenceType === 'OPENING')) {
+      for (const line of matchingLines) {
+        openingBalance = round2(openingBalance + line.debit - line.credit);
+      }
+      continue;
+    }
+
+    if (entry.entryDate > yearEnd) continue;
+
+    const monthPart = Number(entry.entryDate.slice(5, 7));
+    if (!Number.isInteger(monthPart) || monthPart < 1 || monthPart > 12) continue;
+
+    const bucket = monthlyBuckets[monthPart - 1];
+    let hasCashMovement = false;
+    for (const line of matchingLines) {
+      if (line.debit > 0) {
+        bucket.inflow = round2(bucket.inflow + line.debit);
+        hasCashMovement = true;
+      }
+      if (line.credit > 0) {
+        bucket.outflow = round2(bucket.outflow + line.credit);
+        hasCashMovement = true;
+      }
+    }
+    if (hasCashMovement) {
+      bucket.txCount += 1;
+    }
+  }
+
+  let runningBalance = roundRupiah(openingBalance);
+  let totalInflow = 0;
+  let totalOutflow = 0;
+
+  const points: MonthlyCashFlowPoint[] = monthlyBuckets.map((b, idx) => {
+    const monthIndex = idx + 1;
+    const mm = String(monthIndex).padStart(2, '0');
+    const inflow = roundRupiah(b.inflow);
+    const outflow = roundRupiah(b.outflow);
+    const netCashFlow = roundRupiah(inflow - outflow);
+    runningBalance = roundRupiah(runningBalance + netCashFlow);
+    totalInflow = roundRupiah(totalInflow + inflow);
+    totalOutflow = roundRupiah(totalOutflow + outflow);
+
+    return {
+      monthIndex,
+      monthKey: `${yearPrefix}-${mm}`,
+      monthLabel: MONTH_SHORT_NAMES_ID[idx],
+      monthFullName: MONTH_FULL_NAMES_ID[idx],
+      inflow,
+      outflow,
+      netCashFlow,
+      endingBalance: runningBalance,
+      txCount: b.txCount,
+    };
+  });
+
+  return {
+    fiscalYear,
+    accountFilter,
+    openingBalance: roundRupiah(openingBalance),
+    totalInflow,
+    totalOutflow,
+    netCashFlow: roundRupiah(totalInflow - totalOutflow),
+    endingBalance: runningBalance,
+    points,
+  };
+}
+
+export function resolveReportPeriod(
+  fiscalYear: number,
+  periodType: ReportPeriodType,
+  month = 1,
+  quarter: 1 | 2 | 3 | 4 = 1,
+): ResolvedReportPeriod {
+  const safeMonth = Math.min(12, Math.max(1, Math.trunc(month)));
+  const safeQuarter = Math.min(4, Math.max(1, Math.trunc(quarter))) as 1 | 2 | 3 | 4;
+
+  if (periodType === 'MONTHLY') {
+    const mm = String(safeMonth).padStart(2, '0');
+    const lastDay = String(new Date(fiscalYear, safeMonth, 0).getDate()).padStart(2, '0');
+    return {
+      periodType,
+      fiscalYear,
+      month: safeMonth,
+      quarter: safeQuarter,
+      startDate: `${fiscalYear}-${mm}-01`,
+      endDate: `${fiscalYear}-${mm}-${lastDay}`,
+      label: `${MONTH_FULL_NAMES_ID[safeMonth - 1]} ${fiscalYear}`,
+      periodSlug: `${fiscalYear}-${mm}`,
+    };
+  }
+
+  if (periodType === 'QUARTERLY') {
+    const startMonth = (safeQuarter - 1) * 3 + 1;
+    const endMonth = startMonth + 2;
+    const sm = String(startMonth).padStart(2, '0');
+    const em = String(endMonth).padStart(2, '0');
+    const lastDay = String(new Date(fiscalYear, endMonth, 0).getDate()).padStart(2, '0');
+    return {
+      periodType,
+      fiscalYear,
+      month: safeMonth,
+      quarter: safeQuarter,
+      startDate: `${fiscalYear}-${sm}-01`,
+      endDate: `${fiscalYear}-${em}-${lastDay}`,
+      label: `Kuartal ${safeQuarter} (${MONTH_SHORT_NAMES_ID[startMonth - 1]}-${MONTH_SHORT_NAMES_ID[endMonth - 1]}) ${fiscalYear}`,
+      periodSlug: `${fiscalYear}-Q${safeQuarter}`,
+    };
+  }
+
+  return {
+    periodType: 'ANNUAL',
+    fiscalYear,
+    month: safeMonth,
+    quarter: safeQuarter,
+    startDate: `${fiscalYear}-01-01`,
+    endDate: `${fiscalYear}-12-31`,
+    label: `Tahun Buku ${fiscalYear}`,
+    periodSlug: String(fiscalYear),
+  };
+}
+
+export function formatRatioX(value: number | null): string {
+  if (value === null || !Number.isFinite(value)) return '—';
+  return `${value.toFixed(2).replace('.', ',')}x`;
+}
+
+export function formatPercentID(value: number | null): string {
+  if (value === null || !Number.isFinite(value)) return '—';
+  return `${value.toFixed(2).replace('.', ',')}%`;
+}
+
+export function computeFinancialRatios(params: {
+  accounts: ChartOfAccount[];
+  journals: JournalEntry[];
+  standard: AccountingStandard;
+  incomeStatement: IncomeStatementReport;
+  balanceSheet: BalanceSheetReport;
+}): FinancialRatiosSummary {
+  const { accounts, journals, standard, incomeStatement, balanceSheet } = params;
+  const balances = buildAccountActivityMap(accounts, journals, undefined, balanceSheet.asOfDate);
+
+  let cashAndBank = 0;
+  let receivables = 0;
+  let inventory = 0;
+  let currentAssets = 0;
+  let currentLiabilities = 0;
+
+  for (const acc of accounts) {
+    const val = round2(balances.get(acc.code) ?? 0);
+    if (acc.category === 'ASSET') {
+      if (acc.code === '1101' || acc.code === '1102') {
+        cashAndBank = round2(cashAndBank + val);
+      } else if (acc.code.startsWith('12')) {
+        receivables = round2(receivables + val);
+      } else if (acc.code.startsWith('13')) {
+        inventory = round2(inventory + val);
+      }
+      if (
+        acc.code.startsWith('11') ||
+        acc.code.startsWith('12') ||
+        acc.code.startsWith('13') ||
+        acc.code.startsWith('15')
+      ) {
+        currentAssets = round2(currentAssets + val);
+      }
+    } else if (acc.category === 'LIABILITY') {
+      if (acc.code.startsWith('21') || acc.code.startsWith('22')) {
+        currentLiabilities = round2(currentLiabilities + val);
+      }
+    }
+  }
+
+  const netWorkingCapital = roundRupiah(currentAssets - currentLiabilities);
+  const totalAssets = round2(balanceSheet.totalAssets);
+  const totalEquity = round2(balanceSheet.totalEquity);
+
+  const hasShortTermDebt = currentLiabilities > 0.01;
+  const currentRatio = hasShortTermDebt ? round2(currentAssets / currentLiabilities) : null;
+  const quickRatio = hasShortTermDebt
+    ? round2((currentAssets - inventory) / currentLiabilities)
+    : null;
+  const cashRatio = hasShortTermDebt ? round2(cashAndBank / currentLiabilities) : null;
+
+  let liquidityStatus: RatioHealthStatus = 'NO_DATA';
+  let liquidityLabel = 'Belum Ada Saldo';
+  if (Math.abs(currentAssets) > 0.01 || hasShortTermDebt) {
+    if (!hasShortTermDebt) {
+      liquidityStatus = 'HEALTHY';
+      liquidityLabel = 'Likuiditas Penuh (Tanpa Utang Jp. Pendek)';
+    } else if (currentRatio !== null && currentRatio >= 1.5 && (standard === 'SAK_EMKM' || (quickRatio ?? 0) >= 1.0)) {
+      liquidityStatus = 'HEALTHY';
+      liquidityLabel = standard === 'SAK_EP' ? 'Sehat (Lancar >= 1,50x & Cepat >= 1,00x)' : 'Sehat (Rasio Lancar >= 1,50x)';
+    } else if (currentRatio !== null && currentRatio >= 1.0) {
+      liquidityStatus = 'WATCH';
+      liquidityLabel = 'Cukup Ketat (Perlu Jaga Arus Kas)';
+    } else {
+      liquidityStatus = 'RISK';
+      liquidityLabel = 'Waspada (Aset Lancar < Utang Jp. Pendek)';
+    }
+  }
+
+  const rev = incomeStatement.totalRevenue;
+  const hasRevenue = rev > 0.01;
+  const grossProfitMargin = hasRevenue ? round2((incomeStatement.grossProfit / rev) * 100) : null;
+  const operatingMargin = hasRevenue
+    ? round2((incomeStatement.netProfitBeforeTax / rev) * 100)
+    : null;
+  const netProfitMargin = hasRevenue
+    ? round2((incomeStatement.netProfitAfterTax / rev) * 100)
+    : null;
+  const returnOnAssets =
+    totalAssets > 0.01 ? round2((incomeStatement.netProfitAfterTax / totalAssets) * 100) : null;
+  const returnOnEquity =
+    totalEquity > 0.01 ? round2((incomeStatement.netProfitAfterTax / totalEquity) * 100) : null;
+
+  let profitabilityStatus: RatioHealthStatus = 'NO_DATA';
+  let profitabilityLabel = 'Belum Ada Pendapatan';
+  if (hasRevenue) {
+    if ((netProfitMargin ?? 0) >= 10) {
+      profitabilityStatus = 'HEALTHY';
+      profitabilityLabel = 'Sehat (Margin Bersih >= 10%)';
+    } else if ((netProfitMargin ?? 0) > 0) {
+      profitabilityStatus = 'WATCH';
+      profitabilityLabel = 'Positif Tipis (Margin 0%–9,9%)';
+    } else {
+      profitabilityStatus = 'RISK';
+      profitabilityLabel = 'Rugi Periode Berjalan';
+    }
+  } else if (incomeStatement.netProfitAfterTax < -0.01) {
+    profitabilityStatus = 'RISK';
+    profitabilityLabel = 'Beban Periode Tanpa Pendapatan';
+  }
+
+  return {
+    standard,
+    asOfDate: balanceSheet.asOfDate,
+    startDate: incomeStatement.startDate,
+    cashAndBank: roundRupiah(cashAndBank),
+    receivables: roundRupiah(receivables),
+    inventory: roundRupiah(inventory),
+    currentAssets: roundRupiah(currentAssets),
+    currentLiabilities: roundRupiah(currentLiabilities),
+    netWorkingCapital,
+    totalAssets: roundRupiah(totalAssets),
+    totalEquity: roundRupiah(totalEquity),
+    totalRevenue: roundRupiah(rev),
+    grossProfit: roundRupiah(incomeStatement.grossProfit),
+    netProfitBeforeTax: roundRupiah(incomeStatement.netProfitBeforeTax),
+    netProfitAfterTax: roundRupiah(incomeStatement.netProfitAfterTax),
+    currentRatio,
+    quickRatio,
+    cashRatio,
+    liquidityStatus,
+    liquidityLabel,
+    grossProfitMargin,
+    operatingMargin,
+    netProfitMargin,
+    returnOnAssets,
+    returnOnEquity,
+    profitabilityStatus,
+    profitabilityLabel,
+  };
 }
 
 export function escapeCsvCell(value: string | number): string {

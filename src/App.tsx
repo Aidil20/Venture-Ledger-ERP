@@ -50,7 +50,7 @@ const WorkspaceShell: React.FC = () => {
 
   if (!authReady && mode === 'landing') {
     return (
-      <div className="min-h-screen bg-slate-50 flex items-center justify-center text-sm text-slate-500">
+      <div className="min-h-screen bg-[#0F172A] flex items-center justify-center text-sm text-slate-300">
         Memuat ruang kerja VentureLedger ERP...
       </div>
     );

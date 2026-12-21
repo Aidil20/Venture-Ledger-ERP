@@ -1,12 +1,19 @@
 import React, { useMemo, useState } from 'react';
-import { CheckCircle2, FileDown, Search } from 'lucide-react';
+import { CalendarRange, CheckCircle2, FileDown, Search } from 'lucide-react';
 import { useErp } from '../../context/ErpContext';
 import { downloadBalanceSheetPdf, downloadIncomeStatementPdf } from '../../lib/pdf-export';
 import {
   FISCAL_RULES_MAP,
+  MONTH_FULL_NAMES_ID,
   buildAccountActivityMap,
+  computeFinancialRatios,
   formatIDR,
+  generateBalanceSheet,
+  generateIncomeStatement,
+  resolveReportPeriod,
 } from '../../shared/erp-engine';
+import type { ReportPeriodType } from '../../shared/erp-types';
+import { FinancialRatioCards } from './FinancialRatioCards';
 
 export const JournalLedgerView: React.FC = () => {
   const { journals, accounts } = useErp();
@@ -183,25 +190,70 @@ export const JournalLedgerView: React.FC = () => {
 export const FinancialReportsView: React.FC = () => {
   const {
     activeCompany,
+    accounts,
+    journals,
     standardOverride,
     setStandardOverride,
-    incomeStatement,
-    balanceSheet,
     fiscalYear,
     notify,
   } = useErp();
 
   const [reportTab, setReportTab] = useState<'income' | 'balance'>('income');
+  const [periodType, setPeriodType] = useState<ReportPeriodType>('ANNUAL');
+  const [selectedMonth, setSelectedMonth] = useState<number>(() => new Date().getMonth() + 1);
+  const [selectedQuarter, setSelectedQuarter] = useState<1 | 2 | 3 | 4>(
+    () => Math.min(4, Math.max(1, Math.ceil((new Date().getMonth() + 1) / 3))) as 1 | 2 | 3 | 4,
+  );
+
+  const effectiveStandard = standardOverride ?? activeCompany?.accountingStandard ?? 'SAK_EP';
+
+  const resolvedPeriod = useMemo(
+    () => resolveReportPeriod(fiscalYear, periodType, selectedMonth, selectedQuarter),
+    [fiscalYear, periodType, selectedMonth, selectedQuarter],
+  );
+
+  const incomeStatement = useMemo(() => {
+    if (!activeCompany) return null;
+    return generateIncomeStatement(
+      accounts,
+      journals,
+      effectiveStandard,
+      resolvedPeriod.startDate,
+      resolvedPeriod.endDate,
+    );
+  }, [activeCompany, accounts, journals, effectiveStandard, resolvedPeriod]);
+
+  const balanceSheet = useMemo(() => {
+    if (!activeCompany) return null;
+    return generateBalanceSheet(
+      accounts,
+      journals,
+      effectiveStandard,
+      `${fiscalYear}-01-01`,
+      resolvedPeriod.endDate,
+    );
+  }, [activeCompany, accounts, journals, effectiveStandard, fiscalYear, resolvedPeriod]);
+
+  const financialRatios = useMemo(() => {
+    if (!activeCompany || !incomeStatement || !balanceSheet) return null;
+    return computeFinancialRatios({
+      accounts,
+      journals,
+      standard: effectiveStandard,
+      incomeStatement,
+      balanceSheet,
+    });
+  }, [activeCompany, accounts, journals, effectiveStandard, incomeStatement, balanceSheet]);
 
   const handleDownloadPdf = () => {
     if (!activeCompany) return;
     try {
       if (reportTab === 'income' && incomeStatement) {
-        downloadIncomeStatementPdf(activeCompany, incomeStatement, fiscalYear);
-        notify('success', 'Laporan Laba Rugi (PDF) berhasil diunduh.');
+        downloadIncomeStatementPdf(activeCompany, incomeStatement, fiscalYear, resolvedPeriod);
+        notify('success', `Laporan Laba Rugi (${resolvedPeriod.label}) berhasil diunduh.`);
       } else if (reportTab === 'balance' && balanceSheet) {
-        downloadBalanceSheetPdf(activeCompany, balanceSheet);
-        notify('success', 'Laporan Posisi Keuangan / Neraca (PDF) berhasil diunduh.');
+        downloadBalanceSheetPdf(activeCompany, balanceSheet, resolvedPeriod);
+        notify('success', `Laporan Neraca (${resolvedPeriod.label}) berhasil diunduh.`);
       }
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Gagal membuat file PDF.');
@@ -238,7 +290,7 @@ export const FinancialReportsView: React.FC = () => {
               type="button"
               onClick={() => setStandardOverride('SAK_EMKM')}
               className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                standardOverride === 'SAK_EMKM'
+                effectiveStandard === 'SAK_EMKM'
                   ? 'bg-sky-600 text-white'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
@@ -249,7 +301,7 @@ export const FinancialReportsView: React.FC = () => {
               type="button"
               onClick={() => setStandardOverride('SAK_EP')}
               className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                standardOverride === 'SAK_EP'
+                effectiveStandard === 'SAK_EP'
                   ? 'bg-sky-600 text-white'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
@@ -265,19 +317,101 @@ export const FinancialReportsView: React.FC = () => {
           className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-md whitespace-nowrap"
         >
           <FileDown className="w-3.5 h-3.5" />
-          Unduh PDF
+          Unduh PDF ({resolvedPeriod.periodSlug})
         </button>
       </div>
+
+      {/* Period Filter Bar */}
+      <div className="bg-white border border-slate-200 rounded-lg px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 no-print">
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700">
+            <CalendarRange className="w-4 h-4 text-sky-600" />
+            Periode Laporan
+          </span>
+
+          <div
+            role="group"
+            aria-label="Pilih jenis periode laporan keuangan"
+            className="inline-flex p-1 bg-slate-100 border border-slate-200 rounded-md"
+          >
+            {(
+              [
+                { id: 'MONTHLY', label: 'Bulanan' },
+                { id: 'QUARTERLY', label: 'Kuartalan' },
+                { id: 'ANNUAL', label: 'Tahunan' },
+              ] as const
+            ).map((opt) => {
+              const active = periodType === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setPeriodType(opt.id)}
+                  className={`px-3 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                    active ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {periodType === 'MONTHLY' && (
+            <select
+              aria-label="Pilih bulan laporan"
+              value={selectedMonth}
+              onChange={(e) => setSelectedMonth(Number(e.target.value))}
+              className="px-3 py-1.5 text-xs border border-slate-300 rounded-md bg-white text-slate-800 focus:outline-none focus:ring-2 focus:ring-sky-500"
+            >
+              {MONTH_FULL_NAMES_ID.map((name, idx) => (
+                <option key={name} value={idx + 1}>
+                  {name} {fiscalYear}
+                </option>
+              ))}
+            </select>
+          )}
+
+          {periodType === 'QUARTERLY' && (
+            <select
+              aria-label="Pilih kuartal laporan"
+              value={selectedQuarter}
+              onChange={(e) => setSelectedQuarter(Number(e.target.value) as 1 | 2 | 3 | 4)}
+              className="px-3 py-1.5 text-xs border border-slate-300 rounded-md bg-white text-slate-800 focus:outline-none focus:ring-2 focus:ring-sky-500"
+            >
+              <option value={1}>Kuartal 1 (Jan - Mar {fiscalYear})</option>
+              <option value={2}>Kuartal 2 (Apr - Jun {fiscalYear})</option>
+              <option value={3}>Kuartal 3 (Jul - Sep {fiscalYear})</option>
+              <option value={4}>Kuartal 4 (Okt - Des {fiscalYear})</option>
+            </select>
+          )}
+        </div>
+
+        <div className="text-xs text-slate-600 font-mono tabular-nums">
+          Rentang: <span className="font-semibold text-slate-900">{resolvedPeriod.startDate}</span> s.d.{' '}
+          <span className="font-semibold text-slate-900">{resolvedPeriod.endDate}</span>
+        </div>
+      </div>
+
+      {financialRatios && (
+        <FinancialRatioCards ratios={financialRatios} periodLabel={resolvedPeriod.label} />
+      )}
 
       {reportTab === 'income' && incomeStatement && (
         <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
           <div className="px-6 py-5 border-b border-slate-200">
             <div className="text-xs text-slate-500">
-              {activeCompany?.name} · Standar {incomeStatement.standard.replace('_', ' ')}
+              {activeCompany?.name} · NPWP: {activeCompany?.npwp?.trim() || 'Belum diisi'} · Standar{' '}
+              {incomeStatement.standard.replace('_', ' ')}
             </div>
             <h2 className="text-lg font-semibold text-slate-900 mt-0.5">
-              Laporan Laba Rugi — Tahun Buku {fiscalYear}
+              Laporan Laba Rugi — {resolvedPeriod.label}
             </h2>
+            <div className="text-xs text-slate-500 mt-1">
+              Alamat: {activeCompany?.address?.trim() || 'Belum diisi'} · Periode {resolvedPeriod.startDate} s.d.{' '}
+              {resolvedPeriod.endDate}
+            </div>
           </div>
 
           <div className="overflow-x-auto">
@@ -291,18 +425,26 @@ export const FinancialReportsView: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {incomeStatement.lines.map((line) => (
-                  <tr key={`${line.reportCode}-${line.lineItem}`}>
-                    <td className="py-3 px-6 font-mono text-xs text-slate-600">{line.reportCode}</td>
-                    <td className="py-3 px-4 text-slate-800">{line.lineItem}</td>
-                    <td className="py-3 px-4 text-xs text-slate-500">{line.category}</td>
-                    <td className="py-3 px-6 font-mono tabular-nums text-right text-slate-900">
-                      {line.category === 'REVENUE'
-                        ? formatIDR(line.amount)
-                        : formatIDR(-Math.abs(line.amount))}
+                {incomeStatement.lines.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className="py-8 px-6 text-center text-xs text-slate-500">
+                      Belum ada transaksi pendapatan atau beban pada periode {resolvedPeriod.label}.
                     </td>
                   </tr>
-                ))}
+                ) : (
+                  incomeStatement.lines.map((line) => (
+                    <tr key={`${line.reportCode}-${line.lineItem}`}>
+                      <td className="py-3 px-6 font-mono text-xs text-slate-600">{line.reportCode}</td>
+                      <td className="py-3 px-4 text-slate-800">{line.lineItem}</td>
+                      <td className="py-3 px-4 text-xs text-slate-500">{line.category}</td>
+                      <td className="py-3 px-6 font-mono tabular-nums text-right text-slate-900">
+                        {line.category === 'REVENUE'
+                          ? formatIDR(line.amount)
+                          : formatIDR(-Math.abs(line.amount))}
+                      </td>
+                    </tr>
+                  ))
+                )}
               </tbody>
               <tfoot className="bg-slate-50 border-t border-slate-200 text-sm">
                 <tr>
@@ -332,12 +474,15 @@ export const FinancialReportsView: React.FC = () => {
           <div className="px-6 py-5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
             <div>
               <div className="text-xs text-slate-500">
-                {activeCompany?.name} · Per {balanceSheet.asOfDate} · Standar{' '}
-                {balanceSheet.standard.replace('_', ' ')}
+                {activeCompany?.name} · NPWP: {activeCompany?.npwp?.trim() || 'Belum diisi'} · Per{' '}
+                {balanceSheet.asOfDate} · Standar {balanceSheet.standard.replace('_', ' ')}
               </div>
               <h2 className="text-lg font-semibold text-slate-900 mt-0.5">
-                Laporan Posisi Keuangan (Neraca)
+                Laporan Posisi Keuangan (Neraca) — {resolvedPeriod.label}
               </h2>
+              <div className="text-xs text-slate-500 mt-1">
+                Alamat: {activeCompany?.address?.trim() || 'Belum diisi'}
+              </div>
             </div>
             <span
               className={`text-xs font-semibold inline-flex items-center gap-1.5 ${

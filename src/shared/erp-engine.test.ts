@@ -259,3 +259,159 @@ test('computeDailyStockMutationReport reconciles opening, in, out, and closing s
   assert.match(csv, /SKU-001/);
 });
 
+test('computeMonthlyCashFlowTrend computes 12 months with Kas/Bank filters and reconciles ending balance', async () => {
+  const { computeMonthlyCashFlowTrend, formatCompactIDR } = await import('./erp-engine.ts');
+  const demo = createDemoWorkspace();
+
+  const allTrend = computeMonthlyCashFlowTrend(demo.journals, 2026, 'ALL');
+  assert.equal(allTrend.points.length, 12);
+  // Opening = Bank 680M + Kas 40M = 720M
+  assert.equal(allTrend.openingBalance, 720_000_000);
+  // Jan has PO-2026-001 outflow 365,480,000 (OPENING excluded from inflow)
+  assert.equal(allTrend.points[0].inflow, 0);
+  assert.equal(allTrend.points[0].outflow, 365_480_000);
+  assert.equal(allTrend.points[0].endingBalance, 354_520_000);
+  // Feb has INV-2026-018 inflow 460M
+  assert.equal(allTrend.points[1].inflow, 460_000_000);
+  assert.equal(allTrend.points[1].netCashFlow, 460_000_000);
+  // Oct has EXP-2026-052 Kas 3M outflow
+  assert.equal(allTrend.points[9].outflow, 3_000_000);
+
+  // Ending cash + bank must match Balance Sheet Kas (1101) + Bank (1102)
+  const bs = generateBalanceSheet(demo.accounts, demo.journals, 'SAK_EP', '2026-01-01', '2026-12-31');
+  const kasBs = bs.assets.find((a) => a.reportCode === '1101')?.amount ?? 0;
+  const bankBs = bs.assets.find((a) => a.reportCode === '1102')?.amount ?? 0;
+  assert.equal(allTrend.endingBalance, kasBs + bankBs);
+
+  const kasOnly = computeMonthlyCashFlowTrend(demo.journals, 2026, '1101');
+  assert.equal(kasOnly.openingBalance, 40_000_000);
+  assert.equal(kasOnly.totalOutflow, 3_000_000);
+  assert.equal(kasOnly.endingBalance, kasBs);
+
+  const bankOnly = computeMonthlyCashFlowTrend(demo.journals, 2026, '1102');
+  assert.equal(bankOnly.openingBalance, 680_000_000);
+  assert.equal(bankOnly.endingBalance, bankBs);
+
+  assert.equal(formatCompactIDR(0), '0');
+  assert.equal(formatCompactIDR(150_000_000), '150 Jt');
+  assert.equal(formatCompactIDR(-2_500_000), '-2,5 Jt');
+});
+
+test('resolveReportPeriod handles monthly, leap-year February, quarterly, annual, and balanced periodic Neraca', async () => {
+  const { resolveReportPeriod } = await import('./erp-engine.ts');
+  const demo = createDemoWorkspace();
+
+  const feb2026 = resolveReportPeriod(2026, 'MONTHLY', 2, 1);
+  assert.equal(feb2026.startDate, '2026-02-01');
+  assert.equal(feb2026.endDate, '2026-02-28');
+  assert.equal(feb2026.periodSlug, '2026-02');
+  assert.equal(feb2026.label, 'Februari 2026');
+
+  const feb2024 = resolveReportPeriod(2024, 'MONTHLY', 2, 1);
+  assert.equal(feb2024.endDate, '2024-02-29');
+
+  const q1 = resolveReportPeriod(2026, 'QUARTERLY', 1, 1);
+  assert.equal(q1.startDate, '2026-01-01');
+  assert.equal(q1.endDate, '2026-03-31');
+  assert.equal(q1.periodSlug, '2026-Q1');
+
+  const q3 = resolveReportPeriod(2026, 'QUARTERLY', 1, 3);
+  assert.equal(q3.startDate, '2026-07-01');
+  assert.equal(q3.endDate, '2026-09-30');
+  assert.equal(q3.periodSlug, '2026-Q3');
+
+  const annual = resolveReportPeriod(2026, 'ANNUAL', 1, 1);
+  assert.equal(annual.startDate, '2026-01-01');
+  assert.equal(annual.endDate, '2026-12-31');
+
+  // Verify Laba Rugi and Neraca on Feb 2026 & Q1 2026
+  const febPl = generateIncomeStatement(demo.accounts, demo.journals, 'SAK_EP', feb2026.startDate, feb2026.endDate);
+  assert.equal(febPl.totalRevenue, 460_000_000);
+  const febBs = generateBalanceSheet(demo.accounts, demo.journals, 'SAK_EP', '2026-01-01', feb2026.endDate);
+  assert.equal(febBs.isBalanced, true);
+
+  const q1Bs = generateBalanceSheet(demo.accounts, demo.journals, 'SAK_EP', '2026-01-01', q1.endDate);
+  assert.equal(q1Bs.isBalanced, true);
+});
+
+test('computeFinancialRatios calculates SAK EP and SAK EMKM liquidity and profitability ratios accurately', async () => {
+  const { computeFinancialRatios, formatPercentID, formatRatioX } = await import('./erp-engine.ts');
+  const demo = createDemoWorkspace();
+
+  const plEp = generateIncomeStatement(demo.accounts, demo.journals, 'SAK_EP', '2026-01-01', '2026-12-31');
+  const bsEp = generateBalanceSheet(demo.accounts, demo.journals, 'SAK_EP', '2026-01-01', '2026-12-31');
+  const ratiosEp = computeFinancialRatios({
+    accounts: demo.accounts,
+    journals: demo.journals,
+    standard: 'SAK_EP',
+    incomeStatement: plEp,
+    balanceSheet: bsEp,
+  });
+
+  assert.equal(ratiosEp.currentAssets, 1_080_000_000);
+  assert.equal(ratiosEp.currentLiabilities, 120_000_000);
+  assert.equal(ratiosEp.netWorkingCapital, 960_000_000);
+  assert.equal(ratiosEp.currentRatio, 9);
+  assert.equal(ratiosEp.quickRatio, 7.2);
+  assert.equal(ratiosEp.cashRatio, 6.79);
+  assert.equal(ratiosEp.grossProfitMargin, 45.35);
+  assert.equal(ratiosEp.operatingMargin, 27.91);
+  assert.equal(ratiosEp.netProfitMargin, 27.91);
+  assert.equal(ratiosEp.returnOnAssets, 20.69);
+  assert.equal(ratiosEp.returnOnEquity, 23.08);
+  assert.equal(ratiosEp.liquidityStatus, 'HEALTHY');
+  assert.equal(ratiosEp.profitabilityStatus, 'HEALTHY');
+
+  // SAK EMKM mode preserves exact underlying ledger ratio integrity
+  const plEmkm = generateIncomeStatement(demo.accounts, demo.journals, 'SAK_EMKM', '2026-01-01', '2026-12-31');
+  const bsEmkm = generateBalanceSheet(demo.accounts, demo.journals, 'SAK_EMKM', '2026-01-01', '2026-12-31');
+  const ratiosEmkm = computeFinancialRatios({
+    accounts: demo.accounts,
+    journals: demo.journals,
+    standard: 'SAK_EMKM',
+    incomeStatement: plEmkm,
+    balanceSheet: bsEmkm,
+  });
+  assert.equal(ratiosEmkm.currentRatio, 9);
+  assert.equal(ratiosEmkm.cashRatio, 6.79);
+  assert.equal(ratiosEmkm.grossProfitMargin, 45.35);
+  assert.equal(ratiosEmkm.netProfitMargin, 27.91);
+
+  // Edge case: January only (no revenue, zero revenue -> null margins; has debt & assets)
+  const janPl = generateIncomeStatement(demo.accounts, demo.journals, 'SAK_EP', '2026-01-01', '2026-01-31');
+  const janBs = generateBalanceSheet(demo.accounts, demo.journals, 'SAK_EP', '2026-01-01', '2026-01-31');
+  const janRatios = computeFinancialRatios({
+    accounts: demo.accounts,
+    journals: demo.journals,
+    standard: 'SAK_EP',
+    incomeStatement: janPl,
+    balanceSheet: janBs,
+  });
+  assert.equal(janRatios.grossProfitMargin, null);
+  assert.equal(janRatios.netProfitMargin, null);
+  assert.equal(janRatios.profitabilityStatus, 'NO_DATA');
+  assert.equal(janRatios.currentLiabilities, 70_000_000);
+
+  // Edge case: zero liabilities
+  const debtFreeJournals = [demo.journals[demo.journals.length - 1]]; // OPENING only (420M cash+bank, 0 debt)
+  const dfPl = generateIncomeStatement(demo.accounts, debtFreeJournals, 'SAK_EMKM', '2026-01-01', '2026-12-31');
+  const dfBs = generateBalanceSheet(demo.accounts, debtFreeJournals, 'SAK_EMKM', '2026-01-01', '2026-12-31');
+  const dfRatios = computeFinancialRatios({
+    accounts: demo.accounts,
+    journals: debtFreeJournals,
+    standard: 'SAK_EMKM',
+    incomeStatement: dfPl,
+    balanceSheet: dfBs,
+  });
+  assert.equal(dfRatios.currentRatio, null);
+  assert.equal(dfRatios.liquidityStatus, 'HEALTHY');
+  assert.match(dfRatios.liquidityLabel, /Tanpa Utang/);
+
+  assert.equal(formatRatioX(9), '9,00x');
+  assert.equal(formatRatioX(null), '—');
+  assert.equal(formatPercentID(45.35), '45,35%');
+  assert.equal(formatPercentID(null), '—');
+});
+
+
+

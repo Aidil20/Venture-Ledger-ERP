@@ -1,144 +1,265 @@
-import React from 'react';
-import { ArrowRight, BookOpen, Calculator, Layers, Split } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import {
+  ArrowRight,
+  Building2,
+  Calculator,
+  CheckCircle2,
+  FileSpreadsheet,
+  LogIn,
+  PieChart,
+  Play,
+} from 'lucide-react';
 import { useErp } from '../context/ErpContext';
+import { VentureLedgerLogo } from './VentureLedgerLogo';
+
+interface DemoStep {
+  badge: string;
+  title: string;
+  desc: string;
+  debit: string;
+  kredit: string;
+}
+
+const DEMO_STEPS: DemoStep[] = [
+  {
+    badge: 'Auto-Journal Ledger',
+    title: '1. Input Penjualan & Stok FIFO',
+    desc: 'Penjualan Barang Dagang Rp 85.000.000 (PT Umum — SAK EP)',
+    debit: '1102 Bank Operasional — Rp 85.000.000',
+    kredit: '4101 Penjualan Barang Dagang — Rp 85.000.000',
+  },
+  {
+    badge: 'V-Tax Auto-Fiscal',
+    title: '2. Rekonsiliasi Fiskal & Coretax DJP',
+    desc: 'Koreksi fiskal & estimasi PPh Final UMKM 0,5% (PP 55/2022)',
+    debit: '6201 Beban Pajak Penghasilan — Rp 425.000',
+    kredit: '2202 Utang Pajak Penghasilan (PPh) — Rp 425.000',
+  },
+  {
+    badge: 'V-Equity Splitter',
+    title: '3. Auto-Hitung Dividen Multi-Pemilik',
+    desc: 'Alokasi otomatis sesuai porsi saham (60% / 40%) + PPh 4(2) 10%',
+    debit: '3301 Laba Tahun Berjalan — Rp 21.437.000',
+    kredit: '2205 Utang Dividen Pemegang Saham — Rp 19.293.300',
+  },
+];
+
+const FEATURE_PILLARS = [
+  {
+    icon: Building2,
+    title: 'Multi-Badan Usaha',
+    desc: 'PT, CV & Firma · COA 1101–6201',
+  },
+  {
+    icon: Calculator,
+    title: 'V-Tax Auto-Fiscal',
+    desc: 'PP 55/2022 & Pasal 31E',
+  },
+  {
+    icon: FileSpreadsheet,
+    title: 'Laporan Instan',
+    desc: 'Neraca, Laba Rugi, PDF & Excel',
+  },
+  {
+    icon: PieChart,
+    title: 'V-Equity Splitter',
+    desc: 'Dividen Otomatis & PPh 4(2)',
+  },
+];
 
 export const LandingGate: React.FC = () => {
   const { enterDemoMode, handleSignIn } = useErp();
+  const [activeStep, setActiveStep] = useState(0);
 
-  const modules = [
-    {
-      icon: Layers,
-      title: '01. Kartu Stok & HPP FIFO Otomatis',
-      desc: 'Setiap pembelian menambah layer biaya FIFO dan setiap faktur penjualan langsung memotong batch tertua serta menghitung HPP tanpa hitung manual.',
-    },
-    {
-      icon: BookOpen,
-      title: '02. Auto-Journal SAK EMKM & SAK EP',
-      desc: 'Buku besar double-entry tervalidasi otomatis (Debit = Kredit) dengan tampilan Laporan Laba Rugi dan Neraca ringkas (EMKM) atau rinci (EP).',
-    },
-    {
-      icon: Calculator,
-      title: '03. V-Tax Auto-Fiscal (Coretax Ready)',
-      desc: 'Koreksi fiskal positif, negatif, dan proporsional dipetakan otomatis ke pasal UU PPh, termasuk fasilitas Pasal 31E (11%) dan PPh Final UMKM 0,5%.',
-    },
-    {
-      icon: Split,
-      title: '04. V-Equity & Dividen Multi-Owner',
-      desc: 'Mendukung PT Umum, PT Perorangan, CV, dan Firma dengan perhitungan laba ditahan, PPh Final 10% WP OP, dan pembebasan reinvestasi UU HPP.',
-    },
-  ];
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setActiveStep((prev) => (prev + 1) % DEMO_STEPS.length);
+    }, 3500);
+    return () => window.clearInterval(timer);
+  }, []);
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
-      <header className="w-full border-b border-slate-200 bg-white">
-        <div className="max-w-6xl mx-auto px-6 h-16 flex items-center justify-between gap-8">
-          <a
-            href="#beranda"
-            className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
-          >
-            VentureLedger ERP
+    <div className="min-h-screen bg-[#0F172A] text-white flex flex-col justify-between selection:bg-sky-500/30">
+      {/* Top Navbar */}
+      <header className="border-b border-slate-800/80 bg-[#0F172A]/95 backdrop-blur sticky top-0 z-20">
+        <div className="max-w-5xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
+          <a href="#beranda" className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 rounded-md">
+            <VentureLedgerLogo />
           </a>
-          <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
-            <a href="#modul" className="hover:text-slate-900 whitespace-nowrap shrink-0">
-              Modul Utama
+
+          <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-300">
+            <a
+              href="#simulasi"
+              className="hover:text-white transition-colors whitespace-nowrap shrink-0"
+            >
+              Simulasi Mesin
             </a>
-            <a href="#entitas" className="hover:text-slate-900 whitespace-nowrap shrink-0">
-              Dukungan Entitas
+            <a
+              href="#fitur"
+              className="hover:text-white transition-colors whitespace-nowrap shrink-0"
+            >
+              Fitur Utama
             </a>
           </nav>
-          <button
-            type="button"
-            onClick={handleSignIn}
-            className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0"
-          >
-            Masuk dengan Google
-          </button>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleSignIn}
+              className="inline-flex items-center gap-1.5 text-xs sm:text-sm bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold px-3.5 py-2 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              <LogIn className="w-3.5 h-3.5 shrink-0" />
+              <span>Masuk / Daftar</span>
+            </button>
+          </div>
         </div>
       </header>
 
-      <main id="beranda" className="flex-1">
-        <section className="max-w-6xl mx-auto px-6 pt-16 pb-14 lg:pt-24 lg:pb-16">
-          <div className="max-w-3xl">
-            <p className="text-xs font-medium text-slate-500 mb-4">
-              VentureAM Group · Platform Akuntansi &amp; Pajak Multi-Entitas untuk UMKM Indonesia
-            </p>
-            <h1 className="text-4xl lg:text-5xl font-bold tracking-tight text-slate-900 leading-[1.12] [text-wrap:balance]">
-              Input stok sekali, buku besar, pajak Coretax, dan dividen beres otomatis.
-            </h1>
-            <p className="mt-5 text-base lg:text-lg text-slate-600 leading-relaxed max-w-2xl">
-              Dirancang khusus untuk pelaku UMKM, CV, Firma, PT Perorangan, dan PT Umum agar
-              pengelolaan keuangan harian langsung tersaji sesuai SAK EMKM maupun SAK EP tanpa
-              perlu memahami penjurnalan rumit.
-            </p>
-
-            <div className="mt-8 flex flex-wrap items-center gap-3">
-              <button
-                type="button"
-                onClick={enterDemoMode}
-                className="inline-flex items-center gap-2 px-6 py-3 text-sm font-semibold text-white bg-sky-600 hover:bg-sky-700 rounded-md transition-colors whitespace-nowrap"
-              >
-                Coba Demo Interaktif
-                <ArrowRight className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={handleSignIn}
-                className="inline-flex items-center gap-2 px-6 py-3 text-sm font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-md transition-colors whitespace-nowrap"
-              >
-                Masuk &amp; Simpan di Cloud
-              </button>
-            </div>
+      {/* Hero & Interactive Engine Simulation */}
+      <main
+        id="beranda"
+        className="max-w-5xl w-full mx-auto px-4 sm:px-6 py-8 sm:py-14 grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10 items-center"
+      >
+        {/* Left Column: Headline, CTA & 4 Pillars */}
+        <div className="lg:col-span-6 space-y-5">
+          <div className="inline-flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-sky-400 border-b border-sky-500/30 pb-1.5">
+            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+            <span>SAK EMKM &amp; SAK EP · Siap Coretax DJP</span>
           </div>
 
+          <h1 className="text-3xl sm:text-4xl font-extrabold leading-[1.15] tracking-tight text-white [text-wrap:balance]">
+            Sistem Akuntansi Otomatis &amp; Rekonsiliasi Pajak UMKM
+          </h1>
+
+          <p className="text-slate-300 text-sm sm:text-base leading-relaxed">
+            Kelola pembukuan{' '}
+            <strong className="text-white font-semibold">
+              PT Umum, PT Perorangan, CV, dan Firma
+            </strong>{' '}
+            dalam satu dasbor. Jurnal ganda, stok FIFO, laporan keuangan PDF, hingga pembagian
+            dividen pemilik terhitung otomatis.
+          </p>
+
+          {/* Primary & Secondary CTAs */}
+          <div className="pt-2 flex flex-col sm:flex-row gap-3">
+            <button
+              type="button"
+              onClick={handleSignIn}
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 bg-gradient-to-r from-sky-400 to-blue-600 hover:from-sky-300 hover:to-blue-500 text-white font-bold px-6 py-3.5 rounded-xl transition-all shadow-lg shadow-blue-600/25 whitespace-nowrap shrink-0"
+            >
+              <span>Mulai Daftarkan Entitas</span>
+              <ArrowRight className="w-4 h-4 shrink-0" />
+            </button>
+
+            <button
+              type="button"
+              onClick={enterDemoMode}
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 bg-slate-900 hover:bg-slate-800 border border-slate-700 hover:border-slate-500 text-slate-200 font-semibold px-5 py-3.5 rounded-xl transition-colors whitespace-nowrap shrink-0"
+            >
+              <Play className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+              <span>Coba Demo Interaktif</span>
+            </button>
+          </div>
+
+          {/* 4 Core Pillars */}
           <div
-            id="entitas"
-            className="mt-14 pt-8 border-t border-slate-200 grid grid-cols-2 md:grid-cols-4 gap-6"
+            id="fitur"
+            className="pt-5 border-t border-slate-800 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs"
           >
-            {[
-              { title: 'PT Umum', note: 'Dividen RUPS · PPh Final 10% atau 0% Reinvestasi' },
-              { title: 'PT Perorangan', note: 'Modal tunggal · Laba ditahan atau dividen' },
-              { title: 'CV (Komanditer)', note: 'Rasio akta · Bukan objek PPh bagian sekutu' },
-              { title: 'Firma (Fa)', note: 'Bagi hasil sekutu · Bukan objek PPh' },
-            ].map((item) => (
-              <div key={item.title}>
-                <div className="text-sm font-semibold text-slate-900">{item.title}</div>
-                <div className="mt-1 text-xs text-slate-600 leading-relaxed">{item.note}</div>
-              </div>
-            ))}
-          </div>
-        </section>
-
-        <section id="modul" className="bg-white border-t border-slate-200 py-16">
-          <div className="max-w-6xl mx-auto px-6">
-            <h2 className="text-2xl font-bold tracking-tight text-slate-900">
-              Alur Terintegrasi dari Faktur hingga Tutup Buku
-            </h2>
-            <p className="mt-2 text-sm text-slate-600 max-w-2xl">
-              Setiap transaksi operasional langsung mengalir melalui mesin akuntansi double-entry,
-              rekonsiliasi fiskal otomatis, dan kalkulator pembagian hasil pemilik.
-            </p>
-
-            <div className="mt-10 grid grid-cols-1 md:grid-cols-2 gap-x-10 gap-y-8">
-              {modules.map((m) => {
-                const Icon = m.icon;
-                return (
-                  <div key={m.title} className="pb-6 border-b border-slate-200">
-                    <div className="flex items-center gap-2.5 text-slate-900">
-                      <Icon className="w-4 h-4 text-sky-600 shrink-0" />
-                      <h3 className="text-base font-semibold">{m.title}</h3>
-                    </div>
-                    <p className="mt-2 text-sm text-slate-600 leading-relaxed">{m.desc}</p>
+            {FEATURE_PILLARS.map((pillar) => {
+              const Icon = pillar.icon;
+              return (
+                <div
+                  key={pillar.title}
+                  className="bg-slate-900/80 border border-slate-800 p-3.5 rounded-xl flex items-start gap-2.5"
+                >
+                  <Icon className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <div className="font-semibold text-white">{pillar.title}</div>
+                    <div className="text-slate-400 mt-0.5 leading-snug">{pillar.desc}</div>
                   </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Right Column: Live Automated Accounting Simulation */}
+        <section
+          id="simulasi"
+          aria-label="Simulasi Mesin VentureLedger"
+          className="lg:col-span-6"
+        >
+          <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 sm:p-5 shadow-2xl shadow-slate-950/60">
+            <div className="flex items-center justify-between gap-3 pb-3.5 mb-3.5 border-b border-slate-800">
+              <h2 className="text-sm sm:text-base font-bold text-white tracking-tight">
+                Simulasi Mesin VentureLedger
+              </h2>
+              <span className="text-[11px] font-medium text-sky-400 whitespace-nowrap shrink-0">
+                Auto-Journal Engine
+              </span>
+            </div>
+
+            <div className="space-y-2.5">
+              {DEMO_STEPS.map((step, index) => {
+                const isActive = index === activeStep;
+                return (
+                  <button
+                    key={step.title}
+                    type="button"
+                    onClick={() => setActiveStep(index)}
+                    aria-pressed={isActive}
+                    className={`w-full text-left rounded-xl p-3.5 border transition-all ${
+                      isActive
+                        ? 'bg-sky-500/10 border-sky-500/50 shadow-sm'
+                        : 'bg-slate-950/60 border-slate-800/90 hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className={`text-xs sm:text-sm font-semibold ${
+                          isActive ? 'text-white' : 'text-slate-300'
+                        }`}
+                      >
+                        {step.title}
+                      </span>
+                      <span
+                        className={`text-[10px] font-mono uppercase tracking-wide shrink-0 ${
+                          isActive ? 'text-sky-300' : 'text-slate-500'
+                        }`}
+                      >
+                        {step.badge}
+                      </span>
+                    </div>
+
+                    {isActive && (
+                      <div className="mt-2 space-y-2.5">
+                        <p className="text-xs text-slate-300 leading-relaxed">{step.desc}</p>
+                        <div className="bg-slate-950 border border-slate-800/80 rounded-lg p-2.5 space-y-1 font-mono text-[11px] tabular-nums">
+                          <div className="text-sky-400 break-words">Dr. {step.debit}</div>
+                          <div className="text-amber-300 break-words">Cr. {step.kredit}</div>
+                        </div>
+                      </div>
+                    )}
+                  </button>
                 );
               })}
+            </div>
+
+            <div className="mt-3.5 pt-3 border-t border-slate-800/80 flex items-center justify-between text-[11px] text-slate-400">
+              <span>Klik langkah untuk inspeksi jurnal</span>
+              <span className="font-mono tabular-nums text-slate-300">
+                Langkah {activeStep + 1} / {DEMO_STEPS.length}
+              </span>
             </div>
           </div>
         </section>
       </main>
 
-      <footer className="border-t border-slate-200 bg-slate-50 py-6">
-        <div className="max-w-6xl mx-auto px-6 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">
-          <span>VentureLedger ERP by VentureAM Group</span>
+      {/* Quiet Footer */}
+      <footer className="border-t border-slate-800/80 bg-[#0F172A] py-5">
+        <div className="max-w-5xl mx-auto px-4 sm:px-6 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-400">
+          <span>VentureLedger ERP by VentureAM Group · Terproteksi Firebase Auth</span>
           <span>SAK EMKM · SAK EP · Coretax DJP Ready</span>
         </div>
       </footer>

@@ -8,6 +8,7 @@ import type {
   FiscalReconciliationResult,
   IncomeStatementReport,
   PaymentMethod,
+  ResolvedReportPeriod,
 } from '../shared/erp-types';
 
 type JsPdfWithAutoTable = jsPDF & {
@@ -98,6 +99,42 @@ function drawReportHeader(
   return y + 6;
 }
 
+function drawCompanyIdentityBlock(
+  doc: jsPDF,
+  company: CompanyProfile,
+  startY: number,
+): number {
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const margin = 14;
+  const contentWidth = pageWidth - margin * 2;
+  const npwpText = company.npwp?.trim() ? company.npwp.trim() : 'Belum diisi';
+  const addressText = company.address?.trim() ? company.address.trim() : 'Belum diisi';
+  const entityLabel = company.entityType.replace('_', ' ');
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.5);
+  const addressLines = doc.splitTextToSize(`Alamat: ${addressText}`, contentWidth - 8) as string[];
+  const boxHeight = 14 + addressLines.length * 4.2;
+
+  doc.setFillColor(...SURFACE_ALT);
+  doc.setDrawColor(...BORDER_COLOR);
+  doc.setLineWidth(0.25);
+  doc.roundedRect(margin, startY - 1, contentWidth, boxHeight, 1.5, 1.5, 'FD');
+
+  doc.setTextColor(...BRAND_SLATE);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.5);
+  doc.text(`Nama Bisnis: ${company.name}`, margin + 4, startY + 4.5);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.5);
+  doc.setTextColor(...TEXT_MUTED);
+  doc.text(`NPWP: ${npwpText}   |   Bentuk Usaha: ${entityLabel}`, margin + 4, startY + 9.5);
+  doc.text(addressLines, margin + 4, startY + 14);
+
+  return startY + boxHeight + 4;
+}
+
 function drawPageFooters(doc: jsPDF, footerLeft: string): void {
   const totalPages = doc.getNumberOfPages();
   const pageWidth = doc.internal.pageSize.getWidth();
@@ -130,20 +167,26 @@ export function downloadIncomeStatementPdf(
   company: CompanyProfile,
   report: IncomeStatementReport,
   fiscalYear: number,
+  periodInfo?: Pick<ResolvedReportPeriod, 'label' | 'startDate' | 'endDate' | 'periodSlug'>,
 ): void {
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' }) as JsPdfWithAutoTable;
   const standardLabel = report.standard.replace('_', ' ');
+  const periodLabel = periodInfo?.label ?? `Tahun Buku ${fiscalYear}`;
+  const periodRange = `${periodInfo?.startDate ?? report.startDate} s.d. ${periodInfo?.endDate ?? report.endDate}`;
+  const periodSlug = periodInfo?.periodSlug ?? String(fiscalYear);
 
-  const meta = [`Standar: ${standardLabel}`];
-  if (company.npwp) meta.push(`NPWP: ${company.npwp}`);
-  meta.push(`Entitas: ${company.entityType.replace('_', ' ')}`);
+  const meta = [
+    `Periode: ${periodLabel} (${periodRange})`,
+    `Standar: ${standardLabel}`,
+  ];
 
-  const startY = drawReportHeader(
+  let startY = drawReportHeader(
     doc,
-    `Laporan Laba Rugi - Tahun Buku ${fiscalYear}`,
+    `Laporan Laba Rugi - ${periodLabel}`,
     company.name,
     meta,
   );
+  startY = drawCompanyIdentityBlock(doc, company, startY);
 
   const bodyRows = report.lines.map((line) => [
     line.reportCode,
@@ -197,30 +240,36 @@ export function downloadIncomeStatementPdf(
     },
   });
 
-  drawPageFooters(doc, `${company.name} · Laporan Laba Rugi (${standardLabel})`);
+  drawPageFooters(doc, `${company.name} | Laporan Laba Rugi ${periodLabel} (${standardLabel})`);
   triggerPdfDownload(
     doc,
-    `Laporan_Laba_Rugi_${safeSlug(company.name)}_${fiscalYear}.pdf`,
+    `Laporan_Laba_Rugi_${safeSlug(company.name)}_${safeSlug(periodSlug)}.pdf`,
   );
 }
 
 export function downloadBalanceSheetPdf(
   company: CompanyProfile,
   report: BalanceSheetReport,
+  periodInfo?: Pick<ResolvedReportPeriod, 'label' | 'startDate' | 'endDate' | 'periodSlug'>,
 ): void {
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' }) as JsPdfWithAutoTable;
   const standardLabel = report.standard.replace('_', ' ');
+  const periodLabel = periodInfo?.label ?? `Per ${report.asOfDate}`;
+  const periodSlug = periodInfo?.periodSlug ?? report.asOfDate;
 
-  const meta = [`Per Tanggal: ${report.asOfDate}`, `Standar: ${standardLabel}`];
-  if (company.npwp) meta.push(`NPWP: ${company.npwp}`);
-  meta.push(report.isBalanced ? 'Status: SEIMBANG' : `Selisih: ${formatIDR(report.difference)}`);
+  const meta = [
+    `Periode: ${periodLabel}`,
+    `Posisi Per: ${report.asOfDate}`,
+    `Standar: ${standardLabel}`,
+  ];
 
   let y = drawReportHeader(
     doc,
-    'Laporan Posisi Keuangan (Neraca)',
+    `Laporan Posisi Keuangan (Neraca) - ${periodLabel}`,
     company.name,
     meta,
   );
+  y = drawCompanyIdentityBlock(doc, company, y);
 
   // Status badge text line
   doc.setFont('helvetica', 'bold');
@@ -334,10 +383,10 @@ export function downloadBalanceSheetPdf(
     },
   });
 
-  drawPageFooters(doc, `${company.name} · Neraca per ${report.asOfDate} (${standardLabel})`);
+  drawPageFooters(doc, `${company.name} | Neraca ${periodLabel} per ${report.asOfDate} (${standardLabel})`);
   triggerPdfDownload(
     doc,
-    `Neraca_${safeSlug(company.name)}_${report.asOfDate}.pdf`,
+    `Neraca_${safeSlug(company.name)}_${safeSlug(periodSlug)}.pdf`,
   );
 }
 

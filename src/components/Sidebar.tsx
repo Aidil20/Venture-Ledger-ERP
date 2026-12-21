@@ -14,6 +14,7 @@ import {
   Split,
   X,
 } from 'lucide-react';
+import { VentureLedgerLogo } from './VentureLedgerLogo';
 import { type NavSection, useErp } from '../context/ErpContext';
 
 interface NavGroup {
@@ -71,13 +72,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onCloseMobile }) =
 
   const content = (
     <div className="flex h-full flex-col bg-slate-900 text-slate-200">
-      <div className="flex items-center justify-between px-5 py-5 border-b border-slate-800">
-        <div>
-          <span className="block text-base font-semibold tracking-tight text-white">
-            VentureLedger ERP
-          </span>
-          <span className="block text-xs text-slate-400">by VentureAM Group</span>
-        </div>
+      <div className="flex items-center justify-between px-4 py-4 border-b border-slate-800">
+        <VentureLedgerLogo compact />
         <button
           type="button"
           onClick={onCloseMobile}

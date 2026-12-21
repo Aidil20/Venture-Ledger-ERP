@@ -1,4 +1,5 @@
 import {
+  type WriteBatch,
   collection,
   doc,
   getDoc,
@@ -60,6 +61,33 @@ function safeDateStr(val: string): string {
 
 function companyBasePath(uid: string, companyId: string): string {
   return `users/${uid}/companies/${companyId}`;
+}
+
+// Firestore rules limit total exists()/get()/existsAfter()/getAfter() calls to 20 per writeBatch.
+// Since companyExistsAndOwned performs 2 lookups per child document, keep each batch <= 7 child ops.
+const MAX_SUBCOLLECTION_OPS_PER_BATCH = 7;
+
+async function commitSubcollectionChunks(
+  ops: Array<(wb: WriteBatch) => void>,
+  initialBatch?: WriteBatch,
+): Promise<void> {
+  if (initialBatch) {
+    const firstSlice = ops.slice(0, MAX_SUBCOLLECTION_OPS_PER_BATCH);
+    for (const op of firstSlice) op(initialBatch);
+    await initialBatch.commit();
+    for (let i = MAX_SUBCOLLECTION_OPS_PER_BATCH; i < ops.length; i += MAX_SUBCOLLECTION_OPS_PER_BATCH) {
+      const wb = writeBatch(db);
+      for (const op of ops.slice(i, i + MAX_SUBCOLLECTION_OPS_PER_BATCH)) op(wb);
+      await wb.commit();
+    }
+    return;
+  }
+
+  for (let i = 0; i < ops.length; i += MAX_SUBCOLLECTION_OPS_PER_BATCH) {
+    const wb = writeBatch(db);
+    for (const op of ops.slice(i, i + MAX_SUBCOLLECTION_OPS_PER_BATCH)) op(wb);
+    await wb.commit();
+  }
 }
 
 export async function ensureUserProfileDoc(user: User): Promise<void> {
@@ -313,9 +341,9 @@ export async function fsSetupCompany(
 
   const companyId = makeId('co');
   const base = companyBasePath(uid, companyId);
-  const batch = writeBatch(db);
+  const initialBatch = writeBatch(db);
 
-  batch.set(doc(db, base), {
+  initialBatch.set(doc(db, base), {
     ownerUid: uid,
     name: clampStr(payload.name, 180),
     entityType: payload.entityType,
@@ -329,33 +357,23 @@ export async function fsSetupCompany(
     updatedAt: serverTimestamp(),
   });
 
+  const subOps: Array<(wb: WriteBatch) => void> = [];
   const coaTpl = buildCoaTemplate(payload.entityType);
-  for (const tpl of coaTpl) {
-    const accId = `acc-${tpl.code}`;
-    batch.set(doc(db, `${base}/accounts/${accId}`), {
-      ownerUid: uid,
-      companyId,
-      code: tpl.code,
-      name: clampStr(tpl.name, 160),
-      category: tpl.category,
-      normalBalance: tpl.normalBalance,
-      fiscalRuleCode: tpl.fiscalRuleCode,
-      createdAt: serverTimestamp(),
-    });
-  }
 
   for (const o of payload.owners) {
     const ownId = makeId('own');
-    batch.set(doc(db, `${base}/owners/${ownId}`), {
-      ownerUid: uid,
-      companyId,
-      ownerName: clampStr(o.ownerName, 120),
-      ownerTaxType: o.ownerTaxType,
-      role: clampStr(o.role || 'Pemilik', 80),
-      profitSharePercentage: round2(o.profitSharePercentage),
-      capitalContribution: round2(Math.max(0, o.capitalContribution)),
-      createdAt: serverTimestamp(),
-    });
+    subOps.push((wb) =>
+      wb.set(doc(db, `${base}/owners/${ownId}`), {
+        ownerUid: uid,
+        companyId,
+        ownerName: clampStr(o.ownerName, 120),
+        ownerTaxType: o.ownerTaxType,
+        role: clampStr(o.role || 'Pemilik', 80),
+        profitSharePercentage: round2(o.profitSharePercentage),
+        capitalContribution: round2(Math.max(0, o.capitalContribution)),
+        createdAt: serverTimestamp(),
+      }),
+    );
   }
 
   const openingCash = round2(Math.max(0, payload.openingCash));
@@ -374,16 +392,19 @@ export async function fsSetupCompany(
     assertBalancedJournal(lines);
 
     const today = safeDateStr(new Date().toISOString().slice(0, 10));
-    batch.set(doc(db, `${base}/journals/${makeId('jrn')}`), {
-      ownerUid: uid,
-      companyId,
-      entryDate: today,
-      referenceType: 'OPENING',
-      referenceNo: `OPN-${today.replace(/-/g, '')}-001`,
-      description: 'Saldo awal kas & bank operasional saat pendaftaran entitas',
-      lines,
-      createdAt: serverTimestamp(),
-    });
+    const journalId = makeId('jrn');
+    subOps.push((wb) =>
+      wb.set(doc(db, `${base}/journals/${journalId}`), {
+        ownerUid: uid,
+        companyId,
+        entryDate: today,
+        referenceType: 'OPENING',
+        referenceNo: `OPN-${today.replace(/-/g, '')}-001`,
+        description: 'Saldo awal kas & bank operasional saat pendaftaran entitas',
+        lines,
+        createdAt: serverTimestamp(),
+      }),
+    );
   }
 
   if (payload.seedSampleItems) {
@@ -392,22 +413,41 @@ export async function fsSetupCompany(
       { sku: 'SKU-002', name: 'Paket Bundling Grosir', unit: 'Box', price: 320000, min: 10 },
     ];
     for (const s of samples) {
-      batch.set(doc(db, `${base}/items/${makeId('itm')}`), {
-        ownerUid: uid,
-        companyId,
-        sku: s.sku,
-        name: s.name,
-        unit: s.unit,
-        defaultSellingPrice: s.price,
-        reorderPoint: s.min,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      const itemId = makeId('itm');
+      subOps.push((wb) =>
+        wb.set(doc(db, `${base}/items/${itemId}`), {
+          ownerUid: uid,
+          companyId,
+          sku: s.sku,
+          name: s.name,
+          unit: s.unit,
+          defaultSellingPrice: s.price,
+          reorderPoint: s.min,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+      );
     }
   }
 
+  for (const tpl of coaTpl) {
+    const accId = `acc-${tpl.code}`;
+    subOps.push((wb) =>
+      wb.set(doc(db, `${base}/accounts/${accId}`), {
+        ownerUid: uid,
+        companyId,
+        code: tpl.code,
+        name: clampStr(tpl.name, 160),
+        category: tpl.category,
+        normalBalance: tpl.normalBalance,
+        fiscalRuleCode: tpl.fiscalRuleCode,
+        createdAt: serverTimestamp(),
+      }),
+    );
+  }
+
   try {
-    await batch.commit();
+    await commitSubcollectionChunks(subOps, initialBatch);
     return {
       id: companyId,
       name: clampStr(payload.name, 180),
@@ -456,24 +496,27 @@ export async function fsReplaceOwners(
     throw new Error(`Total persentase bagi hasil wajib 100% (saat ini ${totalPct}%).`);
   }
   const base = `${companyBasePath(uid, companyId)}/owners`;
-  const batch = writeBatch(db);
+  const ops: Array<(wb: WriteBatch) => void> = [];
   for (const old of existingOwners) {
-    batch.delete(doc(db, `${base}/${old.id}`));
+    ops.push((wb) => wb.delete(doc(db, `${base}/${old.id}`)));
   }
   for (const o of newOwners) {
-    batch.set(doc(db, `${base}/${makeId('own')}`), {
-      ownerUid: uid,
-      companyId,
-      ownerName: clampStr(o.ownerName, 120),
-      ownerTaxType: o.ownerTaxType,
-      role: clampStr(o.role || 'Pemilik', 80),
-      profitSharePercentage: round2(o.profitSharePercentage),
-      capitalContribution: round2(Math.max(0, o.capitalContribution)),
-      createdAt: serverTimestamp(),
-    });
+    const ownId = makeId('own');
+    ops.push((wb) =>
+      wb.set(doc(db, `${base}/${ownId}`), {
+        ownerUid: uid,
+        companyId,
+        ownerName: clampStr(o.ownerName, 120),
+        ownerTaxType: o.ownerTaxType,
+        role: clampStr(o.role || 'Pemilik', 80),
+        profitSharePercentage: round2(o.profitSharePercentage),
+        capitalContribution: round2(Math.max(0, o.capitalContribution)),
+        createdAt: serverTimestamp(),
+      }),
+    );
   }
   try {
-    await batch.commit();
+    await commitSubcollectionChunks(ops);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, base);
   }

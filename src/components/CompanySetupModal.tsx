@@ -231,6 +231,20 @@ export const CompanySetupModal: React.FC<CompanySetupModalProps> = ({
               />
             </div>
 
+            <div className="sm:col-span-2">
+              <label htmlFor="setup-address" className="block text-xs font-medium text-slate-700 mb-1">
+                Alamat Usaha (Opsional)
+              </label>
+              <input
+                id="setup-address"
+                type="text"
+                value={address}
+                onChange={(e) => setAddress(e.target.value)}
+                placeholder="Contoh: Jl. Sudirman No. 12, Jakarta Selatan"
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-sky-500"
+              />
+            </div>
+
             <div>
               <label htmlFor="setup-cash" className="block text-xs font-medium text-slate-700 mb-1">
                 Saldo Awal Kas (Rp)

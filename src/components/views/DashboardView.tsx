@@ -9,6 +9,7 @@ import {
   formatIDR,
   getSettlementAccount,
 } from '../../shared/erp-engine';
+import { CashFlowTrendChart } from '../CashFlowTrendChart';
 import type { PaymentMethod } from '../../shared/erp-types';
 
 type QuickTxType = 'SALE' | 'PURCHASE' | 'EXPENSE';
@@ -23,6 +24,7 @@ export const DashboardView: React.FC = () => {
     incomeStatement,
     balanceSheet,
     fiscalReconciliation,
+    fiscalYear,
     inventoryValueFifo,
     lowStockCount,
     submitSale,
@@ -412,6 +414,19 @@ export const DashboardView: React.FC = () => {
           </div>
         </form>
       </section>
+
+      {/* Interactive Monthly Cash Flow Trend (Recharts) */}
+      <CashFlowTrendChart
+        journals={journals}
+        fiscalYear={fiscalYear}
+        onRecordFirstTx={() => {
+          const el = document.getElementById('quick-type');
+          if (el) {
+            el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            el.focus();
+          }
+        }}
+      />
 
       {/* Bottom 2-Column Analytical Breakdown & Recent Journals */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">

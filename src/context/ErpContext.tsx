@@ -194,10 +194,18 @@ function formatCloudError(err: unknown, fallback: string): string {
     return 'Kuota akses database Firebase Firestore sedang penuh. Silakan coba beberapa saat lagi.';
   }
   try {
-    const parsed = JSON.parse(raw) as { error?: string; operationType?: string };
+    const parsed = JSON.parse(raw) as {
+      error?: string;
+      operationType?: string;
+      path?: string | null;
+      authInfo?: { emailVerified?: boolean | null };
+    };
     if (parsed && typeof parsed.error === 'string') {
       if (parsed.error.toLowerCase().includes('permission')) {
-        return `Akses ke Firebase Firestore ditolak (${parsed.operationType ?? 'akses'}). Pastikan email Google Anda terverifikasi lalu muat ulang.`;
+        if (parsed.authInfo?.emailVerified === false) {
+          return `Akses ke Firebase Firestore ditolak (${parsed.operationType ?? 'akses'}). Pastikan email Google Anda terverifikasi lalu muat ulang.`;
+        }
+        return `Akses ke Firebase Firestore ditolak (${parsed.operationType ?? 'akses'}${parsed.path ? ` pada ${parsed.path}` : ''}). Silakan coba lagi atau muat ulang halaman.`;
       }
       return parsed.error;
     }

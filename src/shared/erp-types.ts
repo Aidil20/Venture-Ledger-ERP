@@ -293,3 +293,76 @@ export interface DailyStockMutationReport {
   movements: StockMovementRecord[];
 }
 
+export type CashAccountFilter = 'ALL' | '1101' | '1102';
+
+export interface MonthlyCashFlowPoint {
+  monthIndex: number; // 1..12
+  monthKey: string; // YYYY-MM
+  monthLabel: string; // Jan..Des
+  monthFullName: string; // Januari..Desember
+  inflow: number;
+  outflow: number;
+  netCashFlow: number;
+  endingBalance: number;
+  txCount: number;
+}
+
+export interface MonthlyCashFlowSummary {
+  fiscalYear: number;
+  accountFilter: CashAccountFilter;
+  openingBalance: number;
+  totalInflow: number;
+  totalOutflow: number;
+  netCashFlow: number;
+  endingBalance: number;
+  points: MonthlyCashFlowPoint[];
+}
+
+export type ReportPeriodType = 'MONTHLY' | 'QUARTERLY' | 'ANNUAL';
+
+export interface ResolvedReportPeriod {
+  periodType: ReportPeriodType;
+  fiscalYear: number;
+  month: number;
+  quarter: 1 | 2 | 3 | 4;
+  startDate: string;
+  endDate: string;
+  label: string;
+  periodSlug: string;
+}
+
+export type RatioHealthStatus = 'HEALTHY' | 'WATCH' | 'RISK' | 'NO_DATA';
+
+export interface FinancialRatiosSummary {
+  standard: AccountingStandard;
+  asOfDate: string;
+  startDate: string;
+  // Underlying components
+  cashAndBank: number;
+  receivables: number;
+  inventory: number;
+  currentAssets: number;
+  currentLiabilities: number;
+  netWorkingCapital: number;
+  totalAssets: number;
+  totalEquity: number;
+  totalRevenue: number;
+  grossProfit: number;
+  netProfitBeforeTax: number;
+  netProfitAfterTax: number;
+  // Liquidity Ratios
+  currentRatio: number | null; // Aset Lancar / Liabilitas Jp. Pendek (x)
+  quickRatio: number | null; // (Aset Lancar - Persediaan) / Liabilitas Jp. Pendek (x)
+  cashRatio: number | null; // (Kas + Bank) / Liabilitas Jp. Pendek (x)
+  liquidityStatus: RatioHealthStatus;
+  liquidityLabel: string;
+  // Profitability Ratios (%)
+  grossProfitMargin: number | null;
+  operatingMargin: number | null;
+  netProfitMargin: number | null;
+  returnOnAssets: number | null;
+  returnOnEquity: number | null;
+  profitabilityStatus: RatioHealthStatus;
+  profitabilityLabel: string;
+}
+
