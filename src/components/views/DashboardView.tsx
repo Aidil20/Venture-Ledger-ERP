@@ -224,6 +224,20 @@ export const DashboardView: React.FC = () => {
         </div>
       </div>
 
+      {/* Interactive Monthly Cash Flow Trend (Recharts) */}
+      <CashFlowTrendChart
+        journals={journals}
+        fiscalYear={fiscalYear}
+        onOpenJournals={() => setActiveNav('journals')}
+        onRecordFirstTx={() => {
+          const el = document.getElementById('quick-type');
+          if (el) {
+            el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            el.focus();
+          }
+        }}
+      />
+
       {/* Form Input Cepat Transaksi */}
       <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
         <div className="px-6 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
@@ -414,19 +428,6 @@ export const DashboardView: React.FC = () => {
           </div>
         </form>
       </section>
-
-      {/* Interactive Monthly Cash Flow Trend (Recharts) */}
-      <CashFlowTrendChart
-        journals={journals}
-        fiscalYear={fiscalYear}
-        onRecordFirstTx={() => {
-          const el = document.getElementById('quick-type');
-          if (el) {
-            el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-            el.focus();
-          }
-        }}
-      />
 
       {/* Bottom 2-Column Analytical Breakdown & Recent Journals */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">

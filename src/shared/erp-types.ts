@@ -22,6 +22,16 @@ export interface CoaTemplateItem {
   fiscalRuleCode: string;
 }
 
+export type SubscriptionPlan = 'PRO';
+export type SubscriptionStatus = 'TRIAL' | 'ACTIVE' | 'EXPIRED';
+
+export interface CompanySubscription {
+  plan: SubscriptionPlan;
+  status: SubscriptionStatus;
+  expiresAt: string; // ISO-8601 timestamp
+  lastOrderId: string;
+}
+
 export interface CompanyProfile {
   id: string;
   name: string;
@@ -30,8 +40,10 @@ export interface CompanyProfile {
   inventoryMethod: 'FIFO';
   taxRegime: TaxRegime;
   npwp: string;
+  nitku?: string;
   address: string;
   fiscalYearStartMonth: number;
+  subscription?: CompanySubscription;
   createdAt?: string;
 }
 
@@ -50,6 +62,7 @@ export interface CompanyOwner {
   companyId: string;
   ownerName: string;
   ownerTaxType: OwnerTaxType;
+  npwpOrNik?: string;
   role: string;
   profitSharePercentage: number;
   capitalContribution: number;
@@ -148,6 +161,43 @@ export interface BalanceSheetReport {
   difference: number;
 }
 
+export type CashFlowActivityCategory = 'OPERATING' | 'INVESTING' | 'FINANCING';
+
+export interface CashFlowStatementLine {
+  reportCode: string;
+  lineItem: string;
+  activity: CashFlowActivityCategory;
+  direction: 'INFLOW' | 'OUTFLOW';
+  amount: number;
+}
+
+export interface CashEquivalentAccountBalance {
+  code: string;
+  name: string;
+  openingBalance: number;
+  netChange: number;
+  endingBalance: number;
+}
+
+export interface CashFlowStatementReport {
+  standard: AccountingStandard;
+  startDate: string;
+  endDate: string;
+  operatingLines: CashFlowStatementLine[];
+  investingLines: CashFlowStatementLine[];
+  financingLines: CashFlowStatementLine[];
+  netOperatingCash: number;
+  netInvestingCash: number;
+  netFinancingCash: number;
+  netCashChange: number;
+  openingCashAndEquivalents: number;
+  endingCashAndEquivalents: number;
+  cashEquivalentsBreakdown: CashEquivalentAccountBalance[];
+  balanceSheetCashAndEquivalents: number;
+  isReconciled: boolean;
+  difference: number;
+}
+
 export interface TaxWorksheetRow {
   code: string;
   accountName: string;
@@ -204,6 +254,10 @@ export interface EquityDistributionResult {
   allocations: OwnerDividendResult[];
 }
 
+export type ClosingDividendStatus = 'TERUTANG' | 'DIBAYAR' | 'NIHIL';
+export type ClosingTaxStatus = 'TERUTANG' | 'DISETOR' | 'NIHIL';
+export type ClosingSettlementMethod = 'BANK' | 'CASH';
+
 export interface ClosingHistoryRecord {
   id: string;
   companyId: string;
@@ -215,8 +269,23 @@ export interface ClosingHistoryRecord {
   distributableProfit: number;
   reinvestDividendInId: boolean;
   totalPphWithheld: number;
+  totalNetDistributed?: number;
+  corporateTaxPayable?: number;
+  pph29Underpayment?: number;
   journalReferenceNo: string;
   allocations: OwnerDividendResult[];
+  // Dividend & Tax Tracking Fields
+  dividendPayoutStatus?: ClosingDividendStatus;
+  dividendPaidDate?: string;
+  dividendPaymentMethod?: ClosingSettlementMethod | '';
+  dividendSettlementRefNo?: string;
+  taxPaymentStatus?: ClosingTaxStatus;
+  taxPaidDate?: string;
+  taxPaymentMethod?: ClosingSettlementMethod | '';
+  taxNtpn?: string;
+  taxSettlementRefNo?: string;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export type StockMovementDirection = 'IN' | 'OUT';
@@ -364,5 +433,40 @@ export interface FinancialRatiosSummary {
   returnOnEquity: number | null;
   profitabilityStatus: RatioHealthStatus;
   profitabilityLabel: string;
+}
+
+export type CoretaxVatCalculationMode = 'DPP_NILAI_LAIN_12' | 'STANDARD_11' | 'EXCLUDE_PPN';
+
+export interface CoretaxTinNormalization {
+  tin16: string;
+  rawDigits: string;
+  isValid: boolean;
+  wasLegacy15Converted: boolean;
+  formattedNote: string;
+}
+
+export interface CoretaxNitkuDerivation {
+  nitku22: string;
+  isDefaultHq: boolean;
+  isValid: boolean;
+}
+
+export interface CoretaxTaxInvoiceBulkResult {
+  xml: string;
+  tin16: string;
+  nitku22: string;
+  invoiceCount: number;
+  totalDpp: number;
+  totalVat: number;
+}
+
+export interface CoretaxDividendEbupotResult {
+  xml: string;
+  tin16: string;
+  nitku22: string;
+  recordCount: number;
+  taxedCount: number;
+  totalGross: number;
+  totalTax: number;
 }
 

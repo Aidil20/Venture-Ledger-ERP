@@ -1,4 +1,5 @@
 import {
+  Timestamp,
   type WriteBatch,
   collection,
   doc,
@@ -15,8 +16,11 @@ import {
 import type { User } from 'firebase/auth';
 import { db } from './firebase';
 import { OperationType, handleFirestoreError } from './firestore-errors';
+import { buildTrialExpiryDate } from '../shared/subscription';
 import {
   assertBalancedJournal,
+  buildClosingDividendPayoutJournalLines,
+  buildClosingTaxSettlementJournalLines,
   buildCoaTemplate,
   buildPurchaseJournalLines,
   buildSaleJournalLines,
@@ -25,14 +29,17 @@ import {
   computeFifoConsumption,
   computeVEquityDistribution,
   getSettlementAccount,
+  normalizeClosingRecord,
   round2,
 } from '../shared/erp-engine';
 import type {
   AccountingStandard,
   ChartOfAccount,
   ClosingHistoryRecord,
+  ClosingSettlementMethod,
   CompanyOwner,
   CompanyProfile,
+  CompanySubscription,
   EntityType,
   InventoryBatch,
   InventoryItem,
@@ -43,8 +50,31 @@ import type {
   StockMovementDirection,
   StockMovementReason,
   StockMovementRecord,
+  SubscriptionStatus,
   TaxRegime,
 } from '../shared/erp-types';
+
+function parseCompanySubscription(raw: unknown): CompanySubscription | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const r = raw as Record<string, unknown>;
+  const expiresRaw = r.expiresAt as { toDate?: () => Date } | string | undefined;
+  const expiresAt =
+    expiresRaw && typeof (expiresRaw as { toDate?: () => Date }).toDate === 'function'
+      ? (expiresRaw as { toDate: () => Date }).toDate().toISOString()
+      : typeof expiresRaw === 'string'
+      ? expiresRaw
+      : '';
+  const status: SubscriptionStatus =
+    r.status === 'ACTIVE' || r.status === 'TRIAL' || r.status === 'EXPIRED'
+      ? r.status
+      : 'EXPIRED';
+  return {
+    plan: 'PRO',
+    status,
+    expiresAt,
+    lastOrderId: typeof r.lastOrderId === 'string' ? r.lastOrderId : '',
+  };
+}
 
 function makeId(prefix: string): string {
   const rand = Math.random().toString(36).slice(2, 8);
@@ -135,8 +165,10 @@ export async function fsListCompanies(uid: string): Promise<CompanyProfile[]> {
         inventoryMethod: 'FIFO',
         taxRegime: data.taxRegime as TaxRegime,
         npwp: String(data.npwp ?? ''),
+        nitku: String(data.nitku ?? ''),
         address: String(data.address ?? ''),
         fiscalYearStartMonth: Number(data.fiscalYearStartMonth ?? 1),
+        subscription: parseCompanySubscription(data.subscription),
         createdAt: data.createdAt?.toDate ? data.createdAt.toDate().toISOString() : undefined,
       };
     });
@@ -172,8 +204,10 @@ export async function fsLoadCompanyWorkspace(uid: string, companyId: string) {
       inventoryMethod: 'FIFO',
       taxRegime: cd.taxRegime as TaxRegime,
       npwp: String(cd.npwp ?? ''),
+      nitku: String(cd.nitku ?? ''),
       address: String(cd.address ?? ''),
       fiscalYearStartMonth: Number(cd.fiscalYearStartMonth ?? 1),
+      subscription: parseCompanySubscription(cd.subscription),
       createdAt: cd.createdAt?.toDate ? cd.createdAt.toDate().toISOString() : undefined,
     };
 
@@ -199,6 +233,7 @@ export async function fsLoadCompanyWorkspace(uid: string, companyId: string) {
         companyId,
         ownerName: String(r.ownerName ?? ''),
         ownerTaxType: r.ownerTaxType as OwnerTaxType,
+        npwpOrNik: String(r.npwpOrNik ?? ''),
         role: String(r.role ?? ''),
         profitSharePercentage: Number(r.profitSharePercentage ?? 0),
         capitalContribution: Number(r.capitalContribution ?? 0),
@@ -290,7 +325,7 @@ export async function fsLoadCompanyWorkspace(uid: string, companyId: string) {
     const closingHistory: ClosingHistoryRecord[] = clsSnap.docs
       .map((d) => {
         const r = d.data();
-        return {
+        const baseRecord: ClosingHistoryRecord = {
           id: d.id,
           companyId,
           fiscalYear: Number(r.fiscalYear ?? 2026),
@@ -301,11 +336,39 @@ export async function fsLoadCompanyWorkspace(uid: string, companyId: string) {
           distributableProfit: Number(r.distributableProfit ?? 0),
           reinvestDividendInId: Boolean(r.reinvestDividendInId),
           totalPphWithheld: Number(r.totalPphWithheld ?? 0),
+          totalNetDistributed:
+            typeof r.totalNetDistributed === 'number' ? Number(r.totalNetDistributed) : undefined,
+          corporateTaxPayable:
+            typeof r.corporateTaxPayable === 'number' ? Number(r.corporateTaxPayable) : undefined,
+          pph29Underpayment:
+            typeof r.pph29Underpayment === 'number' ? Number(r.pph29Underpayment) : undefined,
           journalReferenceNo: String(r.journalReferenceNo ?? ''),
           allocations: Array.isArray(r.allocations) ? r.allocations : [],
+          dividendPayoutStatus: r.dividendPayoutStatus as ClosingHistoryRecord['dividendPayoutStatus'],
+          dividendPaidDate: r.dividendPaidDate ? String(r.dividendPaidDate) : '',
+          dividendPaymentMethod: r.dividendPaymentMethod
+            ? (String(r.dividendPaymentMethod) as ClosingSettlementMethod)
+            : '',
+          dividendSettlementRefNo: r.dividendSettlementRefNo
+            ? String(r.dividendSettlementRefNo)
+            : '',
+          taxPaymentStatus: r.taxPaymentStatus as ClosingHistoryRecord['taxPaymentStatus'],
+          taxPaidDate: r.taxPaidDate ? String(r.taxPaidDate) : '',
+          taxPaymentMethod: r.taxPaymentMethod
+            ? (String(r.taxPaymentMethod) as ClosingSettlementMethod)
+            : '',
+          taxNtpn: r.taxNtpn ? String(r.taxNtpn) : '',
+          taxSettlementRefNo: r.taxSettlementRefNo ? String(r.taxSettlementRefNo) : '',
+          createdAt: r.createdAt?.toDate ? r.createdAt.toDate().toISOString() : undefined,
+          updatedAt: r.updatedAt?.toDate ? r.updatedAt.toDate().toISOString() : undefined,
         };
+        return normalizeClosingRecord(baseRecord);
       })
-      .sort((a, b) => b.fiscalYear - a.fiscalYear);
+      .sort((a, b) => {
+        const yr = b.fiscalYear - a.fiscalYear;
+        if (yr !== 0) return yr;
+        return (b.createdAt ?? '').localeCompare(a.createdAt ?? '');
+      });
 
     return { company, accounts, owners, items, batches, stockMovements, journals, closingHistory };
   } catch (error) {
@@ -321,6 +384,7 @@ export async function fsSetupCompany(
     accountingStandard: AccountingStandard;
     taxRegime: TaxRegime;
     npwp?: string;
+    nitku?: string;
     address?: string;
     openingCash: number;
     openingBank: number;
@@ -328,6 +392,7 @@ export async function fsSetupCompany(
     owners: Array<{
       ownerName: string;
       ownerTaxType: OwnerTaxType;
+      npwpOrNik?: string;
       role: string;
       profitSharePercentage: number;
       capitalContribution: number;
@@ -342,6 +407,7 @@ export async function fsSetupCompany(
   const companyId = makeId('co');
   const base = companyBasePath(uid, companyId);
   const initialBatch = writeBatch(db);
+  const trialExpiresAt = buildTrialExpiryDate();
 
   initialBatch.set(doc(db, base), {
     ownerUid: uid,
@@ -351,8 +417,15 @@ export async function fsSetupCompany(
     inventoryMethod: 'FIFO',
     taxRegime: payload.taxRegime,
     npwp: clampStr(payload.npwp, 40),
+    nitku: clampStr(payload.nitku, 40),
     address: clampStr(payload.address, 300),
     fiscalYearStartMonth: 1,
+    subscription: {
+      plan: 'PRO',
+      status: 'TRIAL',
+      expiresAt: Timestamp.fromDate(trialExpiresAt),
+      lastOrderId: '',
+    },
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   });
@@ -368,6 +441,7 @@ export async function fsSetupCompany(
         companyId,
         ownerName: clampStr(o.ownerName, 120),
         ownerTaxType: o.ownerTaxType,
+        npwpOrNik: clampStr(o.npwpOrNik, 40),
         role: clampStr(o.role || 'Pemilik', 80),
         profitSharePercentage: round2(o.profitSharePercentage),
         capitalContribution: round2(Math.max(0, o.capitalContribution)),
@@ -456,8 +530,15 @@ export async function fsSetupCompany(
       inventoryMethod: 'FIFO',
       taxRegime: payload.taxRegime,
       npwp: clampStr(payload.npwp, 40),
+      nitku: clampStr(payload.nitku, 40),
       address: clampStr(payload.address, 300),
       fiscalYearStartMonth: 1,
+      subscription: {
+        plan: 'PRO',
+        status: 'TRIAL',
+        expiresAt: trialExpiresAt.toISOString(),
+        lastOrderId: '',
+      },
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, base);
@@ -467,7 +548,7 @@ export async function fsSetupCompany(
 export async function fsUpdateCompany(
   uid: string,
   companyId: string,
-  patch: Partial<Pick<CompanyProfile, 'name' | 'entityType' | 'accountingStandard' | 'taxRegime' | 'npwp' | 'address'>>,
+  patch: Partial<Pick<CompanyProfile, 'name' | 'entityType' | 'accountingStandard' | 'taxRegime' | 'npwp' | 'nitku' | 'address'>>,
 ): Promise<void> {
   const path = companyBasePath(uid, companyId);
   const updateData: Record<string, unknown> = { updatedAt: serverTimestamp() };
@@ -476,6 +557,7 @@ export async function fsUpdateCompany(
   if (patch.accountingStandard !== undefined) updateData.accountingStandard = patch.accountingStandard;
   if (patch.taxRegime !== undefined) updateData.taxRegime = patch.taxRegime;
   if (patch.npwp !== undefined) updateData.npwp = clampStr(patch.npwp, 40);
+  if (patch.nitku !== undefined) updateData.nitku = clampStr(patch.nitku, 40);
   if (patch.address !== undefined) updateData.address = clampStr(patch.address, 300);
 
   try {
@@ -508,6 +590,7 @@ export async function fsReplaceOwners(
         companyId,
         ownerName: clampStr(o.ownerName, 120),
         ownerTaxType: o.ownerTaxType,
+        npwpOrNik: clampStr(o.npwpOrNik, 40),
         role: clampStr(o.role || 'Pemilik', 80),
         profitSharePercentage: round2(o.profitSharePercentage),
         capitalContribution: round2(Math.max(0, o.capitalContribution)),
@@ -921,8 +1004,13 @@ export async function fsExecuteProfitClosing(
     netProfitAfterTax: number;
     retainedEarningsPct: number;
     reinvestDividendInId: boolean;
+    corporateTaxPayable?: number;
+    pph29Underpayment?: number;
+    disburseImmediately?: boolean;
+    paymentMethod?: ClosingSettlementMethod;
+    paidDate?: string;
   },
-): Promise<string> {
+): Promise<ClosingHistoryRecord> {
   const dist = computeVEquityDistribution({
     entityType: company.entityType,
     fiscalYear: params.fiscalYear,
@@ -933,8 +1021,27 @@ export async function fsExecuteProfitClosing(
   });
 
   const base = companyBasePath(uid, company.id);
+  const closingId = makeId('cls');
   const refNo = clampStr(`CLS-${params.fiscalYear}-${Date.now().toString().slice(-4)}`, 60);
   const closingDate = `${params.fiscalYear}-12-31`;
+  const corporateTaxPayable = round2(Math.max(0, params.corporateTaxPayable ?? 0));
+  const pph29Underpayment = round2(Math.max(0, params.pph29Underpayment ?? corporateTaxPayable));
+  const totalTaxObligation = round2(dist.totalPphWithheld + pph29Underpayment);
+
+  const shouldPayNow = Boolean(params.disburseImmediately && dist.totalNetDistributed > 0);
+  const payMethod: ClosingSettlementMethod = params.paymentMethod ?? 'BANK';
+  const paidDate = shouldPayNow
+    ? safeDateStr(params.paidDate || new Date().toISOString().slice(0, 10))
+    : '';
+  const payRefNo = shouldPayNow
+    ? clampStr(`DIV-${params.fiscalYear}-${Date.now().toString().slice(-4)}`, 60)
+    : '';
+
+  const dividendPayoutStatus: ClosingHistoryRecord['dividendPayoutStatus'] =
+    dist.totalNetDistributed <= 0 ? 'NIHIL' : shouldPayNow ? 'DIBAYAR' : 'TERUTANG';
+  const taxPaymentStatus: ClosingHistoryRecord['taxPaymentStatus'] =
+    totalTaxObligation <= 0 ? 'NIHIL' : 'TERUTANG';
+
   const wb = writeBatch(db);
 
   const lines: JournalLine[] = [];
@@ -982,7 +1089,24 @@ export async function fsExecuteProfitClosing(
     });
   }
 
-  wb.set(doc(db, `${base}/closings/${makeId('cls')}`), {
+  if (shouldPayNow) {
+    const payoutLines = buildClosingDividendPayoutJournalLines(dist.totalNetDistributed, payMethod);
+    wb.set(doc(db, `${base}/journals/${makeId('jrn')}`), {
+      ownerUid: uid,
+      companyId: company.id,
+      entryDate: paidDate,
+      referenceType: 'CLOSING',
+      referenceNo: payRefNo,
+      description: clampStr(
+        `Pencairan dividen / bagi hasil neto Tahun Pajak ${params.fiscalYear} (${refNo})`,
+        300,
+      ),
+      lines: payoutLines.map((l, idx) => ({ id: `lp-${idx}`, ...l })),
+      createdAt: serverTimestamp(),
+    });
+  }
+
+  wb.set(doc(db, `${base}/closings/${closingId}`), {
     ownerUid: uid,
     companyId: company.id,
     fiscalYear: params.fiscalYear,
@@ -993,15 +1117,159 @@ export async function fsExecuteProfitClosing(
     distributableProfit: dist.distributableProfit,
     reinvestDividendInId: dist.reinvestDividendInId,
     totalPphWithheld: dist.totalPphWithheld,
+    totalNetDistributed: dist.totalNetDistributed,
+    corporateTaxPayable,
+    pph29Underpayment,
     journalReferenceNo: refNo,
     allocations: dist.allocations,
+    dividendPayoutStatus,
+    dividendPaidDate: paidDate,
+    dividendPaymentMethod: shouldPayNow ? payMethod : '',
+    dividendSettlementRefNo: payRefNo,
+    taxPaymentStatus,
+    taxPaidDate: '',
+    taxPaymentMethod: '',
+    taxNtpn: '',
+    taxSettlementRefNo: '',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  try {
+    await wb.commit();
+    return normalizeClosingRecord({
+      id: closingId,
+      companyId: company.id,
+      fiscalYear: params.fiscalYear,
+      closingDate,
+      netProfitAfterTax: dist.netProfitAfterTax,
+      retainedEarningsPct: dist.retainedEarningsPct,
+      retainedEarningsAmount: dist.retainedEarningsAmount,
+      distributableProfit: dist.distributableProfit,
+      reinvestDividendInId: dist.reinvestDividendInId,
+      totalPphWithheld: dist.totalPphWithheld,
+      totalNetDistributed: dist.totalNetDistributed,
+      corporateTaxPayable,
+      pph29Underpayment,
+      journalReferenceNo: refNo,
+      allocations: dist.allocations,
+      dividendPayoutStatus,
+      dividendPaidDate: paidDate,
+      dividendPaymentMethod: shouldPayNow ? payMethod : '',
+      dividendSettlementRefNo: payRefNo,
+      taxPaymentStatus,
+      taxPaidDate: '',
+      taxPaymentMethod: '',
+      taxNtpn: '',
+      taxSettlementRefNo: '',
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, base);
+  }
+}
+
+export async function fsSettleClosingDividend(
+  uid: string,
+  companyId: string,
+  record: ClosingHistoryRecord,
+  payload: {
+    paidDate: string;
+    paymentMethod: ClosingSettlementMethod;
+  },
+): Promise<string> {
+  const norm = normalizeClosingRecord(record);
+  if (norm.totalNetDistributed <= 0) {
+    throw new Error('Tidak ada saldo dividen neto untuk dicairkan.');
+  }
+  const base = companyBasePath(uid, companyId);
+  const paidDate = safeDateStr(payload.paidDate);
+  const settleRef = clampStr(`DIV-${norm.fiscalYear}-${Date.now().toString().slice(-4)}`, 60);
+  const payoutLines = buildClosingDividendPayoutJournalLines(
+    norm.totalNetDistributed,
+    payload.paymentMethod,
+  );
+
+  const wb = writeBatch(db);
+  wb.update(doc(db, `${base}/closings/${norm.id}`), {
+    dividendPayoutStatus: 'DIBAYAR',
+    dividendPaidDate: paidDate,
+    dividendPaymentMethod: payload.paymentMethod,
+    dividendSettlementRefNo: settleRef,
+    updatedAt: serverTimestamp(),
+  });
+  wb.set(doc(db, `${base}/journals/${makeId('jrn')}`), {
+    ownerUid: uid,
+    companyId,
+    entryDate: paidDate,
+    referenceType: 'CLOSING',
+    referenceNo: settleRef,
+    description: clampStr(
+      `Pencairan dividen / bagi hasil neto Tahun Pajak ${norm.fiscalYear} (${norm.journalReferenceNo})`,
+      300,
+    ),
+    lines: payoutLines.map((l, idx) => ({ id: `l-${idx}`, ...l })),
     createdAt: serverTimestamp(),
   });
 
   try {
     await wb.commit();
-    return refNo;
+    return settleRef;
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, base);
+    handleFirestoreError(error, OperationType.UPDATE, `${base}/closings/${norm.id}`);
+  }
+}
+
+export async function fsSettleClosingTax(
+  uid: string,
+  companyId: string,
+  record: ClosingHistoryRecord,
+  payload: {
+    paidDate: string;
+    paymentMethod: ClosingSettlementMethod;
+    taxNtpn?: string;
+  },
+): Promise<string> {
+  const norm = normalizeClosingRecord(record);
+  if (norm.totalTaxObligation <= 0) {
+    throw new Error('Tidak ada nominal pajak terutang untuk disetor.');
+  }
+  const base = companyBasePath(uid, companyId);
+  const paidDate = safeDateStr(payload.paidDate);
+  const ntpn = clampStr(payload.taxNtpn, 60);
+  const settleRef = clampStr(`SSP-${norm.fiscalYear}-${Date.now().toString().slice(-4)}`, 60);
+  const taxLines = buildClosingTaxSettlementJournalLines(
+    norm.totalPphWithheld,
+    norm.pph29Underpayment,
+    payload.paymentMethod,
+  );
+
+  const wb = writeBatch(db);
+  wb.update(doc(db, `${base}/closings/${norm.id}`), {
+    taxPaymentStatus: 'DISETOR',
+    taxPaidDate: paidDate,
+    taxPaymentMethod: payload.paymentMethod,
+    taxNtpn: ntpn,
+    taxSettlementRefNo: settleRef,
+    updatedAt: serverTimestamp(),
+  });
+  wb.set(doc(db, `${base}/journals/${makeId('jrn')}`), {
+    ownerUid: uid,
+    companyId,
+    entryDate: paidDate,
+    referenceType: 'CLOSING',
+    referenceNo: settleRef,
+    description: clampStr(
+      `Setoran PPh dividen & PPh terutang Tahun Pajak ${norm.fiscalYear}${ntpn ? ` (NTPN: ${ntpn})` : ''}`,
+      300,
+    ),
+    lines: taxLines.map((l, idx) => ({ id: `l-${idx}`, ...l })),
+    createdAt: serverTimestamp(),
+  });
+
+  try {
+    await wb.commit();
+    return settleRef;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `${base}/closings/${norm.id}`);
   }
 }

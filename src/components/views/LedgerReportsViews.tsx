@@ -1,7 +1,11 @@
 import React, { useMemo, useState } from 'react';
 import { CalendarRange, CheckCircle2, FileDown, Search } from 'lucide-react';
 import { useErp } from '../../context/ErpContext';
-import { downloadBalanceSheetPdf, downloadIncomeStatementPdf } from '../../lib/pdf-export';
+import {
+  downloadBalanceSheetPdf,
+  downloadCashFlowStatementPdf,
+  downloadIncomeStatementPdf,
+} from '../../lib/pdf-export';
 import {
   FISCAL_RULES_MAP,
   MONTH_FULL_NAMES_ID,
@@ -9,10 +13,11 @@ import {
   computeFinancialRatios,
   formatIDR,
   generateBalanceSheet,
+  generateCashFlowStatement,
   generateIncomeStatement,
   resolveReportPeriod,
 } from '../../shared/erp-engine';
-import type { ReportPeriodType } from '../../shared/erp-types';
+import type { CashFlowStatementLine, ReportPeriodType } from '../../shared/erp-types';
 import { FinancialRatioCards } from './FinancialRatioCards';
 
 export const JournalLedgerView: React.FC = () => {
@@ -195,10 +200,11 @@ export const FinancialReportsView: React.FC = () => {
     standardOverride,
     setStandardOverride,
     fiscalYear,
+    guardProAction,
     notify,
   } = useErp();
 
-  const [reportTab, setReportTab] = useState<'income' | 'balance'>('income');
+  const [reportTab, setReportTab] = useState<'income' | 'balance' | 'cashflow'>('income');
   const [periodType, setPeriodType] = useState<ReportPeriodType>('ANNUAL');
   const [selectedMonth, setSelectedMonth] = useState<number>(() => new Date().getMonth() + 1);
   const [selectedQuarter, setSelectedQuarter] = useState<1 | 2 | 3 | 4>(
@@ -234,6 +240,17 @@ export const FinancialReportsView: React.FC = () => {
     );
   }, [activeCompany, accounts, journals, effectiveStandard, fiscalYear, resolvedPeriod]);
 
+  const cashFlowStatement = useMemo(() => {
+    if (!activeCompany) return null;
+    return generateCashFlowStatement(
+      accounts,
+      journals,
+      effectiveStandard,
+      resolvedPeriod.startDate,
+      resolvedPeriod.endDate,
+    );
+  }, [activeCompany, accounts, journals, effectiveStandard, resolvedPeriod]);
+
   const financialRatios = useMemo(() => {
     if (!activeCompany || !incomeStatement || !balanceSheet) return null;
     return computeFinancialRatios({
@@ -247,6 +264,7 @@ export const FinancialReportsView: React.FC = () => {
 
   const handleDownloadPdf = () => {
     if (!activeCompany) return;
+    if (!guardProAction('Unduh Laporan Keuangan (PDF)')) return;
     try {
       if (reportTab === 'income' && incomeStatement) {
         downloadIncomeStatementPdf(activeCompany, incomeStatement, fiscalYear, resolvedPeriod);
@@ -254,6 +272,9 @@ export const FinancialReportsView: React.FC = () => {
       } else if (reportTab === 'balance' && balanceSheet) {
         downloadBalanceSheetPdf(activeCompany, balanceSheet, resolvedPeriod);
         notify('success', `Laporan Neraca (${resolvedPeriod.label}) berhasil diunduh.`);
+      } else if (reportTab === 'cashflow' && cashFlowStatement) {
+        downloadCashFlowStatementPdf(activeCompany, cashFlowStatement, resolvedPeriod);
+        notify('success', `Laporan Arus Kas & Setara Kas (${resolvedPeriod.label}) berhasil diunduh.`);
       }
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Gagal membuat file PDF.');
@@ -264,12 +285,12 @@ export const FinancialReportsView: React.FC = () => {
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3 no-print">
         <div className="flex flex-wrap items-center gap-3">
-          <div className="inline-flex p-1 bg-slate-200/70 rounded-lg">
+          <div className="inline-flex flex-wrap p-1 bg-slate-200/70 rounded-lg gap-0.5">
             <button
               type="button"
               onClick={() => setReportTab('income')}
-              className={`px-4 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                reportTab === 'income' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+              className={`px-4 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                reportTab === 'income' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               Laporan Laba Rugi
@@ -277,11 +298,20 @@ export const FinancialReportsView: React.FC = () => {
             <button
               type="button"
               onClick={() => setReportTab('balance')}
-              className={`px-4 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                reportTab === 'balance' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+              className={`px-4 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                reportTab === 'balance' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               Laporan Posisi Keuangan (Neraca)
+            </button>
+            <button
+              type="button"
+              onClick={() => setReportTab('cashflow')}
+              className={`px-4 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                reportTab === 'cashflow' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Laporan Arus Kas &amp; Setara Kas
             </button>
           </div>
 
@@ -579,6 +609,272 @@ export const FinancialReportsView: React.FC = () => {
           </div>
         </section>
       )}
+
+      {reportTab === 'cashflow' && cashFlowStatement && (
+        <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+          <div className="px-6 py-5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="text-xs text-slate-500">
+                {activeCompany?.name} · NPWP: {activeCompany?.npwp?.trim() || 'Belum diisi'} · Standar{' '}
+                {cashFlowStatement.standard.replace('_', ' ')} · Metode Langsung
+              </div>
+              <h2 className="text-lg font-semibold text-slate-900 mt-0.5">
+                Laporan Arus Kas &amp; Setara Kas — {resolvedPeriod.label}
+              </h2>
+              <div className="text-xs text-slate-500 mt-1">
+                Alamat: {activeCompany?.address?.trim() || 'Belum diisi'} · Periode {resolvedPeriod.startDate} s.d.{' '}
+                {resolvedPeriod.endDate}
+              </div>
+            </div>
+            <span
+              className={`text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap ${
+                cashFlowStatement.isReconciled ? 'text-emerald-700' : 'text-red-700'
+              }`}
+            >
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              {cashFlowStatement.isReconciled
+                ? 'Cocok dengan Saldo Kas & Bank Neraca (1101 + 1102)'
+                : `Selisih Neraca ${formatIDR(cashFlowStatement.difference)}`}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 border-b border-slate-200 bg-slate-50/70">
+            <div className="px-6 py-4">
+              <div className="text-xs text-slate-500">Arus Kas Operasi</div>
+              <div
+                className={`mt-1 text-base font-bold font-mono tabular-nums ${
+                  cashFlowStatement.netOperatingCash >= 0 ? 'text-emerald-700' : 'text-red-700'
+                }`}
+              >
+                {formatIDR(cashFlowStatement.netOperatingCash, true)}
+              </div>
+            </div>
+            <div className="px-6 py-4">
+              <div className="text-xs text-slate-500">Arus Kas Investasi</div>
+              <div
+                className={`mt-1 text-base font-bold font-mono tabular-nums ${
+                  cashFlowStatement.netInvestingCash >= 0 ? 'text-slate-900' : 'text-red-700'
+                }`}
+              >
+                {formatIDR(cashFlowStatement.netInvestingCash, true)}
+              </div>
+            </div>
+            <div className="px-6 py-4">
+              <div className="text-xs text-slate-500">Arus Kas Pendanaan</div>
+              <div
+                className={`mt-1 text-base font-bold font-mono tabular-nums ${
+                  cashFlowStatement.netFinancingCash >= 0 ? 'text-slate-900' : 'text-red-700'
+                }`}
+              >
+                {formatIDR(cashFlowStatement.netFinancingCash, true)}
+              </div>
+            </div>
+            <div className="px-6 py-4">
+              <div className="text-xs text-slate-500">Kenaikan / Penurunan Bersih Kas</div>
+              <div
+                className={`mt-1 text-base font-bold font-mono tabular-nums ${
+                  cashFlowStatement.netCashChange >= 0 ? 'text-sky-700' : 'text-red-700'
+                }`}
+              >
+                {formatIDR(cashFlowStatement.netCashChange, true)}
+              </div>
+            </div>
+          </div>
+
+          <div className="divide-y divide-slate-200">
+            <CashFlowActivitySection
+              title="I. Arus Kas dari Aktivitas Operasi"
+              lines={cashFlowStatement.operatingLines}
+              netLabel="Arus Kas Bersih dari Aktivitas Operasi"
+              netAmount={cashFlowStatement.netOperatingCash}
+              emptyText={`Tidak ada mutasi kas aktivitas operasi pada periode ${resolvedPeriod.label}.`}
+            />
+
+            <CashFlowActivitySection
+              title="II. Arus Kas dari Aktivitas Investasi"
+              lines={cashFlowStatement.investingLines}
+              netLabel="Arus Kas Bersih dari Aktivitas Investasi"
+              netAmount={cashFlowStatement.netInvestingCash}
+              emptyText={`Tidak ada mutasi kas aktivitas investasi pada periode ${resolvedPeriod.label}.`}
+            />
+
+            <CashFlowActivitySection
+              title="III. Arus Kas dari Aktivitas Pendanaan"
+              lines={cashFlowStatement.financingLines}
+              netLabel="Arus Kas Bersih dari Aktivitas Pendanaan"
+              netAmount={cashFlowStatement.netFinancingCash}
+              emptyText={`Tidak ada mutasi kas aktivitas pendanaan pada periode ${resolvedPeriod.label}.`}
+            />
+
+            <div className="p-6 space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold text-slate-900">
+                  IV. Rekonsiliasi &amp; Rincian Kas dan Setara Kas
+                </h3>
+                <span className="text-xs text-slate-500">
+                  Transfer internal antar Kas (1101) &amp; Bank (1102) otomatis dinetralkan pada arus bersih
+                </span>
+              </div>
+
+              <div className="divide-y divide-slate-100 border border-slate-200 rounded-md overflow-hidden">
+                <div className="px-4 py-3 flex items-center justify-between text-sm bg-white gap-4">
+                  <span className="text-slate-700">Kenaikan (Penurunan) Bersih Kas dan Setara Kas</span>
+                  <span className="font-mono tabular-nums font-medium text-slate-900 whitespace-nowrap">
+                    {formatIDR(cashFlowStatement.netCashChange, true)}
+                  </span>
+                </div>
+                <div className="px-4 py-3 flex items-center justify-between text-sm bg-white gap-4">
+                  <span className="text-slate-700">Saldo Kas dan Setara Kas Awal Periode</span>
+                  <span className="font-mono tabular-nums font-medium text-slate-900 whitespace-nowrap">
+                    {formatIDR(cashFlowStatement.openingCashAndEquivalents)}
+                  </span>
+                </div>
+                <div className="px-4 py-3.5 flex items-center justify-between text-sm bg-slate-50 font-bold text-slate-900 gap-4">
+                  <span>Saldo Kas dan Setara Kas Akhir Periode</span>
+                  <span className="font-mono tabular-nums whitespace-nowrap">
+                    {formatIDR(cashFlowStatement.endingCashAndEquivalents)}
+                  </span>
+                </div>
+                <div className="px-4 py-3 flex items-center justify-between text-xs bg-white text-slate-600 gap-4">
+                  <span>Saldo Kas &amp; Bank di Laporan Posisi Keuangan (1101 + 1102 per {cashFlowStatement.endDate})</span>
+                  <span className="font-mono tabular-nums font-semibold text-slate-800 whitespace-nowrap">
+                    {formatIDR(cashFlowStatement.balanceSheetCashAndEquivalents)}
+                  </span>
+                </div>
+              </div>
+
+              <div className="overflow-x-auto border border-slate-200 rounded-md">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 text-left">
+                      <th className="py-2.5 px-4 font-medium w-24">Kode</th>
+                      <th className="py-2.5 px-4 font-medium">Komponen Kas &amp; Setara Kas</th>
+                      <th className="py-2.5 px-4 font-medium text-right">Saldo Awal</th>
+                      <th className="py-2.5 px-4 font-medium text-right">Mutasi Periode</th>
+                      <th className="py-2.5 px-4 font-medium text-right">Saldo Akhir</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {cashFlowStatement.cashEquivalentsBreakdown.map((item) => (
+                      <tr key={item.code}>
+                        <td className="py-2.5 px-4 font-mono text-slate-600">{item.code}</td>
+                        <td className="py-2.5 px-4 text-slate-800 font-medium">{item.name}</td>
+                        <td className="py-2.5 px-4 font-mono tabular-nums text-right text-slate-700">
+                          {formatIDR(item.openingBalance)}
+                        </td>
+                        <td
+                          className={`py-2.5 px-4 font-mono tabular-nums text-right font-medium ${
+                            item.netChange >= 0 ? 'text-emerald-700' : 'text-red-700'
+                          }`}
+                        >
+                          {formatIDR(item.netChange, true)}
+                        </td>
+                        <td className="py-2.5 px-4 font-mono tabular-nums text-right font-semibold text-slate-900">
+                          {formatIDR(item.endingBalance)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot className="bg-slate-50 border-t border-slate-200 font-semibold text-slate-900">
+                    <tr>
+                      <td colSpan={2} className="py-2.5 px-4">
+                        Total Kas &amp; Setara Kas
+                      </td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-right">
+                        {formatIDR(cashFlowStatement.openingCashAndEquivalents)}
+                      </td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-right">
+                        {formatIDR(cashFlowStatement.netCashChange, true)}
+                      </td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-right">
+                        {formatIDR(cashFlowStatement.endingCashAndEquivalents)}
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
     </div>
   );
 };
+
+interface CashFlowActivitySectionProps {
+  title: string;
+  lines: CashFlowStatementLine[];
+  netLabel: string;
+  netAmount: number;
+  emptyText: string;
+}
+
+const CashFlowActivitySection: React.FC<CashFlowActivitySectionProps> = ({
+  title,
+  lines,
+  netLabel,
+  netAmount,
+  emptyText,
+}) => (
+  <div className="p-6 space-y-3">
+    <h3 className="text-sm font-semibold text-slate-900">{title}</h3>
+    <div className="overflow-x-auto border border-slate-200 rounded-md">
+      <table className="w-full text-sm">
+        <thead>
+          <tr className="bg-slate-50 border-b border-slate-200 text-xs text-slate-600 text-left">
+            <th className="py-2 px-4 font-medium w-28">Kode</th>
+            <th className="py-2 px-4 font-medium">Pos Arus Kas</th>
+            <th className="py-2 px-4 font-medium w-32">Arah Arus</th>
+            <th className="py-2 px-4 font-medium text-right w-48">Nominal (Rp)</th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-slate-100">
+          {lines.length === 0 ? (
+            <tr>
+              <td colSpan={4} className="py-4 px-4 text-xs text-slate-500 text-center">
+                {emptyText}
+              </td>
+            </tr>
+          ) : (
+            lines.map((line) => (
+              <tr key={`${line.reportCode}-${line.direction}-${line.lineItem}`}>
+                <td className="py-2.5 px-4 font-mono text-xs text-slate-600">{line.reportCode}</td>
+                <td className="py-2.5 px-4 text-slate-800">{line.lineItem}</td>
+                <td
+                  className={`py-2.5 px-4 text-xs font-medium whitespace-nowrap ${
+                    line.direction === 'INFLOW' ? 'text-emerald-700' : 'text-red-700'
+                  }`}
+                >
+                  {line.direction === 'INFLOW' ? 'Kas Masuk' : 'Kas Keluar'}
+                </td>
+                <td
+                  className={`py-2.5 px-4 font-mono tabular-nums text-right whitespace-nowrap ${
+                    line.direction === 'INFLOW' ? 'text-slate-900' : 'text-red-700'
+                  }`}
+                >
+                  {line.direction === 'INFLOW'
+                    ? formatIDR(line.amount)
+                    : formatIDR(-Math.abs(line.amount))}
+                </td>
+              </tr>
+            ))
+          )}
+        </tbody>
+        <tfoot className="bg-slate-50 border-t border-slate-200 text-sm font-semibold text-slate-900">
+          <tr>
+            <td colSpan={3} className="py-2.5 px-4">
+              {netLabel}
+            </td>
+            <td
+              className={`py-2.5 px-4 font-mono tabular-nums text-right whitespace-nowrap ${
+                netAmount >= 0 ? 'text-slate-900' : 'text-red-700'
+              }`}
+            >
+              {formatIDR(netAmount, true)}
+            </td>
+          </tr>
+        </tfoot>
+      </table>
+    </div>
+  </div>
+);

@@ -4,18 +4,22 @@ import {
   Boxes,
   Building2,
   Calculator,
+  Clock,
   FileBarChart2,
   LayoutDashboard,
+  Lock,
   LogOut,
   PackagePlus,
   Receipt,
   RotateCcw,
+  ShieldCheck,
   ShoppingCart,
   Split,
   X,
 } from 'lucide-react';
 import { VentureLedgerLogo } from './VentureLedgerLogo';
 import { type NavSection, useErp } from '../context/ErpContext';
+import { navigateToPath } from '../lib/legal-navigation';
 
 interface NavGroup {
   label: string;
@@ -63,7 +67,19 @@ interface SidebarProps {
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onCloseMobile }) => {
-  const { activeNav, setActiveNav, lowStockCount, mode, user, handleSignOut, handleSignIn, resetDemoData } = useErp();
+  const {
+    activeNav,
+    setActiveNav,
+    lowStockCount,
+    mode,
+    user,
+    activeCompany,
+    subscription,
+    openPaywall,
+    handleSignOut,
+    handleSignIn,
+    resetDemoData,
+  } = useErp();
 
   const handleSelect = (id: NavSection) => {
     setActiveNav(id);
@@ -152,24 +168,105 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onCloseMobile }) =
             </div>
           </>
         ) : (
-          <div className="flex items-center justify-between gap-2">
-            <div className="min-w-0">
-              <div className="text-xs font-medium text-white truncate">
-                {user?.displayName || 'Pengguna ERP'}
+          <div className="space-y-3">
+            {activeCompany && !subscription.loading && (
+              <button
+                type="button"
+                onClick={() => {
+                  openPaywall('Kelola Langganan Paket Pro');
+                  onCloseMobile();
+                }}
+                className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-md border text-left transition-colors ${
+                  !subscription.isProActive
+                    ? 'bg-red-950/70 border-red-800/80 text-red-100 hover:bg-red-900/80'
+                    : subscription.isExpiringSoon
+                    ? 'bg-amber-950/70 border-amber-700/80 text-amber-100 hover:bg-amber-900/80'
+                    : 'bg-slate-800/80 border-slate-700 text-slate-200 hover:bg-slate-800'
+                }`}
+              >
+                <span className="flex items-center gap-2 min-w-0 text-[11px] font-medium truncate">
+                  {!subscription.isProActive ? (
+                    <Lock className="w-3.5 h-3.5 text-red-400 shrink-0" />
+                  ) : subscription.isTrial ? (
+                    <Clock className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                  ) : (
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  )}
+                  <span className="truncate">
+                    {!subscription.isProActive
+                      ? 'Read-Only · Kedaluwarsa'
+                      : subscription.isTrial
+                      ? `Uji Coba Pro · ${subscription.daysLeft} hari`
+                      : `Paket Pro · ${subscription.daysLeft} hari`}
+                  </span>
+                </span>
+                <span className="text-[10px] font-semibold text-sky-300 shrink-0">
+                  {subscription.isProActive ? 'Kelola' : 'Aktifkan'}
+                </span>
+              </button>
+            )}
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-xs font-medium text-white truncate">
+                  {user?.displayName || 'Pengguna ERP'}
+                </div>
+                <div className="text-[11px] text-slate-400 truncate">{user?.email}</div>
               </div>
-              <div className="text-[11px] text-slate-400 truncate">{user?.email}</div>
+              <button
+                type="button"
+                onClick={handleSignOut}
+                aria-label="Keluar dari akun"
+                title="Keluar"
+                className="p-2 text-slate-400 hover:text-white hover:bg-slate-800 rounded-md transition-colors shrink-0"
+              >
+                <LogOut className="w-4 h-4" />
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={handleSignOut}
-              aria-label="Keluar dari akun"
-              title="Keluar"
-              className="p-2 text-slate-400 hover:text-white hover:bg-slate-800 rounded-md transition-colors shrink-0"
-            >
-              <LogOut className="w-4 h-4" />
-            </button>
           </div>
         )}
+        <div className="pt-2 border-t border-slate-800/80 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-400">
+          <a
+            href="/syarat-ketentuan"
+            onClick={(e) => {
+              if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                e.preventDefault();
+                onCloseMobile();
+                navigateToPath('/syarat-ketentuan');
+              }
+            }}
+            className="hover:text-white underline-offset-2 hover:underline"
+          >
+            Syarat
+          </a>
+          <span aria-hidden="true">·</span>
+          <a
+            href="/kebijakan-refund"
+            onClick={(e) => {
+              if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                e.preventDefault();
+                onCloseMobile();
+                navigateToPath('/kebijakan-refund');
+              }
+            }}
+            className="hover:text-white underline-offset-2 hover:underline"
+          >
+            Refund
+          </a>
+          <span aria-hidden="true">·</span>
+          <a
+            href="/kebijakan-privasi"
+            onClick={(e) => {
+              if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                e.preventDefault();
+                onCloseMobile();
+                navigateToPath('/kebijakan-privasi');
+              }
+            }}
+            className="hover:text-white underline-offset-2 hover:underline"
+          >
+            Privasi (UU PDP)
+          </a>
+        </div>
       </div>
     </div>
   );

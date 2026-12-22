@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Plus, Trash2, X } from 'lucide-react';
 import { useErp } from '../context/ErpContext';
+import { navigateToPath } from '../lib/legal-navigation';
 import type { AccountingStandard, EntityType, OwnerTaxType, TaxRegime } from '../shared/erp-types';
 
 interface OwnerDraft {
@@ -51,6 +52,7 @@ export const CompanySetupModal: React.FC<CompanySetupModalProps> = ({
     },
   ]);
   const [submitting, setSubmitting] = useState(false);
+  const [legalAccepted, setLegalAccepted] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
   if (!open) return null;
@@ -94,6 +96,12 @@ export const CompanySetupModal: React.FC<CompanySetupModalProps> = ({
       setFormError(`Total porsi bagi hasil pemilik harus tepat 100% (saat ini ${totalPct}%).`);
       return;
     }
+    if (!legalAccepted) {
+      setFormError(
+        'Anda wajib menyetujui Syarat & Ketentuan serta Kebijakan Privasi VentureLedger ERP sebelum mendaftar.',
+      );
+      return;
+    }
     setSubmitting(true);
     try {
       await createCompany({
@@ -115,6 +123,7 @@ export const CompanySetupModal: React.FC<CompanySetupModalProps> = ({
         })),
       });
       setName('');
+      setLegalAccepted(false);
       onClose?.();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Gagal mendaftarkan entitas.';
@@ -406,6 +415,45 @@ export const CompanySetupModal: React.FC<CompanySetupModalProps> = ({
             Tambahkan 2 SKU contoh (SKU-001 & SKU-002) untuk mulai mencatat stok FIFO dengan cepat
           </label>
 
+          <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer pt-2 border-t border-slate-200">
+            <input
+              type="checkbox"
+              required
+              checked={legalAccepted}
+              onChange={(e) => setLegalAccepted(e.target.checked)}
+              className="mt-0.5 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+            />
+            <span className="leading-relaxed">
+              Saya telah membaca dan menyetujui{' '}
+              <a
+                href="/syarat-ketentuan"
+                onClick={(e) => {
+                  if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                    e.preventDefault();
+                    navigateToPath('/syarat-ketentuan');
+                  }
+                }}
+                className="font-semibold text-sky-700 hover:text-sky-900 underline underline-offset-2"
+              >
+                Syarat &amp; Ketentuan
+              </a>{' '}
+              serta{' '}
+              <a
+                href="/kebijakan-privasi"
+                onClick={(e) => {
+                  if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                    e.preventDefault();
+                    navigateToPath('/kebijakan-privasi');
+                  }
+                }}
+                className="font-semibold text-sky-700 hover:text-sky-900 underline underline-offset-2"
+              >
+                Kebijakan Privasi
+              </a>{' '}
+              VentureLedger ERP.
+            </span>
+          </label>
+
           <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-200">
             {closable && onClose && (
               <button
@@ -418,7 +466,7 @@ export const CompanySetupModal: React.FC<CompanySetupModalProps> = ({
             )}
             <button
               type="submit"
-              disabled={submitting}
+              disabled={submitting || !legalAccepted}
               className="px-5 py-2 text-xs font-semibold text-white bg-sky-600 hover:bg-sky-700 disabled:opacity-50 rounded-md"
             >
               {submitting ? 'Mendaftarkan...' : 'Simpan & Aktifkan Entitas'}

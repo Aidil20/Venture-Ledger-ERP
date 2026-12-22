@@ -4,7 +4,7 @@ import { FISCAL_RULES_MAP, formatIDR } from '../../shared/erp-engine';
 import type { PaymentMethod } from '../../shared/erp-types';
 
 export const ExpensesView: React.FC = () => {
-  const { accounts, journals, submitExpense, notify } = useErp();
+  const { accounts, journals, submitExpense, guardProAction, notify } = useErp();
   const selectableAccounts = accounts.filter(
     (a) =>
       a.category === 'EXPENSE' ||
@@ -27,6 +27,7 @@ export const ExpensesView: React.FC = () => {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeAccount) return;
+    if (!guardProAction('Catat Biaya & Pendapatan Lainnya')) return;
     setSubmitting(true);
     try {
       await submitExpense({

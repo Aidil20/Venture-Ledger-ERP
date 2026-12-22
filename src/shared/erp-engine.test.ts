@@ -413,5 +413,432 @@ test('computeFinancialRatios calculates SAK EP and SAK EMKM liquidity and profit
   assert.equal(formatPercentID(null), '—');
 });
 
+test('Pro subscription evaluates 14-day trial, H-3 reminder, Read-Only expiration, and Early Renewal +30d stacking', async () => {
+  const {
+    PRO_EXTENSION_DAYS,
+    PRO_MONTHLY_PRICE_IDR,
+    TRIAL_DAYS,
+    buildTrialExpiryDate,
+    computeExtendedExpiresAt,
+    evaluateSubscriptionState,
+  } = await import('./subscription.ts');
+
+  assert.equal(PRO_MONTHLY_PRICE_IDR, 150_000);
+  assert.equal(TRIAL_DAYS, 14);
+  assert.equal(PRO_EXTENSION_DAYS, 30);
+
+  const now = new Date('2026-12-01T00:00:00.000Z');
+  const trialExpiry = buildTrialExpiryDate(now);
+  assert.equal(trialExpiry.toISOString(), '2026-12-15T00:00:00.000Z');
+
+  // Day 1 of 14-day trial -> active, not expiring soon
+  const trialState = evaluateSubscriptionState(
+    { plan: 'PRO', status: 'TRIAL', expiresAt: trialExpiry.toISOString(), lastOrderId: '' },
+    now,
+  );
+  assert.equal(trialState.isProActive, true);
+  assert.equal(trialState.isTrial, true);
+  assert.equal(trialState.daysLeft, 14);
+  assert.equal(trialState.isExpiringSoon, false);
+
+  // H-3 reminder window
+  const h3Now = new Date('2026-12-12T06:00:00.000Z');
+  const h3State = evaluateSubscriptionState(
+    { plan: 'PRO', status: 'TRIAL', expiresAt: trialExpiry.toISOString(), lastOrderId: '' },
+    h3Now,
+  );
+  assert.equal(h3State.isProActive, true);
+  assert.equal(h3State.daysLeft, 3);
+  assert.equal(h3State.isExpiringSoon, true);
+
+  // Early renewal while 3 days remaining -> stacks +30 days on top of Dec 15 => Jan 14 (+33d from Dec 12)
+  const earlyExtended = computeExtendedExpiresAt(trialExpiry, h3Now);
+  assert.equal(earlyExtended.toISOString(), '2027-01-14T00:00:00.000Z');
+
+  // Expired -> Read-Only (isProActive false, status EXPIRED, daysLeft 0)
+  const afterExpiry = new Date('2026-12-16T00:00:00.000Z');
+  const expiredState = evaluateSubscriptionState(
+    { plan: 'PRO', status: 'TRIAL', expiresAt: trialExpiry.toISOString(), lastOrderId: '' },
+    afterExpiry,
+  );
+  assert.equal(expiredState.isProActive, false);
+  assert.equal(expiredState.status, 'EXPIRED');
+  assert.equal(expiredState.daysLeft, 0);
+
+  // Renewal after expiration starts +30 days from `now`
+  const lateExtended = computeExtendedExpiresAt(trialExpiry, afterExpiry);
+  assert.equal(lateExtended.toISOString(), '2027-01-15T00:00:00.000Z');
+});
+
+test('public legal document routes normalize trailing slashes and reject protected paths', async () => {
+  const { getLegalRouteFromPath } = await import('../lib/legal-navigation.ts');
+  assert.equal(getLegalRouteFromPath('/syarat-ketentuan'), '/syarat-ketentuan');
+  assert.equal(getLegalRouteFromPath('/syarat-ketentuan/'), '/syarat-ketentuan');
+  assert.equal(getLegalRouteFromPath('/kebijakan-refund'), '/kebijakan-refund');
+  assert.equal(getLegalRouteFromPath('/kebijakan-privasi'), '/kebijakan-privasi');
+  assert.equal(getLegalRouteFromPath('/legal'), '/legal');
+  assert.equal(getLegalRouteFromPath('/'), null);
+  assert.equal(getLegalRouteFromPath('/dashboard'), null);
+});
+
+test('generateCashFlowStatement computes SAK EP & SAK EMKM operating/investing/financing flows and reconciles with Neraca 1101+1102', async () => {
+  const { generateCashFlowStatement } = await import('./erp-engine.ts');
+  const demo = createDemoWorkspace();
+
+  const cfEp = generateCashFlowStatement(demo.accounts, demo.journals, 'SAK_EP', '2026-01-01', '2026-12-31');
+  assert.equal(cfEp.openingCashAndEquivalents, 720_000_000);
+  // Sales cash collected: 460M + 340M = 800M; Outflows: 365.48M + 200M + 147M + 3M = 715.48M => Net Operating = +84,520,000
+  assert.equal(cfEp.netOperatingCash, 84_520_000);
+  // Dividend received from equity investment (4202): +10,000,000
+  assert.equal(cfEp.netInvestingCash, 10_000_000);
+  assert.equal(cfEp.netFinancingCash, 0);
+  assert.equal(cfEp.netCashChange, 94_520_000);
+  assert.equal(cfEp.endingCashAndEquivalents, 814_520_000);
+  assert.equal(cfEp.balanceSheetCashAndEquivalents, 814_520_000);
+  assert.equal(cfEp.isReconciled, true);
+  assert.equal(cfEp.difference, 0);
+
+  // SAK EMKM collapses detailed lines into summarized direct-method rows while preserving identical net totals
+  const cfEmkm = generateCashFlowStatement(demo.accounts, demo.journals, 'SAK_EMKM', '2026-01-01', '2026-12-31');
+  assert.equal(cfEmkm.netOperatingCash, cfEp.netOperatingCash);
+  assert.equal(cfEmkm.netInvestingCash, cfEp.netInvestingCash);
+  assert.equal(cfEmkm.endingCashAndEquivalents, cfEp.endingCashAndEquivalents);
+  assert.equal(cfEmkm.isReconciled, true);
+  assert.ok(cfEmkm.operatingLines.some((l) => l.reportCode === 'AK-OP-01' && l.amount === 800_000_000));
+  assert.ok(cfEmkm.operatingLines.some((l) => l.reportCode === 'AK-OP-02' && l.amount === 565_480_000));
+
+  // Monthly slice (February 2026): Jan purchase (-365.48M) + Opening (720M) => Feb opening = 354,520,000
+  const cfFeb = generateCashFlowStatement(demo.accounts, demo.journals, 'SAK_EP', '2026-02-01', '2026-02-28');
+  assert.equal(cfFeb.openingCashAndEquivalents, 354_520_000);
+  assert.equal(cfFeb.netOperatingCash, 460_000_000);
+  assert.equal(cfFeb.endingCashAndEquivalents, 814_520_000);
+  assert.equal(cfFeb.isReconciled, true);
+
+  // Add internal transfer (Bank -> Kas 15M), fixed asset purchase (-25M), and dividend payout (-30M)
+  const extendedJournals = [
+    ...demo.journals,
+    {
+      id: 'ext-transfer',
+      companyId: demo.company.id,
+      entryDate: '2026-11-01',
+      referenceType: 'MANUAL' as const,
+      referenceNo: 'TRF-2026-001',
+      description: 'Tarik tunai dari Bank Operasional ke Kas Operasional',
+      lines: [
+        { id: 't1', accountCode: '1101', accountName: 'Kas Operasional', debit: 15_000_000, credit: 0 },
+        { id: 't2', accountCode: '1102', accountName: 'Bank Operasional', debit: 0, credit: 15_000_000 },
+      ],
+    },
+    {
+      id: 'ext-asset',
+      companyId: demo.company.id,
+      entryDate: '2026-11-05',
+      referenceType: 'MANUAL' as const,
+      referenceNo: 'AST-2026-001',
+      description: 'Pembelian mesin roasting baru',
+      lines: [
+        { id: 'a1', accountCode: '1601', accountName: 'Aset Tetap (Peralatan & Kendaraan)', debit: 25_000_000, credit: 0 },
+        { id: 'a2', accountCode: '1102', accountName: 'Bank Operasional', debit: 0, credit: 25_000_000 },
+      ],
+    },
+    {
+      id: 'ext-div',
+      companyId: demo.company.id,
+      entryDate: '2026-12-20',
+      referenceType: 'CLOSING' as const,
+      referenceNo: 'DIV-2026-001',
+      description: 'Pembayaran dividen tunai kepada pemegang saham',
+      lines: [
+        { id: 'd1', accountCode: '2205', accountName: 'Utang Dividen / Bagi Hasil', debit: 30_000_000, credit: 0 },
+        { id: 'd2', accountCode: '1102', accountName: 'Bank Operasional', debit: 0, credit: 30_000_000 },
+      ],
+    },
+  ];
+
+  const cfExt = generateCashFlowStatement(demo.accounts, extendedJournals, 'SAK_EP', '2026-01-01', '2026-12-31');
+  // Internal transfer 15M must NOT inflate operating/investing/financing flows, but DOES move 1101 +15M and 1102 -15M
+  assert.equal(cfExt.netOperatingCash, 84_520_000);
+  assert.equal(cfExt.netInvestingCash, -15_000_000); // +10M dividend inflow - 25M asset purchase
+  assert.equal(cfExt.netFinancingCash, -30_000_000); // -30M dividend payout
+  assert.equal(cfExt.endingCashAndEquivalents, 814_520_000 - 55_000_000);
+  assert.equal(cfExt.isReconciled, true);
+  const kasBreakdown = cfExt.cashEquivalentsBreakdown.find((b) => b.code === '1101');
+  assert.equal(kasBreakdown?.endingBalance, 37_000_000 + 15_000_000);
+});
+
+test('normalizeClosingRecord, computeClosingTrackingSummary, and settlement journals reconcile with Neraca & Arus Kas', async () => {
+  const {
+    buildClosingDividendPayoutJournalLines,
+    buildClosingTaxSettlementJournalLines,
+    computeClosingTrackingSummary,
+    generateCashFlowStatement,
+    normalizeClosingRecord,
+  } = await import('./erp-engine.ts');
+  const demo = createDemoWorkspace();
+
+  // Legacy record without tracking fields defaults cleanly to TERUTANG when net > 0 / tax > 0
+  const legacyNorm = normalizeClosingRecord({
+    id: 'cls-legacy',
+    companyId: demo.company.id,
+    fiscalYear: 2025,
+    closingDate: '2025-12-31',
+    netProfitAfterTax: 100_000_000,
+    retainedEarningsPct: 20,
+    retainedEarningsAmount: 20_000_000,
+    distributableProfit: 80_000_000,
+    reinvestDividendInId: false,
+    totalPphWithheld: 8_000_000,
+    journalReferenceNo: 'CLS-2025-0001',
+    allocations: [],
+  });
+  assert.equal(legacyNorm.totalNetDistributed, 72_000_000);
+  assert.equal(legacyNorm.totalTaxObligation, 8_000_000);
+  assert.equal(legacyNorm.dividendPayoutStatus, 'TERUTANG');
+  assert.equal(legacyNorm.taxPaymentStatus, 'TERUTANG');
+
+  // Settled 2026 record with corporate PPh 29 underpayment + 0% dividend reinvestment
+  const paidReinvestNorm = normalizeClosingRecord({
+    id: 'cls-2026',
+    companyId: demo.company.id,
+    fiscalYear: 2026,
+    closingDate: '2026-12-31',
+    netProfitAfterTax: 200_000_000,
+    retainedEarningsPct: 50,
+    retainedEarningsAmount: 100_000_000,
+    distributableProfit: 100_000_000,
+    reinvestDividendInId: true,
+    totalPphWithheld: 0,
+    totalNetDistributed: 100_000_000,
+    corporateTaxPayable: 25_000_000,
+    pph29Underpayment: 15_000_000,
+    journalReferenceNo: 'CLS-2026-0002',
+    allocations: [],
+    dividendPayoutStatus: 'DIBAYAR',
+    dividendPaidDate: '2026-12-31',
+    dividendPaymentMethod: 'BANK',
+    dividendSettlementRefNo: 'DIV-2026-0002',
+    taxPaymentStatus: 'DISETOR',
+    taxPaidDate: '2026-12-31',
+    taxPaymentMethod: 'BANK',
+    taxNtpn: 'NTPN-99887766',
+    taxSettlementRefNo: 'SSP-2026-0002',
+  });
+  assert.equal(paidReinvestNorm.totalTaxObligation, 15_000_000);
+
+  // Zero distribution / zero tax -> NIHIL
+  const nihilNorm = normalizeClosingRecord({
+    id: 'cls-nihil',
+    companyId: demo.company.id,
+    fiscalYear: 2024,
+    closingDate: '2024-12-31',
+    netProfitAfterTax: 50_000_000,
+    retainedEarningsPct: 100,
+    retainedEarningsAmount: 50_000_000,
+    distributableProfit: 0,
+    reinvestDividendInId: true,
+    totalPphWithheld: 0,
+    journalReferenceNo: 'CLS-2024-0001',
+    allocations: [],
+  });
+  assert.equal(nihilNorm.dividendPayoutStatus, 'NIHIL');
+  assert.equal(nihilNorm.taxPaymentStatus, 'NIHIL');
+
+  const summary = computeClosingTrackingSummary([legacyNorm, paidReinvestNorm, nihilNorm]);
+  assert.equal(summary.totalClosings, 3);
+  assert.equal(summary.totalGrossDividend, 180_000_000);
+  assert.equal(summary.totalNetPaid, 100_000_000);
+  assert.equal(summary.totalNetPayable, 72_000_000);
+  assert.equal(summary.totalTaxWithheld, 8_000_000);
+  assert.equal(summary.totalTaxSettled, 15_000_000);
+  assert.equal(summary.totalTaxPayable, 8_000_000);
+
+  // Settlement journal lines balance and clear 2205 / 2202
+  const divPayoutLines = buildClosingDividendPayoutJournalLines(72_000_000, 'BANK');
+  assertBalancedJournal(divPayoutLines);
+  assert.equal(divPayoutLines[0].accountCode, '2205');
+  assert.equal(divPayoutLines[1].accountCode, '1102');
+
+  const taxSettleLines = buildClosingTaxSettlementJournalLines(8_000_000, 15_000_000, 'CASH');
+  assertBalancedJournal(taxSettleLines);
+  assert.equal(taxSettleLines[0].accountCode, '2202');
+  assert.equal(taxSettleLines[0].debit, 8_000_000);
+  assert.equal(taxSettleLines[1].accountCode, '6201');
+  assert.equal(taxSettleLines[1].debit, 15_000_000);
+  assert.equal(taxSettleLines[2].accountCode, '1101');
+  assert.equal(taxSettleLines[2].credit, 23_000_000);
+
+  // End-to-end ledger check: accrue closing (3401 -> 2205 + 2202), then settle both
+  const journalsWithSettlement = [
+    ...demo.journals,
+    {
+      id: 'cls-jrn',
+      companyId: demo.company.id,
+      entryDate: '2026-12-31',
+      referenceType: 'CLOSING' as const,
+      referenceNo: 'CLS-2026-TEST',
+      description: 'Tutup buku dividen',
+      lines: [
+        { id: 'c1', accountCode: '3401', accountName: 'Dividen / Bagi Hasil', debit: 80_000_000, credit: 0 },
+        { id: 'c2', accountCode: '2205', accountName: 'Utang Dividen / Bagi Hasil', debit: 0, credit: 72_000_000 },
+        { id: 'c3', accountCode: '2202', accountName: 'Utang PPh', debit: 0, credit: 8_000_000 },
+      ],
+    },
+    {
+      id: 'div-jrn',
+      companyId: demo.company.id,
+      entryDate: '2026-12-31',
+      referenceType: 'CLOSING' as const,
+      referenceNo: 'DIV-2026-TEST',
+      description: 'Pencairan dividen',
+      lines: divPayoutLines.map((l, i) => ({ id: `dp-${i}`, ...l })),
+    },
+    {
+      id: 'tax-jrn',
+      companyId: demo.company.id,
+      entryDate: '2026-12-31',
+      referenceType: 'CLOSING' as const,
+      referenceNo: 'SSP-2026-TEST',
+      description: 'Setor PPh dividen & badan',
+      lines: taxSettleLines.map((l, i) => ({ id: `tx-${i}`, ...l })),
+    },
+  ];
+
+  const bsAfter = generateBalanceSheet(demo.accounts, journalsWithSettlement, 'SAK_EP', '2026-01-01', '2026-12-31');
+  assert.equal(bsAfter.isBalanced, true);
+  // Both 2205 (dividend payable) and 2202 (tax payable) are fully cleared to 0
+  assert.equal(bsAfter.liabilities.find((l) => l.reportCode === '2205'), undefined);
+  assert.equal(bsAfter.liabilities.find((l) => l.reportCode === '2202'), undefined);
+
+  const cfAfter = generateCashFlowStatement(demo.accounts, journalsWithSettlement, 'SAK_EP', '2026-01-01', '2026-12-31');
+  assert.equal(cfAfter.isReconciled, true);
+  assert.equal(cfAfter.netFinancingCash, -72_000_000);
+});
+
+test('Coretax Jalur 1 XML helpers normalize 15/16-digit TIN, derive 22-digit NITKU, escape XML, and build valid SPT/e-Faktur/e-Bupot XML', async () => {
+  const {
+    buildCoretaxDividendEbupotXml,
+    buildCoretaxSptWorksheetXml,
+    buildCoretaxTaxInvoiceBulkXml,
+    deriveCoretaxNitku22,
+    escapeXml,
+    normalizeCoretaxTin16,
+  } = await import('./erp-engine.ts');
+  const demo = createDemoWorkspace();
+
+  // 1. TIN 15 -> 16 normalization & 22-digit NITKU
+  const tin15 = normalizeCoretaxTin16('09.452.810.3-014.000');
+  assert.equal(tin15.tin16, '0094528103014000');
+  assert.equal(tin15.isValid, true);
+  assert.equal(tin15.wasLegacy15Converted, true);
+
+  const tin16 = normalizeCoretaxTin16('3275011204900003');
+  assert.equal(tin16.tin16, '3275011204900003');
+  assert.equal(tin16.isValid, true);
+  assert.equal(tin16.wasLegacy15Converted, false);
+
+  const tinEmpty = normalizeCoretaxTin16('');
+  assert.equal(tinEmpty.tin16, '0000000000000000');
+  assert.equal(tinEmpty.isValid, false);
+
+  const nitkuHq = deriveCoretaxNitku22(tin15.tin16, '');
+  assert.equal(nitkuHq.nitku22, '0094528103014000000000');
+  assert.equal(nitkuHq.isDefaultHq, true);
+  assert.equal(nitkuHq.isValid, true);
+
+  const nitkuBranch = deriveCoretaxNitku22(tin15.tin16, '000002');
+  assert.equal(nitkuBranch.nitku22, '0094528103014000000002');
+  assert.equal(nitkuBranch.isDefaultHq, false);
+
+  // 2. Strict XML escaping
+  assert.equal(escapeXml('PT Maju & Jaya <"Test"> \'OK\''), 'PT Maju &amp; Jaya &lt;&quot;Test&quot;&gt; &apos;OK&apos;');
+
+  // 3. SPT Rekonsiliasi XML
+  const recon = runVTaxFiscalReconciliation({
+    fiscalYear: 2026,
+    accounts: [
+      { code: '4101', name: 'Penjualan Barang Dagang', category: 'REVENUE', commercialAmount: 850_000_000, fiscalRuleCode: 'REVENUE_NON_FINAL' },
+      { code: '5101', name: 'HPP FIFO', category: 'COGS', commercialAmount: 470_000_000, fiscalRuleCode: 'DEDUCTIBLE_COGS' },
+    ],
+    taxRegime: 'PPH_BADAN_UMUM',
+  });
+  const sptXml = buildCoretaxSptWorksheetXml({
+    company: { ...demo.company, name: 'PT Kopi & Roastery <Nusantara>' },
+    reconciliation: recon,
+  });
+  assert.ok(sptXml.startsWith('<?xml version="1.0" encoding="UTF-8"?>'));
+  assert.match(sptXml, /<TIN>0094528103014000<\/TIN>/);
+  assert.match(sptXml, /<NITKU>0094528103014000000000<\/NITKU>/);
+  assert.match(sptXml, /<Name>PT Kopi &amp; Roastery &lt;Nusantara&gt;<\/Name>/);
+  assert.match(sptXml, /<TaxPayable>41800000<\/TaxPayable>/);
+
+  // 4. e-Faktur <TaxInvoiceBulk> XML from SALE journals
+  const fakturDppLain = buildCoretaxTaxInvoiceBulkXml({
+    company: demo.company,
+    journals: demo.journals,
+    fiscalYear: 2026,
+    vatMode: 'DPP_NILAI_LAIN_12',
+  });
+  assert.equal(fakturDppLain.invoiceCount, 2); // INV-2026-018 (460M) & INV-2026-074 (390M)
+  assert.equal(fakturDppLain.totalDpp, 850_000_000);
+  // 11/12 * 850M * 12% = 93,500,000
+  assert.equal(fakturDppLain.totalVat, 93_500_000);
+  assert.match(fakturDppLain.xml, /<TaxInvoiceBulk /);
+  assert.match(fakturDppLain.xml, /<TrxCode>04<\/TrxCode>/);
+  assert.match(fakturDppLain.xml, /<TaxInvoiceDate>2026-02-20<\/TaxInvoiceDate>/);
+  assert.match(fakturDppLain.xml, /<RefDesc>INV-2026-018<\/RefDesc>/);
+
+  const fakturStd11 = buildCoretaxTaxInvoiceBulkXml({
+    company: demo.company,
+    journals: demo.journals,
+    fiscalYear: 2026,
+    vatMode: 'STANDARD_11',
+  });
+  assert.equal(fakturStd11.totalVat, 93_500_000);
+  assert.match(fakturStd11.xml, /<TrxCode>01<\/TrxCode>/);
+
+  // 5. e-Bupot Dividen XML (28-419-01 & 411128-100)
+  const ownersWithTin = demo.owners.map((o, idx) => ({
+    ...o,
+    npwpOrNik: idx === 0 ? '3275011204900001' : '3275011204900002',
+  }));
+  const distTaxed = computeVEquityDistribution({
+    entityType: 'PT_UMUM',
+    fiscalYear: 2026,
+    netProfitAfterTax: 100_000_000,
+    retainedEarningsPct: 0,
+    reinvestDividendInId: false,
+    owners: ownersWithTin,
+  });
+  const ebupotRes = buildCoretaxDividendEbupotXml({
+    company: demo.company,
+    owners: ownersWithTin,
+    record: {
+      id: 'cls-taxed',
+      companyId: demo.company.id,
+      fiscalYear: 2026,
+      closingDate: '2026-12-31',
+      netProfitAfterTax: distTaxed.netProfitAfterTax,
+      retainedEarningsPct: distTaxed.retainedEarningsPct,
+      retainedEarningsAmount: distTaxed.retainedEarningsAmount,
+      distributableProfit: distTaxed.distributableProfit,
+      reinvestDividendInId: false,
+      totalPphWithheld: distTaxed.totalPphWithheld,
+      totalNetDistributed: distTaxed.totalNetDistributed,
+      journalReferenceNo: 'CLS-2026-8888',
+      allocations: distTaxed.allocations,
+      taxPaymentStatus: 'DISETOR',
+      taxPaidDate: '2026-12-31',
+      taxNtpn: 'NTPN-ABC12345',
+    },
+  });
+  assert.equal(ebupotRes.recordCount, 2);
+  assert.equal(ebupotRes.taxedCount, 2);
+  assert.equal(ebupotRes.totalGross, 100_000_000);
+  assert.equal(ebupotRes.totalTax, 10_000_000);
+  assert.match(ebupotRes.xml, /<TaxObjectCode>28-419-01<\/TaxObjectCode>/);
+  assert.match(ebupotRes.xml, /<KapKjs>411128-100<\/KapKjs>/);
+  assert.match(ebupotRes.xml, /<RecipientTIN>3275011204900001<\/RecipientTIN>/);
+  assert.match(ebupotRes.xml, /<NTPN>NTPN-ABC12345<\/NTPN>/);
+});
 
 

@@ -70,6 +70,11 @@
           "minLength": 0,
           "maxLength": 40
         },
+        "nitku": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 40
+        },
         "address": {
           "type": "string",
           "minLength": 0,
@@ -77,6 +82,29 @@
         },
         "fiscalYearStartMonth": {
           "type": "integer"
+        },
+        "subscription": {
+          "type": "object",
+          "properties": {
+            "plan": {
+              "type": "string",
+              "enum": ["PRO"]
+            },
+            "status": {
+              "type": "string",
+              "enum": ["TRIAL", "ACTIVE", "EXPIRED"]
+            },
+            "expiresAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "lastOrderId": {
+              "type": "string",
+              "minLength": 0,
+              "maxLength": 128
+            }
+          },
+          "required": ["plan", "status", "expiresAt", "lastOrderId"]
         },
         "createdAt": {
           "type": "string",
@@ -97,6 +125,7 @@
         "npwp",
         "address",
         "fiscalYearStartMonth",
+        "subscription",
         "createdAt",
         "updatedAt"
       ]
@@ -183,6 +212,11 @@
         "ownerTaxType": {
           "type": "string",
           "enum": ["WP_OP", "WP_BADAN"]
+        },
+        "npwpOrNik": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 40
         },
         "role": {
           "type": "string",
@@ -542,6 +576,15 @@
         "totalPphWithheld": {
           "type": "number"
         },
+        "totalNetDistributed": {
+          "type": "number"
+        },
+        "corporateTaxPayable": {
+          "type": "number"
+        },
+        "pph29Underpayment": {
+          "type": "number"
+        },
         "journalReferenceNo": {
           "type": "string",
           "minLength": 2,
@@ -551,7 +594,47 @@
           "type": "array",
           "description": "Alokasi dividen per pemilik (1 sampai 20 item)."
         },
+        "dividendPayoutStatus": {
+          "type": "string",
+          "enum": ["TERUTANG", "DIBAYAR", "NIHIL"]
+        },
+        "dividendPaidDate": {
+          "type": "string",
+          "maxLength": 10
+        },
+        "dividendPaymentMethod": {
+          "type": "string",
+          "enum": ["BANK", "CASH", ""]
+        },
+        "dividendSettlementRefNo": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "taxPaymentStatus": {
+          "type": "string",
+          "enum": ["TERUTANG", "DISETOR", "NIHIL"]
+        },
+        "taxPaidDate": {
+          "type": "string",
+          "maxLength": 10
+        },
+        "taxPaymentMethod": {
+          "type": "string",
+          "enum": ["BANK", "CASH", ""]
+        },
+        "taxNtpn": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "taxSettlementRefNo": {
+          "type": "string",
+          "maxLength": 60
+        },
         "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
           "type": "string",
           "format": "date-time"
         }
@@ -609,6 +692,10 @@
     "/users/{uid}/companies/{companyId}/closings/{closingId}": {
       "schema": { "$ref": "#/entities/ClosingDistribution" },
       "description": "Riwayat tutup buku dan pembagian dividen."
+    },
+    "/billingOrders/{orderId}": {
+      "schema": { "type": "object" },
+      "description": "Log order pembayaran Midtrans Snap (server-only via Firebase Admin SDK)."
     }
   }
 }

@@ -11,7 +11,8 @@ import {
 import type { JournalEntry, PaymentMethod } from '../../shared/erp-types';
 
 export const SalesView: React.FC = () => {
-  const { activeCompany, items, batches, stockMovements, journals, submitSale, notify } = useErp();
+  const { activeCompany, items, batches, stockMovements, journals, submitSale, guardProAction, notify } =
+    useErp();
   const [invoiceNo, setInvoiceNo] = useState(
     () => `INV-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${Date.now().toString().slice(-3)}`,
   );
@@ -72,6 +73,7 @@ export const SalesView: React.FC = () => {
       notify('error', preview.error);
       return;
     }
+    if (!guardProAction('Terbitkan Faktur Penjualan POS')) return;
     setSubmitting(true);
     try {
       const currentInvoiceNo = invoiceNo.trim();
@@ -118,6 +120,7 @@ export const SalesView: React.FC = () => {
 
   const handleRedownloadInvoice = (j: JournalEntry) => {
     if (!activeCompany) return;
+    if (!guardProAction('Unduh Invoice Penjualan (PDF)')) return;
     const rev = j.lines.filter((l) => l.accountCode === '4101').reduce((s, l) => s + l.credit, 0);
     const detectedPayment: PaymentMethod = j.lines.some((l) => l.accountCode === '1201' && l.debit > 0)
       ? 'CREDIT'
@@ -437,7 +440,7 @@ export const SalesView: React.FC = () => {
 };
 
 export const PurchasesView: React.FC = () => {
-  const { items, batches, submitPurchase, addInventoryItem, notify } = useErp();
+  const { items, batches, submitPurchase, addInventoryItem, guardProAction, notify } = useErp();
 
   const [itemId, setItemId] = useState(items[0]?.id ?? '');
   const [entryDate, setEntryDate] = useState(new Date().toISOString().slice(0, 10));
@@ -463,6 +466,7 @@ export const PurchasesView: React.FC = () => {
       notify('error', 'Tambahkan minimal 1 SKU barang terlebih dahulu.');
       return;
     }
+    if (!guardProAction('Catat Pembelian Stok FIFO')) return;
     setSubmitting(true);
     try {
       await submitPurchase({
@@ -485,6 +489,7 @@ export const PurchasesView: React.FC = () => {
 
   const handleAddSku = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!guardProAction('Tambah Master SKU Barang')) return;
     try {
       await addInventoryItem({
         sku: newSku,

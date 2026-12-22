@@ -41,6 +41,25 @@ service cloud.firestore {
         && getAfter(/databases/$(database)/documents/users/$(uid)/companies/$(companyId)).data.ownerUid == request.auth.uid;
     }
 
+    function hasActiveSubscription(uid, companyId) {
+      let companyData = getAfter(/databases/$(database)/documents/users/$(uid)/companies/$(companyId)).data;
+      return companyData.ownerUid == request.auth.uid
+        && companyData.subscription is map
+        && companyData.subscription.expiresAt is timestamp
+        && companyData.subscription.expiresAt > request.time
+        && companyData.subscription.status in ['ACTIVE', 'TRIAL'];
+    }
+
+    function isValidSubscription(sub) {
+      return sub is map
+        && sub.keys().hasAll(['plan', 'status', 'expiresAt', 'lastOrderId'])
+        && sub.keys().hasOnly(['plan', 'status', 'expiresAt', 'lastOrderId'])
+        && sub.plan == 'PRO'
+        && sub.status in ['TRIAL', 'ACTIVE', 'EXPIRED']
+        && sub.expiresAt is timestamp
+        && sub.lastOrderId is string && sub.lastOrderId.size() <= 128;
+    }
+
     // ---- Entity Validation Blueprints (No existing() / diff() inside) ----
     function isValidUserProfile(data, uid) {
       return data.keys().hasAll(['uid', 'email', 'displayName', 'createdAt', 'updatedAt'])
@@ -55,11 +74,11 @@ service cloud.firestore {
     function isValidCompany(data) {
       return data.keys().hasAll([
           'ownerUid', 'name', 'entityType', 'accountingStandard', 'inventoryMethod',
-          'taxRegime', 'npwp', 'address', 'fiscalYearStartMonth', 'createdAt', 'updatedAt'
+          'taxRegime', 'npwp', 'address', 'fiscalYearStartMonth', 'subscription', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
           'ownerUid', 'name', 'entityType', 'accountingStandard', 'inventoryMethod',
-          'taxRegime', 'npwp', 'address', 'fiscalYearStartMonth', 'createdAt', 'updatedAt'
+          'taxRegime', 'npwp', 'nitku', 'address', 'fiscalYearStartMonth', 'subscription', 'createdAt', 'updatedAt'
         ])
         && data.ownerUid is string && data.ownerUid == request.auth.uid && isValidId(data.ownerUid)
         && data.name is string && data.name.size() >= 2 && data.name.size() <= 180
@@ -68,8 +87,10 @@ service cloud.firestore {
         && data.inventoryMethod in ['FIFO']
         && data.taxRegime in ['UMKM_FINAL_05', 'PPH_BADAN_UMUM']
         && data.npwp is string && data.npwp.size() <= 40
+        && (!('nitku' in data) || (data.nitku is string && data.nitku.size() <= 40))
         && data.address is string && data.address.size() <= 300
         && data.fiscalYearStartMonth is int && data.fiscalYearStartMonth >= 1 && data.fiscalYearStartMonth <= 12
+        && isValidSubscription(data.subscription)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -99,13 +120,14 @@ service cloud.firestore {
           'profitSharePercentage', 'capitalContribution', 'createdAt'
         ])
         && data.keys().hasOnly([
-          'ownerUid', 'companyId', 'ownerName', 'ownerTaxType', 'role',
+          'ownerUid', 'companyId', 'ownerName', 'ownerTaxType', 'npwpOrNik', 'role',
           'profitSharePercentage', 'capitalContribution', 'createdAt'
         ])
         && data.ownerUid is string && data.ownerUid == request.auth.uid && isValidId(data.ownerUid)
         && data.companyId is string && data.companyId == companyId && isValidId(data.companyId)
         && data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 120
         && data.ownerTaxType in ['WP_OP', 'WP_BADAN']
+        && (!('npwpOrNik' in data) || (data.npwpOrNik is string && data.npwpOrNik.size() <= 40))
         && data.role is string && data.role.size() >= 1 && data.role.size() <= 80
         && data.profitSharePercentage is number && data.profitSharePercentage >= 0 && data.profitSharePercentage <= 100
         && isNonNegNumber(data.capitalContribution)
@@ -219,7 +241,11 @@ service cloud.firestore {
           'ownerUid', 'companyId', 'fiscalYear', 'closingDate',
           'netProfitAfterTax', 'retainedEarningsPct', 'retainedEarningsAmount',
           'distributableProfit', 'reinvestDividendInId', 'totalPphWithheld',
-          'journalReferenceNo', 'allocations', 'createdAt'
+          'totalNetDistributed', 'corporateTaxPayable', 'pph29Underpayment',
+          'journalReferenceNo', 'allocations',
+          'dividendPayoutStatus', 'dividendPaidDate', 'dividendPaymentMethod', 'dividendSettlementRefNo',
+          'taxPaymentStatus', 'taxPaidDate', 'taxPaymentMethod', 'taxNtpn', 'taxSettlementRefNo',
+          'createdAt', 'updatedAt'
         ])
         && data.ownerUid is string && data.ownerUid == request.auth.uid && isValidId(data.ownerUid)
         && data.companyId is string && data.companyId == companyId && isValidId(data.companyId)
@@ -231,10 +257,23 @@ service cloud.firestore {
         && isNonNegNumber(data.distributableProfit)
         && data.reinvestDividendInId is bool
         && isNonNegNumber(data.totalPphWithheld)
+        && (!('totalNetDistributed' in data) || isNonNegNumber(data.totalNetDistributed))
+        && (!('corporateTaxPayable' in data) || isNonNegNumber(data.corporateTaxPayable))
+        && (!('pph29Underpayment' in data) || isNonNegNumber(data.pph29Underpayment))
         && data.journalReferenceNo is string && data.journalReferenceNo.size() >= 2 && data.journalReferenceNo.size() <= 60
         && data.allocations is list && data.allocations.size() >= 1 && data.allocations.size() <= 20
         && data.allocations[0] is map
-        && data.createdAt is timestamp;
+        && (!('dividendPayoutStatus' in data) || data.dividendPayoutStatus in ['TERUTANG', 'DIBAYAR', 'NIHIL'])
+        && (!('dividendPaidDate' in data) || (data.dividendPaidDate is string && (data.dividendPaidDate == '' || isDateString(data.dividendPaidDate))))
+        && (!('dividendPaymentMethod' in data) || data.dividendPaymentMethod in ['BANK', 'CASH', ''])
+        && (!('dividendSettlementRefNo' in data) || (data.dividendSettlementRefNo is string && data.dividendSettlementRefNo.size() <= 60))
+        && (!('taxPaymentStatus' in data) || data.taxPaymentStatus in ['TERUTANG', 'DISETOR', 'NIHIL'])
+        && (!('taxPaidDate' in data) || (data.taxPaidDate is string && (data.taxPaidDate == '' || isDateString(data.taxPaidDate))))
+        && (!('taxPaymentMethod' in data) || data.taxPaymentMethod in ['BANK', 'CASH', ''])
+        && (!('taxNtpn' in data) || (data.taxNtpn is string && data.taxNtpn.size() <= 60))
+        && (!('taxSettlementRefNo' in data) || (data.taxSettlementRefNo is string && data.taxSettlementRefNo.size() <= 60))
+        && data.createdAt is timestamp
+        && (!('updatedAt' in data) || data.updatedAt is timestamp);
     }
 
     // ---- User Private Profile (PII Isolated) ----
@@ -262,14 +301,23 @@ service cloud.firestore {
         allow create: if isOwner(uid)
           && isValidId(companyId)
           && isValidCompany(incoming())
+          && incoming().subscription.status == 'TRIAL'
+          && incoming().subscription.lastOrderId == ''
+          && incoming().subscription.expiresAt > request.time
+          && incoming().subscription.expiresAt <= request.time + duration.value(15, 'd')
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
         allow update: if isOwner(uid)
           && isValidId(companyId)
           && isValidCompany(incoming())
+          && !incoming().diff(existing()).affectedKeys().hasAny(['subscription'])
           && incoming().diff(existing()).affectedKeys().hasOnly([
-            'name', 'entityType', 'accountingStandard', 'taxRegime', 'npwp', 'address', 'updatedAt'
+            'name', 'entityType', 'accountingStandard', 'taxRegime', 'npwp', 'nitku', 'address', 'updatedAt'
           ])
+          && existing().subscription is map
+          && existing().subscription.expiresAt is timestamp
+          && existing().subscription.expiresAt > request.time
+          && existing().subscription.status in ['ACTIVE', 'TRIAL']
           && incoming().ownerUid == existing().ownerUid
           && incoming().inventoryMethod == existing().inventoryMethod
           && incoming().createdAt == existing().createdAt
@@ -284,7 +332,8 @@ service cloud.firestore {
             && isValidId(companyId) && isValidId(accountId)
             && isValidChartOfAccount(incoming(), companyId)
             && incoming().createdAt == request.time
-            && companyExistsAndOwned(uid, companyId);
+            && companyExistsAndOwned(uid, companyId)
+            && hasActiveSubscription(uid, companyId);
           allow update, delete: if false;
         }
 
@@ -296,20 +345,23 @@ service cloud.firestore {
             && isValidId(companyId) && isValidId(ownerId)
             && isValidCompanyOwner(incoming(), companyId)
             && incoming().createdAt == request.time
-            && companyExistsAndOwned(uid, companyId);
+            && companyExistsAndOwned(uid, companyId)
+            && hasActiveSubscription(uid, companyId);
           allow update: if isOwner(uid)
             && isValidId(companyId) && isValidId(ownerId)
             && isValidCompanyOwner(incoming(), companyId)
             && incoming().diff(existing()).affectedKeys().hasOnly([
-              'ownerName', 'ownerTaxType', 'role', 'profitSharePercentage', 'capitalContribution'
+              'ownerName', 'ownerTaxType', 'npwpOrNik', 'role', 'profitSharePercentage', 'capitalContribution'
             ])
             && incoming().ownerUid == existing().ownerUid
             && incoming().companyId == existing().companyId
             && incoming().createdAt == existing().createdAt
-            && companyExistsAndOwned(uid, companyId);
+            && companyExistsAndOwned(uid, companyId)
+            && hasActiveSubscription(uid, companyId);
           allow delete: if isOwner(uid)
             && isValidId(companyId) && isValidId(ownerId)
-            && companyExistsAndOwned(uid, companyId);
+            && companyExistsAndOwned(uid, companyId)
+            && hasActiveSubscription(uid, companyId);
         }
 
         // ---- Inventory Items (SKU & Minimum Stock) ----
@@ -321,7 +373,8 @@ service cloud.firestore {
             && isValidInventoryItem(incoming(), companyId)
             && incoming().createdAt == request.time
             && incoming().updatedAt == request.time
-            && companyExistsAndOwned(uid, companyId);
+            && companyExistsAndOwned(uid, companyId)
+            && hasActiveSubscription(uid, companyId);
           allow update: if isOwner(uid)
             && isValidId(companyId) && isValidId(itemId)
             && isValidInventoryItem(incoming(), companyId)
@@ -333,7 +386,8 @@ service cloud.firestore {
             && incoming().sku == existing().sku
             && incoming().createdAt == existing().createdAt
             && incoming().updatedAt == request.time
-            && companyExistsAndOwned(uid, companyId);
+            && companyExistsAndOwned(uid, companyId)
+            && hasActiveSubscription(uid, companyId);
           allow delete: if false;
         }
 
@@ -345,7 +399,8 @@ service cloud.firestore {
             && isValidId(companyId) && isValidId(batchId)
             && isValidInventoryBatch(incoming(), companyId)
             && incoming().createdAt == request.time
-            && companyExistsAndOwned(uid, companyId);
+            && companyExistsAndOwned(uid, companyId)
+            && hasActiveSubscription(uid, companyId);
           allow update: if isOwner(uid)
             && isValidId(companyId) && isValidId(batchId)
             && isValidInventoryBatch(incoming(), companyId)
@@ -355,7 +410,8 @@ service cloud.firestore {
             && incoming().companyId == existing().companyId
             && incoming().itemId == existing().itemId
             && incoming().createdAt == existing().createdAt
-            && companyExistsAndOwned(uid, companyId);
+            && companyExistsAndOwned(uid, companyId)
+            && hasActiveSubscription(uid, companyId);
           allow delete: if false;
         }
 
@@ -367,7 +423,8 @@ service cloud.firestore {
             && isValidId(companyId) && isValidId(movementId)
             && isValidStockMovement(incoming(), companyId)
             && incoming().createdAt == request.time
-            && companyExistsAndOwned(uid, companyId);
+            && companyExistsAndOwned(uid, companyId)
+            && hasActiveSubscription(uid, companyId);
           allow update, delete: if false;
         }
 
@@ -379,11 +436,12 @@ service cloud.firestore {
             && isValidId(companyId) && isValidId(journalId)
             && isValidJournalEntry(incoming(), companyId)
             && incoming().createdAt == request.time
-            && companyExistsAndOwned(uid, companyId);
+            && companyExistsAndOwned(uid, companyId)
+            && hasActiveSubscription(uid, companyId);
           allow update, delete: if false;
         }
 
-        // ---- Closing & Dividend Distributions (Append-Only) ----
+        // ---- Closing & Dividend Distributions (Tracked Lifecycle) ----
         match /closings/{closingId} {
           allow get: if isOwner(uid) && isValidId(companyId) && isValidId(closingId);
           allow list: if isOwner(uid) && existing().ownerUid == request.auth.uid;
@@ -391,10 +449,50 @@ service cloud.firestore {
             && isValidId(companyId) && isValidId(closingId)
             && isValidClosingDistribution(incoming(), companyId)
             && incoming().createdAt == request.time
-            && companyExistsAndOwned(uid, companyId);
-          allow update, delete: if false;
+            && (!('updatedAt' in incoming()) || incoming().updatedAt == request.time)
+            && companyExistsAndOwned(uid, companyId)
+            && hasActiveSubscription(uid, companyId);
+          allow update: if isOwner(uid)
+            && isValidId(companyId) && isValidId(closingId)
+            && isValidClosingDistribution(incoming(), companyId)
+            && incoming().ownerUid == existing().ownerUid
+            && incoming().companyId == existing().companyId
+            && incoming().fiscalYear == existing().fiscalYear
+            && incoming().closingDate == existing().closingDate
+            && incoming().journalReferenceNo == existing().journalReferenceNo
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && (
+              (
+                (!('dividendPayoutStatus' in existing()) || existing().dividendPayoutStatus == 'TERUTANG')
+                && incoming().dividendPayoutStatus == 'DIBAYAR'
+                && isDateString(incoming().dividendPaidDate)
+                && incoming().dividendPaymentMethod in ['BANK', 'CASH']
+                && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'dividendPayoutStatus', 'dividendPaidDate', 'dividendPaymentMethod', 'dividendSettlementRefNo', 'updatedAt'
+                ])
+              )
+              ||
+              (
+                (!('taxPaymentStatus' in existing()) || existing().taxPaymentStatus == 'TERUTANG')
+                && incoming().taxPaymentStatus == 'DISETOR'
+                && isDateString(incoming().taxPaidDate)
+                && incoming().taxPaymentMethod in ['BANK', 'CASH']
+                && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'taxPaymentStatus', 'taxPaidDate', 'taxPaymentMethod', 'taxNtpn', 'taxSettlementRefNo', 'updatedAt'
+                ])
+              )
+            )
+            && companyExistsAndOwned(uid, companyId)
+            && hasActiveSubscription(uid, companyId);
+          allow delete: if false;
         }
       }
+    }
+
+    // Server-only Midtrans billing order log (Admin SDK bypasses rules)
+    match /billingOrders/{orderId} {
+      allow read, write: if false;
     }
   }
 }

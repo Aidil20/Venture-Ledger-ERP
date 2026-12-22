@@ -3,11 +3,23 @@ import type {
   AccountingStandard,
   BalanceSheetReport,
   CashAccountFilter,
+  CashEquivalentAccountBalance,
+  CashFlowActivityCategory,
+  CashFlowStatementLine,
+  CashFlowStatementReport,
   ChartOfAccount,
+  ClosingDividendStatus,
   ClosingHistoryRecord,
+  ClosingSettlementMethod,
+  ClosingTaxStatus,
   CoaTemplateItem,
   CompanyOwner,
   CompanyProfile,
+  CoretaxDividendEbupotResult,
+  CoretaxNitkuDerivation,
+  CoretaxTaxInvoiceBulkResult,
+  CoretaxTinNormalization,
+  CoretaxVatCalculationMode,
   DailyStockMutationReport,
   DailyStockMutationRow,
   EntityType,
@@ -520,6 +532,353 @@ export function generateBalanceSheet(
   };
 }
 
+const CASH_EQUIVALENT_CODES = ['1101', '1102'] as const;
+const CASH_EQUIVALENT_SET = new Set<string>(CASH_EQUIVALENT_CODES);
+
+function classifyCashFlowActivity(
+  accountCode: string,
+  referenceType: JournalEntry['referenceType'],
+): CashFlowActivityCategory {
+  if (accountCode.startsWith('16') || accountCode === '4202') {
+    return 'INVESTING';
+  }
+  if (
+    accountCode.startsWith('31') ||
+    accountCode.startsWith('32') ||
+    accountCode.startsWith('33') ||
+    accountCode.startsWith('34') ||
+    accountCode === '2205'
+  ) {
+    return 'FINANCING';
+  }
+  if (referenceType === 'CLOSING' && !accountCode.startsWith('2202') && !accountCode.startsWith('62')) {
+    return 'FINANCING';
+  }
+  return 'OPERATING';
+}
+
+function formatCashFlowLineMeta(
+  accountCode: string,
+  accountName: string,
+  activity: CashFlowActivityCategory,
+  direction: 'INFLOW' | 'OUTFLOW',
+  standard: AccountingStandard,
+): { reportCode: string; lineItem: string } {
+  if (standard === 'SAK_EMKM') {
+    if (activity === 'OPERATING') {
+      if (direction === 'INFLOW') {
+        return { reportCode: 'AK-OP-01', lineItem: 'Penerimaan Kas dari Pelanggan & Operasi' };
+      }
+      if (accountCode.startsWith('13') || accountCode.startsWith('21') || accountCode.startsWith('51')) {
+        return { reportCode: 'AK-OP-02', lineItem: 'Pembayaran Kas kepada Pemasok Persediaan' };
+      }
+      if (accountCode.startsWith('62') || accountCode === '2201' || accountCode === '2202' || accountCode.startsWith('15')) {
+        return { reportCode: 'AK-OP-04', lineItem: 'Pembayaran Pajak Penghasilan & PPN' };
+      }
+      return { reportCode: 'AK-OP-03', lineItem: 'Pembayaran Kas untuk Beban Usaha & Gaji' };
+    }
+    if (activity === 'INVESTING') {
+      return direction === 'INFLOW'
+        ? { reportCode: 'AK-INV-01', lineItem: 'Penerimaan Kas dari Aktivitas Investasi' }
+        : { reportCode: 'AK-INV-02', lineItem: 'Pengeluaran Kas untuk Aset Tetap & Investasi' };
+    }
+    return direction === 'INFLOW'
+      ? { reportCode: 'AK-FIN-01', lineItem: 'Penerimaan Kas dari Modal & Pendanaan' }
+      : { reportCode: 'AK-FIN-02', lineItem: 'Pembayaran Dividen / Prive & Pendanaan' };
+  }
+
+  // SAK_EP (Rinci) — preserve COA code and descriptive cash flow label
+  if (accountCode === '4101') {
+    return { reportCode: accountCode, lineItem: 'Penerimaan Kas dari Penjualan Barang Dagang' };
+  }
+  if (accountCode === '1201') {
+    return {
+      reportCode: accountCode,
+      lineItem: direction === 'INFLOW' ? 'Penerimaan Pelunasan Piutang Usaha' : 'Uang Muka / Penyesuaian Piutang Usaha',
+    };
+  }
+  if (accountCode === '1301') {
+    return {
+      reportCode: accountCode,
+      lineItem: direction === 'OUTFLOW' ? 'Pembayaran Kas untuk Pembelian Persediaan' : 'Pengembalian Kas dari Retur Pembelian',
+    };
+  }
+  if (accountCode === '2101') {
+    return {
+      reportCode: accountCode,
+      lineItem: direction === 'OUTFLOW' ? 'Pembayaran Utang Usaha kepada Pemasok' : 'Penerimaan Kas Terkait Utang Usaha',
+    };
+  }
+  if (accountCode === '4201') {
+    return { reportCode: accountCode, lineItem: 'Penerimaan Bunga Deposito / Jasa Giro Bank' };
+  }
+  if (accountCode === '4202') {
+    return { reportCode: accountCode, lineItem: 'Penerimaan Dividen Investasi Saham DN' };
+  }
+  if (accountCode.startsWith('16')) {
+    return {
+      reportCode: accountCode,
+      lineItem: direction === 'OUTFLOW' ? `Perolehan ${accountName}` : `Pelepasan ${accountName}`,
+    };
+  }
+  if (accountCode.startsWith('31')) {
+    return {
+      reportCode: accountCode,
+      lineItem: direction === 'INFLOW' ? `Setoran ${accountName}` : `Penarikan ${accountName}`,
+    };
+  }
+  if (accountCode === '2205' || accountCode.startsWith('34') || accountCode.startsWith('32')) {
+    return {
+      reportCode: accountCode,
+      lineItem: direction === 'OUTFLOW' ? `Pembayaran ${accountName}` : `Penerimaan Terkait ${accountName}`,
+    };
+  }
+  if (accountCode.startsWith('6')) {
+    return {
+      reportCode: accountCode,
+      lineItem: direction === 'OUTFLOW' ? `Pembayaran ${accountName}` : `Pengembalian ${accountName}`,
+    };
+  }
+  return {
+    reportCode: accountCode,
+    lineItem: direction === 'INFLOW' ? `Penerimaan Kas — ${accountName}` : `Pengeluaran Kas — ${accountName}`,
+  };
+}
+
+export function generateCashFlowStatement(
+  accounts: ChartOfAccount[],
+  entries: JournalEntry[],
+  standard: AccountingStandard,
+  startDate: string,
+  endDate: string,
+): CashFlowStatementReport {
+  const accountByCode = new Map(accounts.map((a) => [a.code, a]));
+
+  const cashAccountState = new Map<string, { code: string; name: string; opening: number; periodNet: number }>();
+  for (const code of CASH_EQUIVALENT_CODES) {
+    const acc = accountByCode.get(code);
+    cashAccountState.set(code, {
+      code,
+      name: acc?.name ?? (code === '1101' ? 'Kas Operasional' : 'Bank Operasional'),
+      opening: 0,
+      periodNet: 0,
+    });
+  }
+
+  const groupedLines = new Map<string, CashFlowStatementLine>();
+
+  const pushFlowAmount = (
+    accountCode: string,
+    accountName: string,
+    referenceType: JournalEntry['referenceType'],
+    signedCashDelta: number,
+  ) => {
+    if (Math.abs(signedCashDelta) < 0.001) return;
+    const direction: 'INFLOW' | 'OUTFLOW' = signedCashDelta >= 0 ? 'INFLOW' : 'OUTFLOW';
+    const activity = classifyCashFlowActivity(accountCode, referenceType);
+    const { reportCode, lineItem } = formatCashFlowLineMeta(
+      accountCode,
+      accountName,
+      activity,
+      direction,
+      standard,
+    );
+    const key = `${activity}|${direction}|${reportCode}|${lineItem}`;
+    const existing = groupedLines.get(key);
+    const absAmount = Math.abs(signedCashDelta);
+    if (existing) {
+      existing.amount = round2(existing.amount + absAmount);
+    } else {
+      groupedLines.set(key, {
+        reportCode,
+        lineItem,
+        activity,
+        direction,
+        amount: round2(absAmount),
+      });
+    }
+  };
+
+  for (const entry of entries) {
+    if (entry.entryDate > endDate) continue;
+
+    const cashLines = entry.lines.filter((l) => CASH_EQUIVALENT_SET.has(l.accountCode));
+    if (cashLines.length === 0) continue;
+
+    // Entries prior to startDate OR explicit OPENING entries within the period seed opening cash & equivalents
+    const isOpeningSeed =
+      entry.entryDate < startDate ||
+      (entry.entryDate >= startDate && entry.entryDate <= endDate && entry.referenceType === 'OPENING');
+
+    if (isOpeningSeed) {
+      for (const line of cashLines) {
+        const state = cashAccountState.get(line.accountCode);
+        if (state) {
+          state.opening = round2(state.opening + line.debit - line.credit);
+        }
+      }
+      continue;
+    }
+
+    // Track per-account period net change (including internal 1101 <-> 1102 transfers)
+    let netCashDelta = 0;
+    for (const line of cashLines) {
+      const delta = round2(line.debit - line.credit);
+      netCashDelta = round2(netCashDelta + delta);
+      const state = cashAccountState.get(line.accountCode);
+      if (state) {
+        state.periodNet = round2(state.periodNet + delta);
+      }
+    }
+
+    // Internal transfer between Kas (1101) and Bank (1102): net change to total Kas & Setara Kas is 0
+    if (Math.abs(netCashDelta) < 0.001) {
+      continue;
+    }
+
+    const nonCashLines = entry.lines.filter((l) => !CASH_EQUIVALENT_SET.has(l.accountCode));
+    if (nonCashLines.length === 0) {
+      continue;
+    }
+
+    // Special exact attribution for mixed-settlement SALE / PURCHASE journals
+    if (entry.referenceType === 'SALE' && netCashDelta > 0) {
+      const revenueLines = nonCashLines.filter((l) => {
+        const acc = accountByCode.get(l.accountCode);
+        return (acc?.category === 'REVENUE' || l.accountCode.startsWith('4')) && l.credit > l.debit;
+      });
+      if (revenueLines.length > 0) {
+        const totalRevCredit = revenueLines.reduce((s, l) => s + (l.credit - l.debit), 0);
+        let allocated = 0;
+        revenueLines.forEach((l, idx) => {
+          const share =
+            idx === revenueLines.length - 1
+              ? round2(netCashDelta - allocated)
+              : round2((netCashDelta * (l.credit - l.debit)) / totalRevCredit);
+          allocated = round2(allocated + share);
+          pushFlowAmount(l.accountCode, l.accountName, entry.referenceType, share);
+        });
+        continue;
+      }
+    }
+
+    if (entry.referenceType === 'PURCHASE' && netCashDelta < 0) {
+      const inventoryLines = nonCashLines.filter(
+        (l) => (l.accountCode === '1301' || l.accountCode.startsWith('13')) && l.debit > l.credit,
+      );
+      if (inventoryLines.length > 0) {
+        const totalInvDebit = inventoryLines.reduce((s, l) => s + (l.debit - l.credit), 0);
+        let allocated = 0;
+        inventoryLines.forEach((l, idx) => {
+          const share =
+            idx === inventoryLines.length - 1
+              ? round2(netCashDelta - allocated)
+              : round2((netCashDelta * (l.debit - l.credit)) / totalInvDebit);
+          allocated = round2(allocated + share);
+          pushFlowAmount(l.accountCode, l.accountName, entry.referenceType, share);
+        });
+        continue;
+      }
+    }
+
+    // General double-entry attribution: match counterparty lines whose cash-effect sign agrees with netCashDelta
+    const sameSignLines = nonCashLines
+      .map((l) => ({
+        line: l,
+        cpCashEffect: round2(l.credit - l.debit),
+      }))
+      .filter((item) =>
+        netCashDelta > 0 ? item.cpCashEffect > 0.001 : item.cpCashEffect < -0.001,
+      );
+
+    if (sameSignLines.length > 0) {
+      const totalSameSign = sameSignLines.reduce((s, item) => s + item.cpCashEffect, 0);
+      let allocated = 0;
+      sameSignLines.forEach((item, idx) => {
+        const share =
+          idx === sameSignLines.length - 1
+            ? round2(netCashDelta - allocated)
+            : round2((netCashDelta * item.cpCashEffect) / totalSameSign);
+        allocated = round2(allocated + share);
+        pushFlowAmount(item.line.accountCode, item.line.accountName, entry.referenceType, share);
+      });
+    } else {
+      const primary = nonCashLines[0];
+      pushFlowAmount(primary.accountCode, primary.accountName, entry.referenceType, netCashDelta);
+    }
+  }
+
+  const allLines = Array.from(groupedLines.values())
+    .filter((l) => Math.abs(l.amount) > 0.001)
+    .sort((a, b) => {
+      if (a.direction !== b.direction) return a.direction === 'INFLOW' ? -1 : 1;
+      return a.reportCode.localeCompare(b.reportCode);
+    });
+
+  const operatingLines = allLines
+    .filter((l) => l.activity === 'OPERATING')
+    .map((l) => ({ ...l, amount: roundRupiah(l.amount) }));
+  const investingLines = allLines
+    .filter((l) => l.activity === 'INVESTING')
+    .map((l) => ({ ...l, amount: roundRupiah(l.amount) }));
+  const financingLines = allLines
+    .filter((l) => l.activity === 'FINANCING')
+    .map((l) => ({ ...l, amount: roundRupiah(l.amount) }));
+
+  const sumNet = (lines: CashFlowStatementLine[]) =>
+    roundRupiah(
+      lines.reduce((s, l) => s + (l.direction === 'INFLOW' ? l.amount : -l.amount), 0),
+    );
+
+  const netOperatingCash = sumNet(operatingLines);
+  const netInvestingCash = sumNet(investingLines);
+  const netFinancingCash = sumNet(financingLines);
+  const netCashChange = roundRupiah(netOperatingCash + netInvestingCash + netFinancingCash);
+
+  const cashEquivalentsBreakdown: CashEquivalentAccountBalance[] = CASH_EQUIVALENT_CODES.map((code) => {
+    const state = cashAccountState.get(code)!;
+    const openingBalance = roundRupiah(state.opening);
+    const netChange = roundRupiah(state.periodNet);
+    return {
+      code: state.code,
+      name: state.name,
+      openingBalance,
+      netChange,
+      endingBalance: roundRupiah(openingBalance + netChange),
+    };
+  });
+
+  const openingCashAndEquivalents = roundRupiah(
+    cashEquivalentsBreakdown.reduce((s, item) => s + item.openingBalance, 0),
+  );
+  const endingCashAndEquivalents = roundRupiah(openingCashAndEquivalents + netCashChange);
+
+  const bsMap = buildAccountActivityMap(accounts, entries, undefined, endDate);
+  const balanceSheetCashAndEquivalents = roundRupiah(
+    CASH_EQUIVALENT_CODES.reduce((s, code) => s + (bsMap.get(code) ?? 0), 0),
+  );
+  const difference = roundRupiah(endingCashAndEquivalents - balanceSheetCashAndEquivalents);
+
+  return {
+    standard,
+    startDate,
+    endDate,
+    operatingLines,
+    investingLines,
+    financingLines,
+    netOperatingCash,
+    netInvestingCash,
+    netFinancingCash,
+    netCashChange,
+    openingCashAndEquivalents,
+    endingCashAndEquivalents,
+    cashEquivalentsBreakdown,
+    balanceSheetCashAndEquivalents,
+    isReconciled: Math.abs(difference) < 1,
+    difference,
+  };
+}
+
 export interface VTaxAccountInput {
   code: string;
   name: string;
@@ -746,6 +1105,160 @@ export function computeVEquityDistribution(params: {
     totalNetDistributed,
     allocations,
   };
+}
+
+export interface NormalizedClosingRecord extends ClosingHistoryRecord {
+  totalNetDistributed: number;
+  corporateTaxPayable: number;
+  pph29Underpayment: number;
+  totalTaxObligation: number;
+  dividendPayoutStatus: ClosingDividendStatus;
+  taxPaymentStatus: ClosingTaxStatus;
+}
+
+export function normalizeClosingRecord(record: ClosingHistoryRecord): NormalizedClosingRecord {
+  const totalNetDistributed = roundRupiah(
+    record.totalNetDistributed ?? Math.max(0, record.distributableProfit - record.totalPphWithheld),
+  );
+  const corporateTaxPayable = roundRupiah(record.corporateTaxPayable ?? 0);
+  const pph29Underpayment = roundRupiah(record.pph29Underpayment ?? corporateTaxPayable);
+  const totalTaxObligation = roundRupiah(record.totalPphWithheld + pph29Underpayment);
+
+  const dividendPayoutStatus: ClosingDividendStatus =
+    record.dividendPayoutStatus ?? (totalNetDistributed > 0 ? 'TERUTANG' : 'NIHIL');
+  const taxPaymentStatus: ClosingTaxStatus =
+    record.taxPaymentStatus ?? (totalTaxObligation > 0 ? 'TERUTANG' : 'NIHIL');
+
+  return {
+    ...record,
+    totalNetDistributed,
+    corporateTaxPayable,
+    pph29Underpayment,
+    totalTaxObligation,
+    dividendPayoutStatus,
+    taxPaymentStatus,
+    dividendPaidDate: record.dividendPaidDate ?? '',
+    dividendPaymentMethod: record.dividendPaymentMethod ?? '',
+    dividendSettlementRefNo: record.dividendSettlementRefNo ?? '',
+    taxPaidDate: record.taxPaidDate ?? '',
+    taxPaymentMethod: record.taxPaymentMethod ?? '',
+    taxNtpn: record.taxNtpn ?? '',
+    taxSettlementRefNo: record.taxSettlementRefNo ?? '',
+  };
+}
+
+export interface ClosingTrackingSummary {
+  totalClosings: number;
+  totalGrossDividend: number;
+  totalNetPaid: number;
+  totalNetPayable: number;
+  totalTaxWithheld: number;
+  totalTaxSettled: number;
+  totalTaxPayable: number;
+}
+
+export function computeClosingTrackingSummary(
+  records: ClosingHistoryRecord[],
+): ClosingTrackingSummary {
+  let totalGrossDividend = 0;
+  let totalNetPaid = 0;
+  let totalNetPayable = 0;
+  let totalTaxWithheld = 0;
+  let totalTaxSettled = 0;
+  let totalTaxPayable = 0;
+
+  for (const raw of records) {
+    const rec = normalizeClosingRecord(raw);
+    totalGrossDividend = roundRupiah(totalGrossDividend + rec.distributableProfit);
+    if (rec.dividendPayoutStatus === 'DIBAYAR') {
+      totalNetPaid = roundRupiah(totalNetPaid + rec.totalNetDistributed);
+    } else if (rec.dividendPayoutStatus === 'TERUTANG') {
+      totalNetPayable = roundRupiah(totalNetPayable + rec.totalNetDistributed);
+    }
+
+    totalTaxWithheld = roundRupiah(totalTaxWithheld + rec.totalPphWithheld);
+    if (rec.taxPaymentStatus === 'DISETOR') {
+      totalTaxSettled = roundRupiah(totalTaxSettled + rec.totalTaxObligation);
+    } else if (rec.taxPaymentStatus === 'TERUTANG') {
+      totalTaxPayable = roundRupiah(totalTaxPayable + rec.totalTaxObligation);
+    }
+  }
+
+  return {
+    totalClosings: records.length,
+    totalGrossDividend,
+    totalNetPaid,
+    totalNetPayable,
+    totalTaxWithheld,
+    totalTaxSettled,
+    totalTaxPayable,
+  };
+}
+
+export function buildClosingDividendPayoutJournalLines(
+  netDividendAmount: number,
+  paymentMethod: ClosingSettlementMethod,
+): Omit<JournalLine, 'id'>[] {
+  const amount = round2(netDividendAmount);
+  if (amount <= 0) {
+    throw new Error('Nominal pencairan dividen neto harus lebih besar dari 0.');
+  }
+  const settlement = getSettlementAccount(paymentMethod, 'EXPENSE');
+  const lines = [
+    {
+      accountCode: '2205',
+      accountName: 'Utang Dividen / Bagi Hasil',
+      debit: amount,
+      credit: 0,
+    },
+    {
+      accountCode: settlement.code,
+      accountName: settlement.name,
+      debit: 0,
+      credit: amount,
+    },
+  ];
+  assertBalancedJournal(lines);
+  return lines;
+}
+
+export function buildClosingTaxSettlementJournalLines(
+  pphWithheldAmount: number,
+  corporateTaxAmount: number,
+  paymentMethod: ClosingSettlementMethod,
+): Omit<JournalLine, 'id'>[] {
+  const withheld = round2(Math.max(0, pphWithheldAmount));
+  const corpTax = round2(Math.max(0, corporateTaxAmount));
+  const totalOut = round2(withheld + corpTax);
+  if (totalOut <= 0) {
+    throw new Error('Tidak ada nominal pajak terutang untuk disetor.');
+  }
+  const settlement = getSettlementAccount(paymentMethod, 'EXPENSE');
+  const lines: Omit<JournalLine, 'id'>[] = [];
+  if (withheld > 0) {
+    lines.push({
+      accountCode: '2202',
+      accountName: 'Utang PPh',
+      debit: withheld,
+      credit: 0,
+    });
+  }
+  if (corpTax > 0) {
+    lines.push({
+      accountCode: '6201',
+      accountName: 'Beban Pajak Penghasilan',
+      debit: corpTax,
+      credit: 0,
+    });
+  }
+  lines.push({
+    accountCode: settlement.code,
+    accountName: settlement.name,
+    debit: 0,
+    credit: totalOut,
+  });
+  assertBalancedJournal(lines);
+  return lines;
 }
 
 export function formatIDR(amount: number, showSign = false): string {
@@ -1119,6 +1632,370 @@ export function buildCoretaxCsv(reconciliation: FiscalReconciliationResult, comp
   lines.push(['PPh Pasal 29 Kurang Bayar', reconciliation.pph29Underpayment].map(escapeCsvCell).join(','));
   lines.push(['Dasar Aturan', reconciliation.appliedRule].map(escapeCsvCell).join(','));
   return '\uFEFF' + lines.join('\r\n');
+}
+
+export function escapeXml(value: string | number | null | undefined): string {
+  const cleaned = String(value ?? '').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '');
+  return cleaned
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function fmtXmlDecimal(value: number): string {
+  const rounded = round2(Number.isFinite(value) ? value : 0);
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(2);
+}
+
+export function normalizeCoretaxTin16(raw?: string | null): CoretaxTinNormalization {
+  const rawDigits = String(raw ?? '').replace(/\D/g, '');
+  if (rawDigits.length === 16) {
+    return {
+      tin16: rawDigits,
+      rawDigits,
+      isValid: true,
+      wasLegacy15Converted: false,
+      formattedNote: 'NPWP 16-Digit / NIK Valid Coretax',
+    };
+  }
+  if (rawDigits.length === 15) {
+    return {
+      tin16: `0${rawDigits}`,
+      rawDigits,
+      isValid: true,
+      wasLegacy15Converted: true,
+      formattedNote: 'NPWP 15-Digit dikonversi otomatis ke 16-Digit (awalan 0)',
+    };
+  }
+  if (rawDigits.length === 22) {
+    return {
+      tin16: rawDigits.slice(0, 16),
+      rawDigits,
+      isValid: true,
+      wasLegacy15Converted: false,
+      formattedNote: '16-Digit TIN diambil dari 16 digit pertama NITKU',
+    };
+  }
+  return {
+    tin16: rawDigits.length > 0 ? rawDigits.padStart(16, '0').slice(0, 16) : '0000000000000000',
+    rawDigits,
+    isValid: false,
+    wasLegacy15Converted: false,
+    formattedNote:
+      rawDigits.length === 0
+        ? 'NPWP/NIK belum diisi (placeholder 0000000000000000)'
+        : `Panjang digit tidak standar (${rawDigits.length} digit; wajib 15 atau 16 digit)`,
+  };
+}
+
+export function deriveCoretaxNitku22(
+  tin16: string,
+  explicitNitku?: string | null,
+): CoretaxNitkuDerivation {
+  const cleanTin = tin16.replace(/\D/g, '').padStart(16, '0').slice(0, 16);
+  const cleanExplicit = String(explicitNitku ?? '').replace(/\D/g, '');
+  const hasRealTin = cleanTin !== '0000000000000000';
+
+  if (cleanExplicit.length === 22) {
+    return {
+      nitku22: cleanExplicit,
+      isDefaultHq: cleanExplicit.endsWith('000000'),
+      isValid: true,
+    };
+  }
+  if (cleanExplicit.length === 6) {
+    return {
+      nitku22: `${cleanTin}${cleanExplicit}`,
+      isDefaultHq: cleanExplicit === '000000',
+      isValid: hasRealTin,
+    };
+  }
+  return {
+    nitku22: `${cleanTin}000000`,
+    isDefaultHq: true,
+    isValid: hasRealTin && cleanExplicit.length === 0,
+  };
+}
+
+export function buildCoretaxSptWorksheetXml(params: {
+  company: CompanyProfile;
+  reconciliation: FiscalReconciliationResult;
+  explicitTin16?: string;
+  explicitNitku22?: string;
+}): string {
+  const { company, reconciliation, explicitTin16, explicitNitku22 } = params;
+  const tinNorm = normalizeCoretaxTin16(explicitTin16 || company.npwp);
+  const nitkuNorm = deriveCoretaxNitku22(tinNorm.tin16, explicitNitku22 ?? company.nitku);
+
+  const worksheetLinesXml = reconciliation.worksheet
+    .map(
+      (row) => `      <WorksheetLine>
+        <AccountCode>${escapeXml(row.code)}</AccountCode>
+        <AccountName>${escapeXml(row.accountName)}</AccountName>
+        <Category>${escapeXml(row.category)}</Category>
+        <CommercialAmount>${fmtXmlDecimal(row.commercial)}</CommercialAmount>
+        <PositiveCorrection>${fmtXmlDecimal(row.positiveCorrection)}</PositiveCorrection>
+        <NegativeCorrection>${fmtXmlDecimal(row.negativeCorrection)}</NegativeCorrection>
+        <FiscalAmount>${fmtXmlDecimal(row.fiscal)}</FiscalAmount>
+        <AdjustmentType>${escapeXml(row.adjustmentType)}</AdjustmentType>
+        <LegalCitation>${escapeXml(row.legalCitation)}</LegalCitation>
+      </WorksheetLine>`,
+    )
+    .join('\n');
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<CoretaxSptSubmission schemaVersion="1.0" generator="VentureLedger ERP">
+  <TaxpayerIdentity>
+    <TIN>${escapeXml(tinNorm.tin16)}</TIN>
+    <NITKU>${escapeXml(nitkuNorm.nitku22)}</NITKU>
+    <Name>${escapeXml(company.name)}</Name>
+    <EntityType>${escapeXml(company.entityType)}</EntityType>
+    <TaxRegime>${escapeXml(reconciliation.taxRegime)}</TaxRegime>
+    <FiscalYear>${reconciliation.fiscalYear}</FiscalYear>
+  </TaxpayerIdentity>
+  <FiscalReconciliation>
+    <GrossTurnover>${fmtXmlDecimal(reconciliation.grossTurnover)}</GrossTurnover>
+    <CommercialNetProfit>${fmtXmlDecimal(reconciliation.commercialNetProfit)}</CommercialNetProfit>
+    <TotalPositiveCorrection>${fmtXmlDecimal(reconciliation.totalPositiveCorrection)}</TotalPositiveCorrection>
+    <TotalNegativeCorrection>${fmtXmlDecimal(reconciliation.totalNegativeCorrection)}</TotalNegativeCorrection>
+    <FiscalNetProfit>${fmtXmlDecimal(reconciliation.fiscalNetProfit)}</FiscalNetProfit>
+    <AppliedRule>${escapeXml(reconciliation.appliedRule)}</AppliedRule>
+    <WorksheetLines>
+${worksheetLinesXml}
+    </WorksheetLines>
+  </FiscalReconciliation>
+  <TaxComputation>
+    <TaxPayable>${fmtXmlDecimal(reconciliation.taxPayable)}</TaxPayable>
+    <Pph24Credit>${fmtXmlDecimal(reconciliation.foreignTaxCreditPph24)}</Pph24Credit>
+    <Pph25Paid>${fmtXmlDecimal(reconciliation.installmentPph25Paid)}</Pph25Paid>
+    <Pph29Underpayment>${fmtXmlDecimal(reconciliation.pph29Underpayment)}</Pph29Underpayment>
+    <NetProfitAfterTax>${fmtXmlDecimal(reconciliation.netProfitAfterTaxForDividend)}</NetProfitAfterTax>
+  </TaxComputation>
+</CoretaxSptSubmission>`;
+}
+
+export function buildCoretaxTaxInvoiceBulkXml(params: {
+  company: CompanyProfile;
+  journals: JournalEntry[];
+  fiscalYear: number;
+  vatMode?: CoretaxVatCalculationMode;
+  explicitTin16?: string;
+  explicitNitku22?: string;
+}): CoretaxTaxInvoiceBulkResult {
+  const {
+    company,
+    journals,
+    fiscalYear,
+    vatMode = 'DPP_NILAI_LAIN_12',
+    explicitTin16,
+    explicitNitku22,
+  } = params;
+
+  const tinNorm = normalizeCoretaxTin16(explicitTin16 || company.npwp);
+  const nitkuNorm = deriveCoretaxNitku22(tinNorm.tin16, explicitNitku22 ?? company.nitku);
+
+  const saleJournals = journals
+    .filter((j) => j.referenceType === 'SALE' && j.entryDate.startsWith(`${fiscalYear}-`))
+    .sort((a, b) => {
+      const dateCmp = a.entryDate.localeCompare(b.entryDate);
+      return dateCmp !== 0 ? dateCmp : a.referenceNo.localeCompare(b.referenceNo);
+    });
+
+  let totalDpp = 0;
+  let totalVat = 0;
+
+  const invoicesXml = saleJournals
+    .map((entry) => {
+      const grossSales = round2(
+        entry.lines
+          .filter((l) => l.accountCode.startsWith('4'))
+          .reduce((sum, l) => sum + Math.max(0, l.credit - l.debit), 0),
+      );
+
+      let trxCode = '04';
+      let vatRate = 12;
+      let otherTaxBase = grossSales;
+      let vatAmount = 0;
+
+      if (vatMode === 'DPP_NILAI_LAIN_12') {
+        trxCode = '04';
+        otherTaxBase = round2((grossSales * 11) / 12);
+        vatRate = 12;
+        vatAmount = round2(otherTaxBase * 0.12);
+      } else if (vatMode === 'STANDARD_11') {
+        trxCode = '01';
+        otherTaxBase = grossSales;
+        vatRate = 11;
+        vatAmount = round2(grossSales * 0.11);
+      } else {
+        trxCode = '08';
+        otherTaxBase = grossSales;
+        vatRate = 0;
+        vatAmount = 0;
+      }
+
+      totalDpp = round2(totalDpp + grossSales);
+      totalVat = round2(totalVat + vatAmount);
+
+      return `    <TaxInvoice>
+      <TaxInvoiceDate>${escapeXml(entry.entryDate)}</TaxInvoiceDate>
+      <TaxInvoiceOpt>Normal</TaxInvoiceOpt>
+      <TrxCode>${trxCode}</TrxCode>
+      <AddInfo></AddInfo>
+      <CustomDoc></CustomDoc>
+      <CustomDocMonthYear></CustomDocMonthYear>
+      <RefDesc>${escapeXml(entry.referenceNo)}</RefDesc>
+      <FacilityStamp></FacilityStamp>
+      <SellerIDTKU>${escapeXml(nitkuNorm.nitku22)}</SellerIDTKU>
+      <BuyerTin>0000000000000000</BuyerTin>
+      <BuyerDocument>TIN</BuyerDocument>
+      <BuyerCountry>IDN</BuyerCountry>
+      <BuyerDocumentNumber>-</BuyerDocumentNumber>
+      <BuyerName>${escapeXml(`Pelanggan (${entry.referenceNo})`)}</BuyerName>
+      <BuyerAdress>-</BuyerAdress>
+      <BuyerEmail></BuyerEmail>
+      <BuyerIDTKU>000000</BuyerIDTKU>
+      <ListOfGoodService>
+        <GoodService>
+          <Opt>A</Opt>
+          <Code>000000</Code>
+          <Name>${escapeXml(entry.description || `Penjualan ${entry.referenceNo}`)}</Name>
+          <Unit>UM.0018</Unit>
+          <Price>${fmtXmlDecimal(grossSales)}</Price>
+          <Qty>1</Qty>
+          <TotalDiscount>0</TotalDiscount>
+          <TaxBase>${fmtXmlDecimal(grossSales)}</TaxBase>
+          <OtherTaxBase>${fmtXmlDecimal(otherTaxBase)}</OtherTaxBase>
+          <VATRate>${vatRate}</VATRate>
+          <VAT>${fmtXmlDecimal(vatAmount)}</VAT>
+          <STLGRate>0</STLGRate>
+          <STLG>0</STLG>
+        </GoodService>
+      </ListOfGoodService>
+    </TaxInvoice>`;
+    })
+    .join('\n');
+
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<TaxInvoiceBulk xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="TaxInvoice.xsd">
+  <TIN>${escapeXml(tinNorm.tin16)}</TIN>
+  <ListOfTaxInvoice>
+${invoicesXml}
+  </ListOfTaxInvoice>
+</TaxInvoiceBulk>`;
+
+  return {
+    xml,
+    tin16: tinNorm.tin16,
+    nitku22: nitkuNorm.nitku22,
+    invoiceCount: saleJournals.length,
+    totalDpp,
+    totalVat,
+  };
+}
+
+export function buildCoretaxDividendEbupotXml(params: {
+  company: CompanyProfile;
+  record: ClosingHistoryRecord;
+  owners: CompanyOwner[];
+  explicitTin16?: string;
+  explicitNitku22?: string;
+}): CoretaxDividendEbupotResult {
+  const { company, record, owners, explicitTin16, explicitNitku22 } = params;
+  const norm = normalizeClosingRecord(record);
+  const tinNorm = normalizeCoretaxTin16(explicitTin16 || company.npwp);
+  const nitkuNorm = deriveCoretaxNitku22(tinNorm.tin16, explicitNitku22 ?? company.nitku);
+
+  const periodMonth = Number(norm.closingDate.slice(5, 7)) || 12;
+  let taxedCount = 0;
+  let totalGross = 0;
+  let totalTax = 0;
+
+  const recordsXml = norm.allocations
+    .map((alloc) => {
+      const matchedOwner =
+        owners.find((o) => o.id === alloc.ownerId) ??
+        owners.find((o) => o.ownerName.toLowerCase() === alloc.ownerName.toLowerCase());
+      const ownerTinNorm = normalizeCoretaxTin16(matchedOwner?.npwpOrNik);
+      const ownerNitku = ownerTinNorm.isValid ? `${ownerTinNorm.tin16}000000` : '0000000000000000000000';
+
+      const isPartnership = company.entityType === 'CV' || company.entityType === 'FIRMA';
+      let taxObjectCode = '28-419-01';
+      let kapKjs = '411128-100';
+      let facilityCode = 'NONE';
+      let taxRatePct = 10;
+
+      if (isPartnership) {
+        taxObjectCode = 'NON-OBJEK-BAGIAN-LABA';
+        kapKjs = 'NON-OBJEK';
+        facilityCode = 'PASAL_4_3_I_UU_PPH';
+        taxRatePct = 0;
+      } else if (alloc.ownerTaxType === 'WP_BADAN') {
+        taxObjectCode = '28-419-01';
+        kapKjs = '411128-100';
+        facilityCode = 'PASAL_4_3_F_UU_PPH';
+        taxRatePct = 0;
+      } else if (alloc.pphFinal10 <= 0 && norm.reinvestDividendInId) {
+        taxObjectCode = '28-419-01';
+        kapKjs = '411128-100';
+        facilityCode = 'REINVESTASI_UU_HPP';
+        taxRatePct = 0;
+      }
+
+      if (alloc.pphFinal10 > 0) {
+        taxedCount += 1;
+      }
+      totalGross = roundRupiah(totalGross + alloc.grossDividend);
+      totalTax = roundRupiah(totalTax + alloc.pphFinal10);
+
+      return `    <BupotDividend>
+      <TaxPeriodMonth>${periodMonth}</TaxPeriodMonth>
+      <TaxPeriodYear>${norm.fiscalYear}</TaxPeriodYear>
+      <DocumentDate>${escapeXml(norm.closingDate)}</DocumentDate>
+      <ReferenceDocNo>${escapeXml(norm.journalReferenceNo)}</ReferenceDocNo>
+      <TaxObjectCode>${escapeXml(taxObjectCode)}</TaxObjectCode>
+      <KapKjs>${escapeXml(kapKjs)}</KapKjs>
+      <FacilityCode>${escapeXml(facilityCode)}</FacilityCode>
+      <RecipientName>${escapeXml(alloc.ownerName)}</RecipientName>
+      <RecipientTaxType>${escapeXml(alloc.ownerTaxType)}</RecipientTaxType>
+      <RecipientTIN>${escapeXml(ownerTinNorm.tin16)}</RecipientTIN>
+      <RecipientIDTKU>${escapeXml(ownerNitku)}</RecipientIDTKU>
+      <GrossAmount>${fmtXmlDecimal(alloc.grossDividend)}</GrossAmount>
+      <TaxRatePct>${taxRatePct}</TaxRatePct>
+      <TaxWithheld>${fmtXmlDecimal(alloc.pphFinal10)}</TaxWithheld>
+      <NetDistributed>${fmtXmlDecimal(alloc.netReceived)}</NetDistributed>
+      <TaxPaymentStatus>${escapeXml(norm.taxPaymentStatus)}</TaxPaymentStatus>
+      <TaxPaidDate>${escapeXml(norm.taxPaidDate || '')}</TaxPaidDate>
+      <NTPN>${escapeXml(norm.taxNtpn || '')}</NTPN>
+      <TaxTreatmentNote>${escapeXml(alloc.taxTreatmentNote)}</TaxTreatmentNote>
+    </BupotDividend>`;
+    })
+    .join('\n');
+
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<EbupotUnifikasiBulk schemaVersion="1.0" generator="VentureLedger ERP">
+  <TIN>${escapeXml(tinNorm.tin16)}</TIN>
+  <NITKU>${escapeXml(nitkuNorm.nitku22)}</NITKU>
+  <WithholdingAgentName>${escapeXml(company.name)}</WithholdingAgentName>
+  <EntityType>${escapeXml(company.entityType)}</EntityType>
+  <FiscalYear>${norm.fiscalYear}</FiscalYear>
+  <ClosingReferenceNo>${escapeXml(norm.journalReferenceNo)}</ClosingReferenceNo>
+  <ListOfBupotDividend>
+${recordsXml}
+  </ListOfBupotDividend>
+</EbupotUnifikasiBulk>`;
+
+  return {
+    xml,
+    tin16: tinNorm.tin16,
+    nitku22: nitkuNorm.nitku22,
+    recordCount: norm.allocations.length,
+    taxedCount,
+    totalGross,
+    totalTax,
+  };
 }
 
 export const STOCK_REASON_LABELS: Record<StockMovementReason, string> = {

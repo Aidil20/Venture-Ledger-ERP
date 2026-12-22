@@ -1,9 +1,13 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Menu, X } from 'lucide-react';
 import { ErpProvider, type NavSection, useErp } from './context/ErpContext';
 import { Sidebar } from './components/Sidebar';
 import { LandingGate } from './components/LandingGate';
 import { CompanySetupModal } from './components/CompanySetupModal';
+import { ProPaywallModal } from './components/ProPaywallModal';
+import { SubscriptionBanner } from './components/SubscriptionBanner';
+import { LegalDocumentPage } from './components/LegalDocumentPage';
+import { getLegalRouteFromPath } from './lib/legal-navigation';
 import { DashboardView } from './components/views/DashboardView';
 import { InventoryManagementView } from './components/views/InventoryManagementView';
 import { PurchasesView, SalesView } from './components/views/InventoryViews';
@@ -120,6 +124,7 @@ const WorkspaceShell: React.FC = () => {
         </header>
 
         <main className="flex-1 p-4 lg:p-8 max-w-[1400px] w-full mx-auto">
+          <SubscriptionBanner />
           {error && (
             <div className="mb-5 px-4 py-3 text-xs text-red-700 bg-red-50 border border-red-200 rounded-md">
               {error}
@@ -156,6 +161,8 @@ const WorkspaceShell: React.FC = () => {
         onClose={() => setSetupModalOpen(false)}
         onBackToLanding={needsOnboarding ? returnToLanding : undefined}
       />
+
+      <ProPaywallModal />
 
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
     </div>
@@ -201,6 +208,26 @@ const ToastStack: React.FC<ToastStackProps> = ({ toasts, onDismiss }) => {
 };
 
 export default function App() {
+  const [legalRoute, setLegalRoute] = useState(() =>
+    typeof window !== 'undefined' ? getLegalRouteFromPath(window.location.pathname) : null,
+  );
+
+  useEffect(() => {
+    const syncRoute = () => {
+      setLegalRoute(getLegalRouteFromPath(window.location.pathname));
+    };
+    window.addEventListener('popstate', syncRoute);
+    return () => window.removeEventListener('popstate', syncRoute);
+  }, []);
+
+  if (legalRoute) {
+    return (
+      <ErrorBoundary>
+        <LegalDocumentPage route={legalRoute} />
+      </ErrorBoundary>
+    );
+  }
+
   return (
     <ErrorBoundary>
       <ErpProvider>

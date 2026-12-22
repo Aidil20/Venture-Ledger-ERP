@@ -57,6 +57,7 @@ export const InventoryManagementView: React.FC = () => {
     submitStockMovement,
     exportStockMutationsCsv,
     setActiveNav,
+    guardProAction,
     notify,
   } = useErp();
 
@@ -198,6 +199,7 @@ export const InventoryManagementView: React.FC = () => {
       notify('error', movementPreview.error || 'Lengkapi formulir mutasi stok.');
       return;
     }
+    if (!guardProAction('Catat Mutasi Stok Barang')) return;
     setSubmitting(true);
     try {
       await submitStockMovement({
@@ -229,6 +231,7 @@ export const InventoryManagementView: React.FC = () => {
       notify('error', 'Batas stok minimum harus berupa angka >= 0.');
       return;
     }
+    if (!guardProAction('Ubah Pengaturan Stok Minimum')) return;
     setSavingItemId(itemId);
     try {
       await updateInventoryItem(itemId, { reorderPoint: parsed });
@@ -246,6 +249,7 @@ export const InventoryManagementView: React.FC = () => {
 
   const handleAddSku = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!guardProAction('Tambah Master SKU Barang')) return;
     try {
       await addInventoryItem({
         sku: newSku,
@@ -1065,6 +1069,7 @@ export const InventoryManagementView: React.FC = () => {
                   type="button"
                   onClick={() => {
                     if (!activeCompany) return;
+                    if (!guardProAction('Unduh Laporan Mutasi Stok (PDF)')) return;
                     try {
                       downloadStockMutationPdf(activeCompany, mutationReport, startDate, endDate);
                       notify('success', 'Laporan Mutasi Stok Harian (PDF) berhasil diunduh.');

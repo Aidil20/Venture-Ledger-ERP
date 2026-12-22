@@ -10,6 +10,8 @@ import {
   Play,
 } from 'lucide-react';
 import { useErp } from '../context/ErpContext';
+import { COMPANY_LEGAL_IDENTITY, LEGAL_ROUTE_LINKS } from '../data/legal-documents';
+import { navigateToPath } from '../lib/legal-navigation';
 import { VentureLedgerLogo } from './VentureLedgerLogo';
 
 interface DemoStep {
@@ -99,6 +101,18 @@ export const LandingGate: React.FC = () => {
               className="hover:text-white transition-colors whitespace-nowrap shrink-0"
             >
               Fitur Utama
+            </a>
+            <a
+              href="/legal"
+              onClick={(e) => {
+                if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                  e.preventDefault();
+                  navigateToPath('/legal');
+                }
+              }}
+              className="hover:text-white transition-colors whitespace-nowrap shrink-0"
+            >
+              Legalitas
             </a>
           </nav>
 
@@ -256,11 +270,68 @@ export const LandingGate: React.FC = () => {
         </section>
       </main>
 
-      {/* Quiet Footer */}
-      <footer className="border-t border-slate-800/80 bg-[#0F172A] py-5">
-        <div className="max-w-5xl mx-auto px-4 sm:px-6 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-400">
-          <span>VentureLedger ERP by VentureAM Group · Terproteksi Firebase Auth</span>
-          <span>SAK EMKM · SAK EP · Coretax DJP Ready</span>
+      {/* Quiet Footer with Official Entity Identity & Public Legal Links (Midtrans Ready) */}
+      <footer className="border-t border-slate-800/80 bg-[#0F172A] py-7">
+        <div className="max-w-5xl mx-auto px-4 sm:px-6 flex flex-col md:flex-row md:items-center justify-between gap-5 text-xs text-slate-400">
+          <div className="space-y-1.5">
+            <div className="font-semibold text-slate-200">
+              {COMPANY_LEGAL_IDENTITY.companyLegalName}
+            </div>
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-slate-400">
+              <span>{COMPANY_LEGAL_IDENTITY.address}</span>
+              <span aria-hidden="true">·</span>
+              <a
+                href={`mailto:${COMPANY_LEGAL_IDENTITY.email}`}
+                className="hover:text-white underline-offset-2 hover:underline"
+              >
+                {COMPANY_LEGAL_IDENTITY.email}
+              </a>
+              <span aria-hidden="true">·</span>
+              <a
+                href={COMPANY_LEGAL_IDENTITY.whatsappUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="hover:text-white underline-offset-2 hover:underline whitespace-nowrap"
+              >
+                WhatsApp {COMPANY_LEGAL_IDENTITY.whatsappRaw}
+              </a>
+            </div>
+          </div>
+
+          <div className="flex flex-col md:items-end gap-1.5">
+            <nav aria-label="Tautan dokumen legalitas" className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+              {LEGAL_ROUTE_LINKS.map((link) => (
+                <a
+                  key={link.path}
+                  href={link.path}
+                  onClick={(e) => {
+                    if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                      e.preventDefault();
+                      navigateToPath(link.path);
+                    }
+                  }}
+                  className="text-slate-300 hover:text-white underline underline-offset-4 decoration-slate-600 hover:decoration-sky-400 transition-colors whitespace-nowrap"
+                >
+                  {link.shortLabel}
+                </a>
+              ))}
+              <a
+                href="/legal"
+                onClick={(e) => {
+                  if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                    e.preventDefault();
+                    navigateToPath('/legal');
+                  }
+                }}
+                className="text-slate-400 hover:text-white underline-offset-4 hover:underline transition-colors whitespace-nowrap"
+              >
+                Semua Legalitas
+              </a>
+            </nav>
+            <span className="text-[11px] text-slate-500">
+              VentureLedger ERP · SAK EMKM &amp; SAK EP · Terproteksi Firebase Auth
+            </span>
+          </div>
         </div>
       </footer>
     </div>

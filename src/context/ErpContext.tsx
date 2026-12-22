@@ -1,6 +1,8 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { auth, logOut, signInWithGoogle } from '../lib/firebase';
+import { useSubscription, type SubscriptionHookState } from '../hooks/useSubscription';
+import { loadMidtransSnapScript } from '../lib/snap-loader';
 import {
   ensureUserProfileDoc,
   fsAddInventoryItem,
@@ -12,6 +14,8 @@ import {
   fsRecordSale,
   fsRecordStockMovement,
   fsReplaceOwners,
+  fsSettleClosingDividend,
+  fsSettleClosingTax,
   fsSetupCompany,
   fsUpdateCompany,
   fsUpdateInventoryItem,
@@ -19,8 +23,13 @@ import {
 import {
   assertBalancedJournal,
   buildAccountActivityMap,
+  buildClosingDividendPayoutJournalLines,
+  buildClosingTaxSettlementJournalLines,
   buildCoaTemplate,
   buildCoretaxCsv,
+  buildCoretaxDividendEbupotXml,
+  buildCoretaxSptWorksheetXml,
+  buildCoretaxTaxInvoiceBulkXml,
   buildPurchaseJournalLines,
   buildSaleJournalLines,
   buildStockInJournalLines,
@@ -34,6 +43,7 @@ import {
   generateBalanceSheet,
   generateIncomeStatement,
   getSettlementAccount,
+  normalizeClosingRecord,
   round2,
   roundRupiah,
   runVTaxFiscalReconciliation,
@@ -43,8 +53,12 @@ import type {
   BalanceSheetReport,
   ChartOfAccount,
   ClosingHistoryRecord,
+  ClosingSettlementMethod,
   CompanyOwner,
   CompanyProfile,
+  CoretaxDividendEbupotResult,
+  CoretaxTaxInvoiceBulkResult,
+  CoretaxVatCalculationMode,
   EntityType,
   FiscalReconciliationResult,
   IncomeStatementReport,
@@ -78,6 +92,7 @@ export interface SetupCompanyPayload {
   accountingStandard: AccountingStandard;
   taxRegime: TaxRegime;
   npwp?: string;
+  nitku?: string;
   address?: string;
   openingCash: number;
   openingBank: number;
@@ -85,6 +100,7 @@ export interface SetupCompanyPayload {
   owners: Array<{
     ownerName: string;
     ownerTaxType: OwnerTaxType;
+    npwpOrNik?: string;
     role: string;
     profitSharePercentage: number;
     capitalContribution: number;
@@ -261,7 +277,7 @@ interface ErpContextValue {
   resetDemoData: () => void;
 
   createCompany: (payload: SetupCompanyPayload) => Promise<void>;
-  updateCompany: (patch: Partial<Pick<CompanyProfile, 'name' | 'entityType' | 'accountingStandard' | 'taxRegime' | 'npwp' | 'address'>>) => Promise<void>;
+  updateCompany: (patch: Partial<Pick<CompanyProfile, 'name' | 'entityType' | 'accountingStandard' | 'taxRegime' | 'npwp' | 'nitku' | 'address'>>) => Promise<void>;
   saveOwners: (owners: Omit<CompanyOwner, 'id' | 'companyId'>[]) => Promise<void>;
   addInventoryItem: (payload: CreateItemPayload) => Promise<void>;
   updateInventoryItem: (itemId: string, patch: Partial<Pick<InventoryItem, 'name' | 'unit' | 'defaultSellingPrice' | 'reorderPoint'>>) => Promise<void>;
@@ -272,14 +288,37 @@ interface ErpContextValue {
   submitProfitClosing: (params: {
     retainedEarningsPct: number;
     reinvestDividendInId: boolean;
-  }) => Promise<void>;
+    disburseImmediately?: boolean;
+    paymentMethod?: ClosingSettlementMethod;
+    paidDate?: string;
+  }) => Promise<ClosingHistoryRecord | null>;
+  settleClosingDividend: (
+    recordId: string,
+    params: { paidDate: string; paymentMethod: ClosingSettlementMethod },
+  ) => Promise<void>;
+  settleClosingTax: (
+    recordId: string,
+    params: { paidDate: string; paymentMethod: ClosingSettlementMethod; taxNtpn?: string },
+  ) => Promise<void>;
   exportCoretaxCsv: () => void;
+  exportCoretaxSptXml: () => string | null;
+  exportCoretaxFakturXml: (vatMode?: CoretaxVatCalculationMode) => CoretaxTaxInvoiceBulkResult | null;
+  exportCoretaxDividendXml: (record: ClosingHistoryRecord) => CoretaxDividendEbupotResult | null;
   exportStockMutationsCsv: (filters: {
     startDate: string;
     endDate: string;
     itemId?: string | 'ALL';
     direction?: 'ALL' | StockMovementDirection;
   }) => void;
+
+  subscription: SubscriptionHookState;
+  paywallOpen: boolean;
+  paywallFeature: string | null;
+  openPaywall: (featureLabel?: string) => void;
+  closePaywall: () => void;
+  guardProAction: (featureLabel: string) => boolean;
+  startProCheckout: () => Promise<{ orderId: string; status: 'PAID' | 'PENDING' | 'CLOSED' }>;
+  verifyProPayment: (orderId: string) => Promise<boolean>;
 }
 
 const ErpContext = createContext<ErpContextValue | null>(null);
@@ -316,6 +355,8 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [pph24Credit, setPph24Credit] = useState(0);
   const [pph25Paid, setPph25Paid] = useState(0);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [paywallOpen, setPaywallOpen] = useState(false);
+  const [paywallFeature, setPaywallFeature] = useState<string | null>(null);
 
   const mode: 'landing' | 'demo' | 'auth' = !workspaceEntered
     ? 'landing'
@@ -424,6 +465,11 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [companies, activeCompanyId],
   );
 
+  const subscription = useSubscription(user?.uid, activeCompany?.id, {
+    isDemo: mode === 'demo',
+    fallbackSubscription: activeCompany?.subscription,
+  });
+
   const accounts = useMemo(
     () =>
       mode === 'demo' && activeCompany
@@ -484,9 +530,10 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const closingHistory = useMemo(
     () =>
-      mode === 'demo' && activeCompany
+      (mode === 'demo' && activeCompany
         ? demoStore.closingByCompany[activeCompany.id] ?? []
-        : cloudClosingHistory,
+        : cloudClosingHistory
+      ).map((r) => normalizeClosingRecord(r)),
     [mode, activeCompany, demoStore.closingByCompany, cloudClosingHistory],
   );
 
@@ -632,6 +679,117 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     notify('info', 'Data simulasi demo dikembalikan ke kondisi awal.');
   }, [notify]);
 
+  const openPaywall = useCallback((featureLabel?: string) => {
+    setPaywallFeature(featureLabel ?? null);
+    setPaywallOpen(true);
+  }, []);
+
+  const closePaywall = useCallback(() => {
+    setPaywallOpen(false);
+    setPaywallFeature(null);
+  }, []);
+
+  const guardProAction = useCallback(
+    (featureLabel: string): boolean => {
+      if (mode !== 'auth') return true;
+      if (subscription.isProActive) return true;
+      openPaywall(featureLabel);
+      return false;
+    },
+    [mode, subscription.isProActive, openPaywall],
+  );
+
+  const verifyProPayment = useCallback(
+    async (orderId: string): Promise<boolean> => {
+      if (!user || !activeCompany) return false;
+      const idToken = await user.getIdToken();
+      const res = await fetch('/api/v1/billing/verify-transaction', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({ orderId }),
+      });
+      const json = (await res.json()) as {
+        processed?: boolean;
+        alreadyPaid?: boolean;
+        subscription?: CompanyProfile['subscription'] | null;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(json.error || 'Gagal memverifikasi pembayaran Midtrans.');
+      }
+      if (json.processed || json.alreadyPaid) {
+        if (json.subscription) {
+          setCloudCompanies((prev) =>
+            prev.map((c) =>
+              c.id === activeCompany.id ? { ...c, subscription: json.subscription ?? undefined } : c,
+            ),
+          );
+        }
+        await loadCloudWorkspace(activeCompany.id);
+        setPaywallOpen(false);
+        setPaywallFeature(null);
+        notify('success', 'Paket Pro berhasil diaktifkan (+30 hari)! Semua fitur penuh telah dibuka.');
+        return true;
+      }
+      return false;
+    },
+    [user, activeCompany, loadCloudWorkspace, notify],
+  );
+
+  const startProCheckout = useCallback(async (): Promise<{
+    orderId: string;
+    status: 'PAID' | 'PENDING' | 'CLOSED';
+  }> => {
+    if (mode !== 'auth' || !user || !activeCompany) {
+      throw new Error('Silakan masuk dengan Google dan pilih entitas usaha terlebih dahulu.');
+    }
+    const idToken = await user.getIdToken();
+    const res = await fetch('/api/v1/billing/create-transaction', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({ companyId: activeCompany.id }),
+    });
+    const data = (await res.json()) as {
+      orderId?: string;
+      snapToken?: string;
+      clientKey?: string;
+      snapJsUrl?: string;
+      error?: string;
+    };
+    if (!res.ok || !data.snapToken || !data.clientKey || !data.snapJsUrl || !data.orderId) {
+      throw new Error(data.error || 'Gagal membuat transaksi Midtrans Snap.');
+    }
+
+    await loadMidtransSnapScript(data.snapJsUrl, data.clientKey);
+    const orderId = data.orderId;
+
+    return new Promise((resolve, reject) => {
+      window.snap!.pay(data.snapToken!, {
+        onSuccess: () => {
+          void verifyProPayment(orderId)
+            .then((paid) => resolve({ orderId, status: paid ? 'PAID' : 'PENDING' }))
+            .catch((err) => reject(err));
+        },
+        onPending: () => {
+          notify('info', 'Pembayaran menunggu penyelesaian. Klik Verifikasi setelah transfer selesai.');
+          resolve({ orderId, status: 'PENDING' });
+        },
+        onError: (snapErr) => {
+          reject(new Error(snapErr?.status_message || 'Pembayaran Midtrans gagal diproses.'));
+        },
+        onClose: () => {
+          resolve({ orderId, status: 'CLOSED' });
+        },
+      });
+    });
+  }, [mode, user, activeCompany, verifyProPayment, notify]);
+
   const setStandardOverride = useCallback(
     (std: AccountingStandard) => {
       setStandardOverrideState(std);
@@ -643,7 +801,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               c.id === activeCompany.id ? { ...c, accountingStandard: std } : c,
             ),
           }));
-        } else if (user) {
+        } else if (user && subscription.isProActive) {
           void fsUpdateCompany(user.uid, activeCompany.id, { accountingStandard: std })
             .then(() => {
               setCloudCompanies((prev) =>
@@ -656,7 +814,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       }
     },
-    [activeCompany, mode, user, notify],
+    [activeCompany, mode, user, subscription.isProActive, notify],
   );
 
   const setTaxRegimeOverride = useCallback(
@@ -670,7 +828,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               c.id === activeCompany.id ? { ...c, taxRegime: regime } : c,
             ),
           }));
-        } else if (user) {
+        } else if (user && subscription.isProActive) {
           void fsUpdateCompany(user.uid, activeCompany.id, { taxRegime: regime })
             .then(() => {
               setCloudCompanies((prev) =>
@@ -683,7 +841,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       }
     },
-    [activeCompany, mode, user, notify],
+    [activeCompany, mode, user, subscription.isProActive, notify],
   );
 
   const createCompany = useCallback(
@@ -698,6 +856,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           inventoryMethod: 'FIFO',
           taxRegime: payload.taxRegime,
           npwp: payload.npwp ?? '',
+          nitku: payload.nitku ?? '',
           address: payload.address ?? '',
           fiscalYearStartMonth: 1,
         };
@@ -768,8 +927,11 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const updateCompany = useCallback(
-    async (patch: Partial<Pick<CompanyProfile, 'name' | 'entityType' | 'accountingStandard' | 'taxRegime' | 'npwp' | 'address'>>) => {
+    async (patch: Partial<Pick<CompanyProfile, 'name' | 'entityType' | 'accountingStandard' | 'taxRegime' | 'npwp' | 'nitku' | 'address'>>) => {
       if (!activeCompany) return;
+      if (!guardProAction('Ubah Profil Badan Usaha')) {
+        throw new Error('Masa aktif Paket Pro berakhir. Silakan aktifkan Paket Pro untuk melanjutkan.');
+      }
       if (mode === 'demo') {
         setDemoStore((prev) => ({
           ...prev,
@@ -795,12 +957,15 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         throw new Error(formatCloudError(err, 'Gagal memperbarui entitas.'));
       }
     },
-    [activeCompany, mode, user, notify],
+    [activeCompany, mode, user, guardProAction, notify],
   );
 
   const saveOwners = useCallback(
     async (newOwners: Omit<CompanyOwner, 'id' | 'companyId'>[]) => {
       if (!activeCompany) return;
+      if (!guardProAction('Ubah Komposisi Pemilik / Sekutu')) {
+        throw new Error('Masa aktif Paket Pro berakhir. Silakan aktifkan Paket Pro untuk melanjutkan.');
+      }
       const totalPct = round2(newOwners.reduce((s, o) => s + o.profitSharePercentage, 0));
       if (Math.abs(totalPct - 100) > 0.05) {
         throw new Error(`Total porsi bagi hasil pemilik harus 100% (saat ini ${totalPct}%).`);
@@ -827,12 +992,15 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         throw new Error(formatCloudError(err, 'Gagal menyimpan pemilik.'));
       }
     },
-    [activeCompany, mode, user, owners, loadCloudWorkspace, notify],
+    [activeCompany, mode, user, owners, loadCloudWorkspace, guardProAction, notify],
   );
 
   const addInventoryItem = useCallback(
     async (payload: CreateItemPayload) => {
       if (!activeCompany) return;
+      if (!guardProAction('Tambah Master SKU Barang')) {
+        throw new Error('Masa aktif Paket Pro berakhir. Silakan aktifkan Paket Pro untuk melanjutkan.');
+      }
       if (mode === 'demo') {
         const sku = payload.sku.trim().toUpperCase();
         if (items.some((i) => i.sku === sku)) {
@@ -866,7 +1034,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         throw new Error(formatCloudError(err, 'Gagal menambahkan SKU.'));
       }
     },
-    [activeCompany, mode, user, items, loadCloudWorkspace, notify],
+    [activeCompany, mode, user, items, loadCloudWorkspace, guardProAction, notify],
   );
 
   const updateInventoryItem = useCallback(
@@ -875,6 +1043,9 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       patch: Partial<Pick<InventoryItem, 'name' | 'unit' | 'defaultSellingPrice' | 'reorderPoint'>>,
     ) => {
       if (!activeCompany) return;
+      if (!guardProAction('Ubah Pengaturan Stok Minimum')) {
+        throw new Error('Masa aktif Paket Pro berakhir. Silakan aktifkan Paket Pro untuk melanjutkan.');
+      }
       if (mode === 'demo') {
         setDemoStore((prev) => ({
           ...prev,
@@ -897,12 +1068,15 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         throw new Error(formatCloudError(err, 'Gagal memperbarui barang.'));
       }
     },
-    [activeCompany, mode, user, loadCloudWorkspace, notify],
+    [activeCompany, mode, user, loadCloudWorkspace, guardProAction, notify],
   );
 
   const submitStockMovement = useCallback(
     async (payload: CreateStockMovementPayload) => {
       if (!activeCompany) return;
+      if (!guardProAction('Catat Mutasi Stok Barang')) {
+        throw new Error('Masa aktif Paket Pro berakhir. Silakan aktifkan Paket Pro untuk melanjutkan.');
+      }
       if (mode === 'demo') {
         const item = items.find((i) => i.id === payload.itemId);
         if (!item) throw new Error('SKU barang tidak ditemukan.');
@@ -1023,12 +1197,15 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         throw new Error(formatCloudError(err, 'Gagal mencatat mutasi stok.'));
       }
     },
-    [activeCompany, mode, user, items, batches, loadCloudWorkspace, notify],
+    [activeCompany, mode, user, items, batches, loadCloudWorkspace, guardProAction, notify],
   );
 
   const submitPurchase = useCallback(
     async (payload: CreatePurchasePayload) => {
       if (!activeCompany) return;
+      if (!guardProAction('Catat Pembelian Stok FIFO')) {
+        throw new Error('Masa aktif Paket Pro berakhir. Silakan aktifkan Paket Pro untuk melanjutkan.');
+      }
       if (mode === 'demo') {
         const item = items.find((i) => i.id === payload.itemId);
         if (!item) throw new Error('Barang tidak ditemukan.');
@@ -1106,12 +1283,15 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         throw new Error(formatCloudError(err, 'Gagal mencatat pembelian.'));
       }
     },
-    [activeCompany, mode, user, items, batches, loadCloudWorkspace, notify],
+    [activeCompany, mode, user, items, batches, loadCloudWorkspace, guardProAction, notify],
   );
 
   const submitSale = useCallback(
     async (payload: CreateSalePayload) => {
       if (!activeCompany) return;
+      if (!guardProAction('Terbitkan Faktur Penjualan POS')) {
+        throw new Error('Masa aktif Paket Pro berakhir. Silakan aktifkan Paket Pro untuk melanjutkan.');
+      }
       if (mode === 'demo') {
         let totalRev = 0;
         let totalCogs = 0;
@@ -1195,12 +1375,15 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         throw new Error(formatCloudError(err, 'Gagal mencatat penjualan.'));
       }
     },
-    [activeCompany, mode, user, batches, items, loadCloudWorkspace, notify],
+    [activeCompany, mode, user, batches, items, loadCloudWorkspace, guardProAction, notify],
   );
 
   const submitExpense = useCallback(
     async (payload: CreateExpensePayload) => {
       if (!activeCompany) return;
+      if (!guardProAction('Catat Biaya & Pendapatan Lainnya')) {
+        throw new Error('Masa aktif Paket Pro berakhir. Silakan aktifkan Paket Pro untuk melanjutkan.');
+      }
       if (mode === 'demo') {
         const target = accounts.find((a) => a.code === payload.accountCode);
         if (!target) throw new Error(`Kode akun ${payload.accountCode} tidak ditemukan.`);
@@ -1246,12 +1429,21 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         throw new Error(formatCloudError(err, 'Gagal mencatat transaksi.'));
       }
     },
-    [activeCompany, mode, user, accounts, loadCloudWorkspace, notify],
+    [activeCompany, mode, user, accounts, loadCloudWorkspace, guardProAction, notify],
   );
 
   const submitProfitClosing = useCallback(
-    async (params: { retainedEarningsPct: number; reinvestDividendInId: boolean }) => {
-      if (!activeCompany || !fiscalReconciliation) return;
+    async (params: {
+      retainedEarningsPct: number;
+      reinvestDividendInId: boolean;
+      disburseImmediately?: boolean;
+      paymentMethod?: ClosingSettlementMethod;
+      paidDate?: string;
+    }): Promise<ClosingHistoryRecord | null> => {
+      if (!activeCompany || !fiscalReconciliation) return null;
+      if (!guardProAction('Tutup Buku & Distribusi Dividen V-Equity')) {
+        throw new Error('Masa aktif Paket Pro berakhir. Silakan aktifkan Paket Pro untuk melanjutkan.');
+      }
       if (mode === 'demo') {
         const dist = computeVEquityDistribution({
           entityType: activeCompany.entityType,
@@ -1261,8 +1453,20 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           reinvestDividendInId: params.reinvestDividendInId,
           owners,
         });
-        const refNo = `CLS-${fiscalYear}-${Date.now().toString().slice(-4)}`;
+        const nowSuffix = Date.now().toString().slice(-4);
+        const refNo = `CLS-${fiscalYear}-${nowSuffix}`;
         const closingDate = `${fiscalYear}-12-31`;
+        const corporateTaxPayable = roundRupiah(Math.max(0, fiscalReconciliation.taxPayable));
+        const pph29Underpayment = roundRupiah(Math.max(0, fiscalReconciliation.pph29Underpayment));
+        const totalTaxObligation = roundRupiah(dist.totalPphWithheld + pph29Underpayment);
+
+        const shouldPayNow = Boolean(params.disburseImmediately && dist.totalNetDistributed > 0);
+        const payMethod: ClosingSettlementMethod = params.paymentMethod ?? 'BANK';
+        const paidDate = shouldPayNow
+          ? params.paidDate || new Date().toISOString().slice(0, 10)
+          : '';
+        const payRefNo = shouldPayNow ? `DIV-${fiscalYear}-${nowSuffix}` : '';
+
         const lines = [];
         if (dist.distributableProfit > 0) {
           lines.push({
@@ -1291,19 +1495,35 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             });
           }
         }
-        const entry: JournalEntry | null =
-          lines.length >= 2
-            ? {
-                id: `demo-cls-${Date.now()}`,
-                companyId: activeCompany.id,
-                entryDate: closingDate,
-                referenceType: 'CLOSING',
-                referenceNo: refNo,
-                description: `Tutup buku & distribusi dividen Tahun Pajak ${fiscalYear} (Laba Ditahan ${params.retainedEarningsPct}%)`,
-                lines,
-              }
-            : null;
-        const record: ClosingHistoryRecord = {
+
+        const newJournals: JournalEntry[] = [];
+        if (lines.length >= 2) {
+          assertBalancedJournal(lines);
+          newJournals.push({
+            id: `demo-cls-${Date.now()}`,
+            companyId: activeCompany.id,
+            entryDate: closingDate,
+            referenceType: 'CLOSING',
+            referenceNo: refNo,
+            description: `Tutup buku & distribusi dividen Tahun Pajak ${fiscalYear} (Laba Ditahan ${params.retainedEarningsPct}%)`,
+            lines,
+          });
+        }
+        if (shouldPayNow) {
+          const payoutLines = buildClosingDividendPayoutJournalLines(dist.totalNetDistributed, payMethod);
+          newJournals.unshift({
+            id: `demo-div-${Date.now() + 1}`,
+            companyId: activeCompany.id,
+            entryDate: paidDate,
+            referenceType: 'CLOSING',
+            referenceNo: payRefNo,
+            description: `Pencairan dividen / bagi hasil neto Tahun Pajak ${fiscalYear} (${refNo})`,
+            lines: payoutLines.map((l, idx) => ({ id: `dlp-${Date.now()}-${idx}`, ...l })),
+          });
+        }
+
+        const nowIso = new Date().toISOString();
+        const record = normalizeClosingRecord({
           id: `demo-hist-${Date.now()}`,
           companyId: activeCompany.id,
           fiscalYear,
@@ -1314,36 +1534,67 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           distributableProfit: dist.distributableProfit,
           reinvestDividendInId: dist.reinvestDividendInId,
           totalPphWithheld: dist.totalPphWithheld,
+          totalNetDistributed: dist.totalNetDistributed,
+          corporateTaxPayable,
+          pph29Underpayment,
           journalReferenceNo: refNo,
           allocations: dist.allocations,
-        };
+          dividendPayoutStatus:
+            dist.totalNetDistributed <= 0 ? 'NIHIL' : shouldPayNow ? 'DIBAYAR' : 'TERUTANG',
+          dividendPaidDate: paidDate,
+          dividendPaymentMethod: shouldPayNow ? payMethod : '',
+          dividendSettlementRefNo: payRefNo,
+          taxPaymentStatus: totalTaxObligation <= 0 ? 'NIHIL' : 'TERUTANG',
+          taxPaidDate: '',
+          taxPaymentMethod: '',
+          taxNtpn: '',
+          taxSettlementRefNo: '',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+
         setDemoStore((prev) => ({
           ...prev,
           journalsByCompany: {
             ...prev.journalsByCompany,
-            [activeCompany.id]: entry
-              ? [entry, ...(prev.journalsByCompany[activeCompany.id] ?? [])]
-              : prev.journalsByCompany[activeCompany.id] ?? [],
+            [activeCompany.id]: [
+              ...newJournals,
+              ...(prev.journalsByCompany[activeCompany.id] ?? []),
+            ],
           },
           closingByCompany: {
             ...prev.closingByCompany,
             [activeCompany.id]: [record, ...(prev.closingByCompany[activeCompany.id] ?? [])],
           },
         }));
-        notify('success', `Tutup buku ${fiscalYear} selesai. Jurnal distribusi ${refNo} telah diposting.`);
-        return;
+        notify(
+          'success',
+          shouldPayNow
+            ? `Tutup buku ${fiscalYear} & pencairan dividen (${payRefNo}) selesai diposting.`
+            : `Tutup buku ${fiscalYear} selesai. Jurnal distribusi ${refNo} telah diposting.`,
+        );
+        return record;
       }
 
       if (!user) throw new Error('Silakan masuk dengan Google terlebih dahulu.');
       try {
-        const refNo = await fsExecuteProfitClosing(user.uid, activeCompany, accounts, owners, {
+        const record = await fsExecuteProfitClosing(user.uid, activeCompany, accounts, owners, {
           fiscalYear,
           netProfitAfterTax: fiscalReconciliation.netProfitAfterTaxForDividend,
           retainedEarningsPct: params.retainedEarningsPct,
           reinvestDividendInId: params.reinvestDividendInId,
+          corporateTaxPayable: fiscalReconciliation.taxPayable,
+          pph29Underpayment: fiscalReconciliation.pph29Underpayment,
+          disburseImmediately: params.disburseImmediately,
+          paymentMethod: params.paymentMethod,
+          paidDate: params.paidDate,
         });
         await loadCloudWorkspace(activeCompany.id);
-        notify('success', `Tutup buku ${fiscalYear} berhasil. Jurnal ${refNo} diposting.`);
+        notify(
+          'success',
+          `Tutup buku ${fiscalYear} berhasil. Jurnal ${record.journalReferenceNo} diposting.`,
+        );
+        return record;
       } catch (err) {
         throw new Error(formatCloudError(err, 'Gagal menjalankan tutup buku.'));
       }
@@ -1357,12 +1608,153 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       owners,
       accounts,
       loadCloudWorkspace,
+      guardProAction,
       notify,
     ],
   );
 
+  const settleClosingDividend = useCallback(
+    async (
+      recordId: string,
+      params: { paidDate: string; paymentMethod: ClosingSettlementMethod },
+    ) => {
+      if (!activeCompany) return;
+      if (!guardProAction('Catat Pencairan Dividen V-Equity')) {
+        throw new Error('Masa aktif Paket Pro berakhir. Silakan aktifkan Paket Pro untuk melanjutkan.');
+      }
+      const target = closingHistory.find((r) => r.id === recordId);
+      if (!target) throw new Error('Data riwayat tutup buku tidak ditemukan.');
+      const norm = normalizeClosingRecord(target);
+      if (norm.totalNetDistributed <= 0) {
+        throw new Error('Tidak ada saldo dividen neto yang perlu dicairkan.');
+      }
+
+      if (mode === 'demo') {
+        const settleRef = `DIV-${norm.fiscalYear}-${Date.now().toString().slice(-4)}`;
+        const payoutLines = buildClosingDividendPayoutJournalLines(
+          norm.totalNetDistributed,
+          params.paymentMethod,
+        );
+        const payoutJournal: JournalEntry = {
+          id: `demo-div-${Date.now()}`,
+          companyId: activeCompany.id,
+          entryDate: params.paidDate,
+          referenceType: 'CLOSING',
+          referenceNo: settleRef,
+          description: `Pencairan dividen / bagi hasil neto Tahun Pajak ${norm.fiscalYear} (${norm.journalReferenceNo})`,
+          lines: payoutLines.map((l, idx) => ({ id: `dlp-${Date.now()}-${idx}`, ...l })),
+        };
+        const updatedRecord = normalizeClosingRecord({
+          ...norm,
+          dividendPayoutStatus: 'DIBAYAR',
+          dividendPaidDate: params.paidDate,
+          dividendPaymentMethod: params.paymentMethod,
+          dividendSettlementRefNo: settleRef,
+          updatedAt: new Date().toISOString(),
+        });
+        setDemoStore((prev) => ({
+          ...prev,
+          journalsByCompany: {
+            ...prev.journalsByCompany,
+            [activeCompany.id]: [payoutJournal, ...(prev.journalsByCompany[activeCompany.id] ?? [])],
+          },
+          closingByCompany: {
+            ...prev.closingByCompany,
+            [activeCompany.id]: (prev.closingByCompany[activeCompany.id] ?? []).map((r) =>
+              r.id === recordId ? updatedRecord : r,
+            ),
+          },
+        }));
+        notify('success', `Pencairan dividen ${settleRef} berhasil dicatat.`);
+        return;
+      }
+
+      if (!user) throw new Error('Silakan masuk dengan Google terlebih dahulu.');
+      try {
+        const settleRef = await fsSettleClosingDividend(user.uid, activeCompany.id, norm, params);
+        await loadCloudWorkspace(activeCompany.id);
+        notify('success', `Pencairan dividen ${settleRef} tersimpan di Firebase Firestore.`);
+      } catch (err) {
+        throw new Error(formatCloudError(err, 'Gagal mencatat pencairan dividen.'));
+      }
+    },
+    [activeCompany, closingHistory, mode, user, loadCloudWorkspace, guardProAction, notify],
+  );
+
+  const settleClosingTax = useCallback(
+    async (
+      recordId: string,
+      params: { paidDate: string; paymentMethod: ClosingSettlementMethod; taxNtpn?: string },
+    ) => {
+      if (!activeCompany) return;
+      if (!guardProAction('Catat Setoran Pajak Dividen & PPh Terutang')) {
+        throw new Error('Masa aktif Paket Pro berakhir. Silakan aktifkan Paket Pro untuk melanjutkan.');
+      }
+      const target = closingHistory.find((r) => r.id === recordId);
+      if (!target) throw new Error('Data riwayat tutup buku tidak ditemukan.');
+      const norm = normalizeClosingRecord(target);
+      if (norm.totalTaxObligation <= 0) {
+        throw new Error('Tidak ada nominal pajak terutang yang perlu disetor.');
+      }
+
+      if (mode === 'demo') {
+        const settleRef = `SSP-${norm.fiscalYear}-${Date.now().toString().slice(-4)}`;
+        const ntpn = (params.taxNtpn ?? '').trim();
+        const taxLines = buildClosingTaxSettlementJournalLines(
+          norm.totalPphWithheld,
+          norm.pph29Underpayment,
+          params.paymentMethod,
+        );
+        const taxJournal: JournalEntry = {
+          id: `demo-tax-${Date.now()}`,
+          companyId: activeCompany.id,
+          entryDate: params.paidDate,
+          referenceType: 'CLOSING',
+          referenceNo: settleRef,
+          description: `Setoran PPh dividen & PPh terutang Tahun Pajak ${norm.fiscalYear}${ntpn ? ` (NTPN: ${ntpn})` : ''}`,
+          lines: taxLines.map((l, idx) => ({ id: `dlt-${Date.now()}-${idx}`, ...l })),
+        };
+        const updatedRecord = normalizeClosingRecord({
+          ...norm,
+          taxPaymentStatus: 'DISETOR',
+          taxPaidDate: params.paidDate,
+          taxPaymentMethod: params.paymentMethod,
+          taxNtpn: ntpn,
+          taxSettlementRefNo: settleRef,
+          updatedAt: new Date().toISOString(),
+        });
+        setDemoStore((prev) => ({
+          ...prev,
+          journalsByCompany: {
+            ...prev.journalsByCompany,
+            [activeCompany.id]: [taxJournal, ...(prev.journalsByCompany[activeCompany.id] ?? [])],
+          },
+          closingByCompany: {
+            ...prev.closingByCompany,
+            [activeCompany.id]: (prev.closingByCompany[activeCompany.id] ?? []).map((r) =>
+              r.id === recordId ? updatedRecord : r,
+            ),
+          },
+        }));
+        notify('success', `Setoran pajak ${settleRef} berhasil dicatat.`);
+        return;
+      }
+
+      if (!user) throw new Error('Silakan masuk dengan Google terlebih dahulu.');
+      try {
+        const settleRef = await fsSettleClosingTax(user.uid, activeCompany.id, norm, params);
+        await loadCloudWorkspace(activeCompany.id);
+        notify('success', `Setoran pajak ${settleRef} tersimpan di Firebase Firestore.`);
+      } catch (err) {
+        throw new Error(formatCloudError(err, 'Gagal mencatat setoran pajak.'));
+      }
+    },
+    [activeCompany, closingHistory, mode, user, loadCloudWorkspace, guardProAction, notify],
+  );
+
   const exportCoretaxCsv = useCallback(() => {
     if (!fiscalReconciliation || !activeCompany) return;
+    if (!guardProAction('Ekspor CSV Kertas Kerja Coretax DJP')) return;
     const csv = buildCoretaxCsv(fiscalReconciliation, activeCompany.name);
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
@@ -1374,7 +1766,74 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
     notify('success', 'Kertas Kerja Rekonsiliasi Fiskal (CSV/Excel) berhasil diunduh.');
-  }, [fiscalReconciliation, activeCompany, fiscalYear, notify]);
+  }, [fiscalReconciliation, activeCompany, fiscalYear, guardProAction, notify]);
+
+  const downloadXmlFile = useCallback((xmlContent: string, fileName: string) => {
+    const blob = new Blob([xmlContent], { type: 'application/xml;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }, []);
+
+  const exportCoretaxSptXml = useCallback((): string | null => {
+    if (!fiscalReconciliation || !activeCompany) return null;
+    if (!guardProAction('Ekspor XML SPT Rekonsiliasi Coretax DJP')) return null;
+    const xml = buildCoretaxSptWorksheetXml({
+      company: activeCompany,
+      reconciliation: fiscalReconciliation,
+    });
+    const safeName = activeCompany.name.replace(/[^a-zA-Z0-9]/g, '_');
+    const fileName = `Coretax_SPT_Rekonsiliasi_${safeName}_${fiscalYear}.xml`;
+    downloadXmlFile(xml, fileName);
+    notify('success', `XML SPT Rekonsiliasi Coretax (${fileName}) berhasil diunduh.`);
+    return fileName;
+  }, [fiscalReconciliation, activeCompany, fiscalYear, guardProAction, downloadXmlFile, notify]);
+
+  const exportCoretaxFakturXml = useCallback(
+    (vatMode: CoretaxVatCalculationMode = 'DPP_NILAI_LAIN_12'): CoretaxTaxInvoiceBulkResult | null => {
+      if (!activeCompany) return null;
+      if (!guardProAction('Ekspor XML e-Faktur TaxInvoiceBulk Coretax DJP')) return null;
+      const result = buildCoretaxTaxInvoiceBulkXml({
+        company: activeCompany,
+        journals,
+        fiscalYear,
+        vatMode,
+      });
+      if (result.invoiceCount === 0) {
+        notify('info', `Belum ada jurnal penjualan (SALE) pada tahun pajak ${fiscalYear} untuk diekspor ke XML e-Faktur.`);
+        return result;
+      }
+      const safeName = activeCompany.name.replace(/[^a-zA-Z0-9]/g, '_');
+      const fileName = `Coretax_TaxInvoiceBulk_${safeName}_${fiscalYear}.xml`;
+      downloadXmlFile(result.xml, fileName);
+      notify('success', `XML e-Faktur Coretax (${result.invoiceCount} faktur keluaran) berhasil diunduh.`);
+      return result;
+    },
+    [activeCompany, journals, fiscalYear, guardProAction, downloadXmlFile, notify],
+  );
+
+  const exportCoretaxDividendXml = useCallback(
+    (record: ClosingHistoryRecord): CoretaxDividendEbupotResult | null => {
+      if (!activeCompany) return null;
+      if (!guardProAction('Ekspor XML e-Bupot Dividen Coretax DJP')) return null;
+      const result = buildCoretaxDividendEbupotXml({
+        company: activeCompany,
+        record,
+        owners,
+      });
+      const safeName = activeCompany.name.replace(/[^a-zA-Z0-9]/g, '_');
+      const fileName = `Coretax_Ebupot_Dividen_28-419-01_${safeName}_${record.fiscalYear}.xml`;
+      downloadXmlFile(result.xml, fileName);
+      notify('success', `XML e-Bupot Dividen Coretax (${result.recordCount} penerima) berhasil diunduh.`);
+      return result;
+    },
+    [activeCompany, owners, guardProAction, downloadXmlFile, notify],
+  );
 
   const exportStockMutationsCsv = useCallback(
     (filters: {
@@ -1384,6 +1843,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       direction?: 'ALL' | StockMovementDirection;
     }) => {
       if (!activeCompany) return;
+      if (!guardProAction('Ekspor CSV Laporan Mutasi Stok')) return;
       const report = computeDailyStockMutationReport(items, batches, stockMovements, filters);
       const csv = buildStockMutationCsv(report, activeCompany.name);
       const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
@@ -1397,7 +1857,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       URL.revokeObjectURL(url);
       notify('success', 'Laporan Mutasi Stok Harian (CSV) berhasil diunduh.');
     },
-    [activeCompany, items, batches, stockMovements, notify],
+    [activeCompany, items, batches, stockMovements, guardProAction, notify],
   );
 
   const value: ErpContextValue = {
@@ -1453,8 +1913,21 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     submitSale,
     submitExpense,
     submitProfitClosing,
+    settleClosingDividend,
+    settleClosingTax,
     exportCoretaxCsv,
+    exportCoretaxSptXml,
+    exportCoretaxFakturXml,
+    exportCoretaxDividendXml,
     exportStockMutationsCsv,
+    subscription,
+    paywallOpen,
+    paywallFeature,
+    openPaywall,
+    closePaywall,
+    guardProAction,
+    startProCheckout,
+    verifyProPayment,
   };
 
   return <ErpContext.Provider value={value}>{children}</ErpContext.Provider>;

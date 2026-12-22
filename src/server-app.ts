@@ -20,6 +20,10 @@ import {
 } from './db/erp-service.ts';
 import { buildCoretaxCsv, buildStockMutationCsv } from './shared/erp-engine.ts';
 import type { AccountingStandard, StockMovementDirection, TaxRegime } from './shared/erp-types.ts';
+import {
+  getMidtransClientConfig,
+  verifyMidtransSignature,
+} from './lib/midtrans-service.ts';
 
 dotenv.config();
 
@@ -169,6 +173,67 @@ function handleRouteError(res: express.Response, error: unknown, fallback: strin
     res.status(400).json({ error: error.message });
     return;
   }
+  if (error instanceof Error && error.message.startsWith('MIDTRANS_NOT_CONFIGURED:')) {
+    res.status(503).json({
+      code: 'MIDTRANS_NOT_CONFIGURED',
+      error: error.message.slice('MIDTRANS_NOT_CONFIGURED:'.length),
+    });
+    return;
+  }
+  if (error instanceof Error && error.message.startsWith('MIDTRANS_API_ERROR:')) {
+    res.status(502).json({ error: error.message.slice('MIDTRANS_API_ERROR:'.length) });
+    return;
+  }
+  if (error instanceof Error && error.message.startsWith('ORDER_NOT_FOUND:')) {
+    res.status(404).json({ error: error.message.slice('ORDER_NOT_FOUND:'.length) });
+    return;
+  }
+  if (error instanceof Error && error.message.startsWith('COMPANY_NOT_FOUND:')) {
+    res.status(404).json({ error: error.message.slice('COMPANY_NOT_FOUND:'.length) });
+    return;
+  }
+  if (error instanceof Error && error.message.startsWith('AMOUNT_MISMATCH:')) {
+    res.status(400).json({ error: error.message.slice('AMOUNT_MISMATCH:'.length) });
+    return;
+  }
+  if (error instanceof Error && error.message.startsWith('NOT_FOUND:')) {
+    res.status(404).json({ error: error.message.slice('NOT_FOUND:'.length) });
+    return;
+  }
+  if (error instanceof Error && error.message.startsWith('FORBIDDEN:')) {
+    res.status(403).json({ error: error.message.slice('FORBIDDEN:'.length) });
+    return;
+  }
+
+  const errCode = (error as { code?: unknown })?.code;
+  const errMsg = error instanceof Error ? error.message : String(error ?? '');
+  if (
+    errCode === 7 ||
+    errCode === 'permission-denied' ||
+    errMsg.includes('PERMISSION_DENIED') ||
+    errMsg.includes('Missing or insufficient permissions')
+  ) {
+    console.error('Firebase Admin Firestore PERMISSION_DENIED:', error);
+    res.status(503).json({
+      code: 'FIREBASE_ADMIN_PERMISSION_DENIED',
+      error:
+        'Akses server ke Firestore ditolak (PERMISSION_DENIED). Pastikan akun layanan server memiliki izin Cloud Datastore User (roles/datastore.user) pada proyek Firebase Anda (memerlukan proyek Google Cloud berakun billing / non-Starter Tier).',
+    });
+    return;
+  }
+  if (
+    errMsg.includes('Could not load the default credentials') ||
+    errMsg.includes('default credentials')
+  ) {
+    console.error('Firebase Admin credentials unavailable:', error);
+    res.status(503).json({
+      code: 'FIREBASE_ADMIN_NO_CREDENTIALS',
+      error:
+        'Kredensial server Google Cloud (Application Default Credentials) tidak tersedia pada environment hosting ini untuk membaca status langganan Firestore.',
+    });
+    return;
+  }
+
   console.error(fallback, error);
   res.status(500).json({ error: fallback });
 }
@@ -176,6 +241,65 @@ function handleRouteError(res: express.Response, error: unknown, fallback: strin
 // Health check
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, service: 'VentureLedger ERP API' });
+});
+
+// ---- Billing & Midtrans Pro Subscription API (Starter Tier: no Admin Firestore write access) ----
+const STARTER_TIER_BILLING_MSG =
+  'Pembayaran & aktivasi otomatis Paket Pro via server dinonaktifkan sementara pada proyek Firebase Starter Tier. Upgrade proyek ke Google Cloud ber-billing saat peluncuran komersial untuk mengaktifkan penulisan webhook Midtrans ke Firestore.';
+
+app.get('/api/v1/billing/config', (_req, res) => {
+  res.json({
+    ...getMidtransClientConfig(),
+    starterTierMode: true,
+  });
+});
+
+app.post('/api/v1/billing/create-transaction', requireAuth, (_req: AuthRequest, res) => {
+  res.status(503).json({
+    code: 'STARTER_TIER_BILLING_DISABLED',
+    error: STARTER_TIER_BILLING_MSG,
+  });
+});
+
+app.post('/api/v1/billing/verify-transaction', requireAuth, (_req: AuthRequest, res) => {
+  res.status(503).json({
+    code: 'STARTER_TIER_BILLING_DISABLED',
+    error: STARTER_TIER_BILLING_MSG,
+  });
+});
+
+app.post('/api/v1/billing/midtrans-webhook', (req, res) => {
+  try {
+    const notification = z
+      .object({
+        order_id: z.string().min(4).max(128),
+        status_code: z.string().min(1).max(16),
+        gross_amount: z.union([z.string(), z.number()]),
+        signature_key: z.string().min(16).max(256),
+        transaction_status: z.string().min(1).max(64),
+        fraud_status: z.string().max(64).optional(),
+      })
+      .parse(req.body);
+
+    const validSignature = verifyMidtransSignature({
+      orderId: notification.order_id,
+      statusCode: notification.status_code,
+      grossAmount: String(notification.gross_amount),
+      signatureKey: notification.signature_key,
+    });
+
+    if (!validSignature) {
+      res.status(403).json({ error: 'Signature Midtrans tidak valid.' });
+      return;
+    }
+
+    res.status(503).json({
+      code: 'STARTER_TIER_BILLING_DISABLED',
+      error: STARTER_TIER_BILLING_MSG,
+    });
+  } catch (error) {
+    handleRouteError(res, error, 'Gagal memproses notifikasi webhook Midtrans.');
+  }
 });
 
 // Auth & User bootstrap

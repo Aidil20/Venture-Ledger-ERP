@@ -1,8 +1,10 @@
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import { STOCK_REASON_LABELS, formatIDR } from '../shared/erp-engine';
+import { STOCK_REASON_LABELS, formatIDR, normalizeClosingRecord } from '../shared/erp-engine';
 import type {
   BalanceSheetReport,
+  CashFlowStatementReport,
+  ClosingHistoryRecord,
   CompanyProfile,
   DailyStockMutationReport,
   FiscalReconciliationResult,
@@ -387,6 +389,206 @@ export function downloadBalanceSheetPdf(
   triggerPdfDownload(
     doc,
     `Neraca_${safeSlug(company.name)}_${safeSlug(periodSlug)}.pdf`,
+  );
+}
+
+export function downloadCashFlowStatementPdf(
+  company: CompanyProfile,
+  report: CashFlowStatementReport,
+  periodInfo?: Pick<ResolvedReportPeriod, 'label' | 'startDate' | 'endDate' | 'periodSlug'>,
+): void {
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' }) as JsPdfWithAutoTable;
+  const standardLabel = report.standard.replace('_', ' ');
+  const periodLabel = periodInfo?.label ?? `${report.startDate} s.d. ${report.endDate}`;
+  const periodRange = `${periodInfo?.startDate ?? report.startDate} s.d. ${periodInfo?.endDate ?? report.endDate}`;
+  const periodSlug = periodInfo?.periodSlug ?? `${report.startDate}_${report.endDate}`;
+
+  const meta = [
+    `Periode: ${periodLabel} (${periodRange})`,
+    `Standar: ${standardLabel}`,
+    'Metode: Langsung (Direct Method)',
+  ];
+
+  let y = drawReportHeader(
+    doc,
+    `Laporan Arus Kas & Setara Kas - ${periodLabel}`,
+    company.name,
+    meta,
+  );
+  y = drawCompanyIdentityBlock(doc, company, y);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.5);
+  doc.setTextColor(...(report.isReconciled ? SUCCESS_TEXT : DANGER_TEXT));
+  doc.text(
+    report.isReconciled
+      ? `Rekonsiliasi Neraca (1101 + 1102): Cocok (${formatIDR(report.endingCashAndEquivalents)})`
+      : `Perhatian: Selisih terhadap saldo Neraca ${formatIDR(report.difference)}`,
+    14,
+    y,
+  );
+  y += 5;
+
+  const ensureSpace = (neededMm: number) => {
+    if (y > doc.internal.pageSize.getHeight() - neededMm) {
+      doc.addPage();
+      y = 18;
+    }
+  };
+
+  const formatSignedFlow = (direction: 'INFLOW' | 'OUTFLOW', amount: number) =>
+    direction === 'INFLOW' ? formatIDR(amount) : formatIDR(-Math.abs(amount));
+
+  const renderSectionTable = (
+    heading: string,
+    lines: CashFlowStatementReport['operatingLines'],
+    netLabel: string,
+    netAmount: number,
+    emptyText: string,
+  ) => {
+    ensureSpace(45);
+    const body =
+      lines.length > 0
+        ? lines.map((l) => [
+            l.reportCode,
+            l.lineItem,
+            l.direction === 'INFLOW' ? 'Kas Masuk' : 'Kas Keluar',
+            formatSignedFlow(l.direction, l.amount),
+          ])
+        : [['-', emptyText, '-', formatIDR(0)]];
+
+    autoTable(doc, {
+      startY: y,
+      head: [['Kode', heading, 'Arus', 'Nominal (Rp)']],
+      body,
+      foot: [['', netLabel, '', formatIDR(netAmount)]],
+      theme: 'grid',
+      styles: {
+        font: 'helvetica',
+        fontSize: 8.8,
+        cellPadding: 2.7,
+        lineColor: BORDER_COLOR,
+        lineWidth: 0.2,
+        textColor: BRAND_SLATE,
+      },
+      headStyles: { fillColor: BRAND_SLATE, textColor: [255, 255, 255], fontStyle: 'bold' },
+      footStyles: { fillColor: TOTAL_BG, textColor: BRAND_SLATE, fontStyle: 'bold' },
+      alternateRowStyles: { fillColor: SURFACE_ALT },
+      columnStyles: {
+        0: { cellWidth: 24 },
+        2: { cellWidth: 24 },
+        3: { cellWidth: 44, halign: 'right' },
+      },
+      didParseCell(data) {
+        if (data.section === 'foot' && data.column.index === 3) {
+          data.cell.styles.halign = 'right';
+        }
+      },
+    });
+    y = (doc.lastAutoTable?.finalY ?? y) + 6;
+  };
+
+  renderSectionTable(
+    'I. Arus Kas dari Aktivitas Operasi',
+    report.operatingLines,
+    'Arus Kas Bersih dari Aktivitas Operasi',
+    report.netOperatingCash,
+    'Tidak ada arus kas operasi pada periode ini',
+  );
+
+  renderSectionTable(
+    'II. Arus Kas dari Aktivitas Investasi',
+    report.investingLines,
+    'Arus Kas Bersih dari Aktivitas Investasi',
+    report.netInvestingCash,
+    'Tidak ada arus kas investasi pada periode ini',
+  );
+
+  renderSectionTable(
+    'III. Arus Kas dari Aktivitas Pendanaan',
+    report.financingLines,
+    'Arus Kas Bersih dari Aktivitas Pendanaan',
+    report.netFinancingCash,
+    'Tidak ada arus kas pendanaan pada periode ini',
+  );
+
+  ensureSpace(55);
+  autoTable(doc, {
+    startY: y,
+    head: [['IV. Ringkasan Kenaikan & Rekonsiliasi Kas & Setara Kas', 'Nominal (Rp)']],
+    body: [
+      ['Kenaikan (Penurunan) Bersih Kas dan Setara Kas', formatIDR(report.netCashChange, true)],
+      ['Saldo Kas dan Setara Kas Awal Periode', formatIDR(report.openingCashAndEquivalents)],
+      ['Saldo Kas dan Setara Kas Akhir Periode', formatIDR(report.endingCashAndEquivalents)],
+      ['Saldo Kas & Bank di Laporan Posisi Keuangan (1101 + 1102)', formatIDR(report.balanceSheetCashAndEquivalents)],
+    ],
+    theme: 'grid',
+    styles: {
+      font: 'helvetica',
+      fontSize: 8.8,
+      cellPadding: 2.8,
+      lineColor: BORDER_COLOR,
+      lineWidth: 0.2,
+      textColor: BRAND_SLATE,
+    },
+    headStyles: { fillColor: BRAND_SKY, textColor: [255, 255, 255], fontStyle: 'bold' },
+    alternateRowStyles: { fillColor: SURFACE_ALT },
+    columnStyles: {
+      1: { cellWidth: 52, halign: 'right', fontStyle: 'bold' },
+    },
+  });
+
+  y = (doc.lastAutoTable?.finalY ?? y) + 6;
+  ensureSpace(40);
+  autoTable(doc, {
+    startY: y,
+    head: [['Kode', 'Rincian Komponen Kas & Setara Kas', 'Saldo Awal', 'Mutasi Bersih', 'Saldo Akhir']],
+    body: report.cashEquivalentsBreakdown.map((acc) => [
+      acc.code,
+      acc.name,
+      formatIDR(acc.openingBalance),
+      formatIDR(acc.netChange, true),
+      formatIDR(acc.endingBalance),
+    ]),
+    foot: [[
+      '',
+      'Total Kas & Setara Kas',
+      formatIDR(report.openingCashAndEquivalents),
+      formatIDR(report.netCashChange, true),
+      formatIDR(report.endingCashAndEquivalents),
+    ]],
+    theme: 'grid',
+    styles: {
+      font: 'helvetica',
+      fontSize: 8.5,
+      cellPadding: 2.6,
+      lineColor: BORDER_COLOR,
+      lineWidth: 0.2,
+      textColor: BRAND_SLATE,
+    },
+    headStyles: { fillColor: BRAND_SLATE, textColor: [255, 255, 255], fontStyle: 'bold' },
+    footStyles: { fillColor: TOTAL_BG, textColor: BRAND_SLATE, fontStyle: 'bold' },
+    alternateRowStyles: { fillColor: SURFACE_ALT },
+    columnStyles: {
+      0: { cellWidth: 18 },
+      2: { cellWidth: 36, halign: 'right' },
+      3: { cellWidth: 36, halign: 'right' },
+      4: { cellWidth: 36, halign: 'right' },
+    },
+    didParseCell(data) {
+      if (data.section === 'foot' && data.column.index >= 2) {
+        data.cell.styles.halign = 'right';
+      }
+    },
+  });
+
+  drawPageFooters(
+    doc,
+    `${company.name} | Laporan Arus Kas & Setara Kas ${periodLabel} (${standardLabel})`,
+  );
+  triggerPdfDownload(
+    doc,
+    `Arus_Kas_Setara_Kas_${safeSlug(company.name)}_${safeSlug(periodSlug)}.pdf`,
   );
 }
 
@@ -833,6 +1035,390 @@ export function downloadSalesInvoicePdf(
   drawPageFooters(doc, `${company.name} · Invoice ${invoice.invoiceNo} · Dicetak via VentureLedger ERP`);
 
   const fileName = `Invoice_${safeSlug(company.name)}_${safeSlug(invoice.invoiceNo)}.pdf`;
+  triggerPdfDownload(doc, fileName);
+  return fileName;
+}
+
+function formatSettlementMethodLabel(method?: string): string {
+  if (method === 'BANK') return 'Transfer Bank Operasional (1102)';
+  if (method === 'CASH') return 'Kas Tunai Operasional (1101)';
+  return '-';
+}
+
+export function downloadDividendDistributionPdf(
+  company: CompanyProfile,
+  record: ClosingHistoryRecord,
+): string {
+  const norm = normalizeClosingRecord(record);
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' }) as JsPdfWithAutoTable;
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const margin = 14;
+
+  const dividendStatusLabel =
+    norm.dividendPayoutStatus === 'DIBAYAR'
+      ? 'SUDAH DIBAYARKAN'
+      : norm.dividendPayoutStatus === 'NIHIL'
+      ? 'NIHIL (TIDAK ADA PEMBAGIAN)'
+      : 'TERUTANG (AKUN 2205)';
+
+  let y = drawReportHeader(
+    doc,
+    `Bukti Pembagian Dividen & Bagi Hasil - Tahun Pajak ${norm.fiscalYear}`,
+    company.name,
+    [
+      `Ref. Jurnal Tutup Buku: ${norm.journalReferenceNo}`,
+      `Tgl Tutup Buku: ${norm.closingDate}`,
+      `Status Pencairan: ${dividendStatusLabel}`,
+    ],
+  );
+  y = drawCompanyIdentityBlock(doc, company, y);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.5);
+  doc.setTextColor(
+    ...(norm.dividendPayoutStatus === 'DIBAYAR'
+      ? SUCCESS_TEXT
+      : norm.dividendPayoutStatus === 'TERUTANG'
+      ? BRAND_SKY
+      : TEXT_MUTED),
+  );
+  doc.text(
+    norm.dividendPayoutStatus === 'DIBAYAR'
+      ? `Status Pencairan: Lunas dibayarkan pada ${norm.dividendPaidDate || '-'} via ${formatSettlementMethodLabel(norm.dividendPaymentMethod)} (${norm.dividendSettlementRefNo || '-'})`
+      : norm.dividendPayoutStatus === 'TERUTANG'
+      ? 'Status Pencairan: Diakui sebagai Utang Dividen / Bagi Hasil (Akun 2205) — belum dicairkan'
+      : 'Status Pencairan: Nihil (100% dialokasikan ke Laba Ditahan / tidak ada saldo dibagi)',
+    margin,
+    y,
+  );
+  y += 5;
+
+  autoTable(doc, {
+    startY: y,
+    head: [['Ringkasan Alokasi Laba & Pembagian Dividen', 'Nominal / Keterangan']],
+    body: [
+      ['Laba Bersih Setelah Pajak (Basis Dividen)', formatIDR(norm.netProfitAfterTax)],
+      [`Alokasi Laba Ditahan (${norm.retainedEarningsPct}%)`, formatIDR(norm.retainedEarningsAmount)],
+      ['Dividen / Bagi Hasil Bruto Dibagikan (Akun 3401)', formatIDR(norm.distributableProfit)],
+      ['Total PPh Dividen Dipotong (Akun 2202)', formatIDR(norm.totalPphWithheld)],
+      ['Total Dividen Neto Dibayarkan ke Pemilik', formatIDR(norm.totalNetDistributed)],
+      [
+        'Kebijakan Reinvestasi UU HPP',
+        company.entityType === 'CV' || company.entityType === 'FIRMA'
+          ? 'Tidak Berlaku (Bentuk Usaha CV / Firma)'
+          : norm.reinvestDividendInId
+          ? 'Ya — Reinvestasi di Indonesia (PPh 0%)'
+          : 'Tidak — Dipotong PPh Final Sesuai Ketentuan',
+      ],
+    ],
+    theme: 'grid',
+    styles: {
+      font: 'helvetica',
+      fontSize: 8.6,
+      cellPadding: 2.6,
+      lineColor: BORDER_COLOR,
+      lineWidth: 0.2,
+      textColor: BRAND_SLATE,
+    },
+    headStyles: { fillColor: BRAND_SLATE, textColor: [255, 255, 255], fontStyle: 'bold' },
+    alternateRowStyles: { fillColor: SURFACE_ALT },
+    columnStyles: {
+      1: { cellWidth: 66, halign: 'right', fontStyle: 'bold' },
+    },
+  });
+
+  y = (doc.lastAutoTable?.finalY ?? y) + 7;
+  if (y > doc.internal.pageSize.getHeight() - 70) {
+    doc.addPage();
+    y = 18;
+  }
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.5);
+  doc.setTextColor(...BRAND_SLATE);
+  doc.text('Rincian Pembagian Dividen / Bagi Hasil per Pemilik', margin, y);
+  y += 3;
+
+  const ownerRows =
+    norm.allocations.length > 0
+      ? norm.allocations.map((row, idx) => [
+          String(idx + 1),
+          `${row.ownerName}\n(${row.ownerTaxType === 'WP_OP' ? 'WP OP' : 'WP Badan DN'})`,
+          `${row.role}\n${row.profitSharePercentage.toFixed(2)}%`,
+          formatIDR(row.grossDividend),
+          formatIDR(row.pphFinal10),
+          formatIDR(row.netReceived),
+          row.taxTreatmentNote,
+        ])
+      : [['-', 'Tidak ada daftar pemilik pada entitas ini', '-', formatIDR(0), formatIDR(0), formatIDR(0), '-']];
+
+  autoTable(doc, {
+    startY: y,
+    head: [['No', 'Pemilik / Sekutu', 'Peran & Porsi', 'Bruto (Rp)', 'PPh Dipotong', 'Neto Diterima', 'Perlakuan Pajak']],
+    body: ownerRows,
+    foot: [
+      [
+        '',
+        'TOTAL DISTRIBUSI',
+        '100,00%',
+        formatIDR(norm.distributableProfit),
+        formatIDR(norm.totalPphWithheld),
+        formatIDR(norm.totalNetDistributed),
+        '',
+      ],
+    ],
+    theme: 'grid',
+    styles: {
+      font: 'helvetica',
+      fontSize: 8,
+      cellPadding: 2.5,
+      lineColor: BORDER_COLOR,
+      lineWidth: 0.2,
+      textColor: BRAND_SLATE,
+      valign: 'middle',
+    },
+    headStyles: { fillColor: BRAND_SKY, textColor: [255, 255, 255], fontStyle: 'bold' },
+    footStyles: { fillColor: TOTAL_BG, textColor: BRAND_SLATE, fontStyle: 'bold' },
+    alternateRowStyles: { fillColor: SURFACE_ALT },
+    columnStyles: {
+      0: { cellWidth: 9, halign: 'center' },
+      1: { cellWidth: 34 },
+      2: { cellWidth: 24 },
+      3: { cellWidth: 27, halign: 'right' },
+      4: { cellWidth: 25, halign: 'right' },
+      5: { cellWidth: 27, halign: 'right', fontStyle: 'bold' },
+      6: { cellWidth: 36 },
+    },
+    didParseCell(data) {
+      if (data.section === 'foot' && (data.column.index >= 3 && data.column.index <= 5)) {
+        data.cell.styles.halign = 'right';
+      }
+    },
+  });
+
+  let afterY = (doc.lastAutoTable?.finalY ?? y) + 12;
+  if (afterY > doc.internal.pageSize.getHeight() - 45) {
+    doc.addPage();
+    afterY = 20;
+  }
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.2);
+  doc.setTextColor(...TEXT_MUTED);
+  const noteLines = doc.splitTextToSize(
+    `Bukti pembagian dividen/bagi hasil ini diterbitkan berdasarkan pencatatan tutup buku (${norm.journalReferenceNo}) untuk keperluan pertanggungjawaban ekuitas pemilik dan arsip audit perusahaan.`,
+    102,
+  ) as string[];
+  doc.text(noteLines, margin, afterY);
+
+  const sigX = pageWidth - margin - 28;
+  doc.setTextColor(...BRAND_SLATE);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.5);
+  doc.text('Disahkan oleh Pimpinan / Direktur,', sigX, afterY, { align: 'center' });
+  doc.setDrawColor(...BORDER_COLOR);
+  doc.line(sigX - 25, afterY + 19, sigX + 25, afterY + 19);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.6);
+  const sigName = doc.splitTextToSize(company.name || 'VentureLedger ERP', 52) as string[];
+  doc.text(sigName[0], sigX, afterY + 23.5, { align: 'center' });
+
+  drawPageFooters(
+    doc,
+    `${company.name} · Bukti Pembagian Dividen ${norm.fiscalYear} (${norm.journalReferenceNo})`,
+  );
+
+  const fileName = `Bukti_Pembagian_Dividen_${safeSlug(company.name)}_${norm.fiscalYear}_${safeSlug(norm.journalReferenceNo)}.pdf`;
+  triggerPdfDownload(doc, fileName);
+  return fileName;
+}
+
+export function downloadDividendTaxProofPdf(
+  company: CompanyProfile,
+  record: ClosingHistoryRecord,
+): string {
+  const norm = normalizeClosingRecord(record);
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' }) as JsPdfWithAutoTable;
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const margin = 14;
+
+  const taxStatusLabel =
+    norm.taxPaymentStatus === 'DISETOR'
+      ? 'SUDAH DISETOR'
+      : norm.taxPaymentStatus === 'NIHIL'
+      ? 'NIHIL (Rp 0)'
+      : 'TERUTANG (BELUM DISETOR)';
+
+  let y = drawReportHeader(
+    doc,
+    `Bukti Pemotongan PPh Dividen & Pajak Terutang - ${norm.fiscalYear}`,
+    company.name,
+    [
+      `Ref. Jurnal Tutup Buku: ${norm.journalReferenceNo}`,
+      `Bentuk Usaha: ${company.entityType.replace('_', ' ')}`,
+      `Status Pajak: ${taxStatusLabel}`,
+    ],
+  );
+  y = drawCompanyIdentityBlock(doc, company, y);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.5);
+  doc.setTextColor(...BRAND_SLATE);
+  doc.text('Bagian I. Bukti Pemotongan PPh atas Pembagian Dividen / Bagi Hasil', margin, y);
+  y += 3;
+
+  const withholdingRows =
+    norm.allocations.length > 0
+      ? norm.allocations.map((row, idx) => {
+          const effRate =
+            row.grossDividend > 0 && row.pphFinal10 > 0
+              ? `${((row.pphFinal10 / row.grossDividend) * 100).toFixed(1)}%`
+              : '0,0%';
+          return [
+            String(idx + 1),
+            row.ownerName,
+            row.ownerTaxType === 'WP_OP' ? 'WP Orang Pribadi' : 'WP Badan DN',
+            formatIDR(row.grossDividend),
+            effRate,
+            formatIDR(row.pphFinal10),
+            row.taxTreatmentNote,
+          ];
+        })
+      : [['-', 'Tidak ada objek pemotongan', '-', formatIDR(0), '0,0%', formatIDR(0), '-']];
+
+  autoTable(doc, {
+    startY: y,
+    head: [['No', 'Penerima Penghasilan', 'Status WP', 'Bruto Dividen', 'Tarif', 'PPh Dipotong', 'Dasar Perpajakan']],
+    body: withholdingRows,
+    foot: [
+      [
+        '',
+        'TOTAL PPh DIVIDEN DIPOTONG (AKUN 2202)',
+        '',
+        formatIDR(norm.distributableProfit),
+        '',
+        formatIDR(norm.totalPphWithheld),
+        '',
+      ],
+    ],
+    theme: 'grid',
+    styles: {
+      font: 'helvetica',
+      fontSize: 8,
+      cellPadding: 2.4,
+      lineColor: BORDER_COLOR,
+      lineWidth: 0.2,
+      textColor: BRAND_SLATE,
+      valign: 'middle',
+    },
+    headStyles: { fillColor: BRAND_SLATE, textColor: [255, 255, 255], fontStyle: 'bold' },
+    footStyles: { fillColor: TOTAL_BG, textColor: BRAND_SLATE, fontStyle: 'bold' },
+    alternateRowStyles: { fillColor: SURFACE_ALT },
+    columnStyles: {
+      0: { cellWidth: 9, halign: 'center' },
+      1: { cellWidth: 34 },
+      2: { cellWidth: 27 },
+      3: { cellWidth: 27, halign: 'right' },
+      4: { cellWidth: 14, halign: 'right' },
+      5: { cellWidth: 27, halign: 'right', fontStyle: 'bold' },
+      6: { cellWidth: 44 },
+    },
+    didParseCell(data) {
+      if (data.section === 'foot' && (data.column.index === 3 || data.column.index === 5)) {
+        data.cell.styles.halign = 'right';
+      }
+    },
+  });
+
+  y = (doc.lastAutoTable?.finalY ?? y) + 8;
+  if (y > doc.internal.pageSize.getHeight() - 80) {
+    doc.addPage();
+    y = 18;
+  }
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.5);
+  doc.setTextColor(...BRAND_SLATE);
+  doc.text('Bagian II. Ikhtisar Pajak Terutang Tahun Pajak & Status Penyetoran', margin, y);
+  y += 3;
+
+  autoTable(doc, {
+    startY: y,
+    head: [['Komponen Kewajiban Pajak & Tracking Penyetoran', 'Nilai / Informasi']],
+    body: [
+      ['1. PPh Dividen Dipotong atas Pemilik (Akun 2202)', formatIDR(norm.totalPphWithheld)],
+      [`2. PPh Badan / Final UMKM Terutang Tahun ${norm.fiscalYear}`, formatIDR(norm.corporateTaxPayable)],
+      ['3. PPh Pasal 29 Kurang Bayar (Setelah Kredit PPh 24 & 25)', formatIDR(norm.pph29Underpayment)],
+      ['TOTAL PAJAK TERUTANG / WAJIB DISETOR (1 + 3)', formatIDR(norm.totalTaxObligation)],
+      ['Status Penyetoran ke Kas Negara', taxStatusLabel],
+      ['Tanggal Penyetoran Pajak', norm.taxPaidDate || 'Belum disetor / dicatat'],
+      ['Kanal / Akun Pembayaran', formatSettlementMethodLabel(norm.taxPaymentMethod)],
+      ['NTPN / Kode Billing / Bukti Setor', norm.taxNtpn || '-'],
+      ['No. Referensi Jurnal Penyetoran', norm.taxSettlementRefNo || '-'],
+    ],
+    theme: 'grid',
+    styles: {
+      font: 'helvetica',
+      fontSize: 8.6,
+      cellPadding: 2.6,
+      lineColor: BORDER_COLOR,
+      lineWidth: 0.2,
+      textColor: BRAND_SLATE,
+    },
+    headStyles: { fillColor: BRAND_SKY, textColor: [255, 255, 255], fontStyle: 'bold' },
+    alternateRowStyles: { fillColor: SURFACE_ALT },
+    columnStyles: {
+      1: { cellWidth: 68, halign: 'right', fontStyle: 'bold' },
+    },
+    didParseCell(data) {
+      if (data.section === 'body' && data.row.index === 3) {
+        data.cell.styles.fillColor = TOTAL_BG;
+        data.cell.styles.fontStyle = 'bold';
+      }
+      if (data.section === 'body' && data.row.index === 4) {
+        data.cell.styles.textColor =
+          norm.taxPaymentStatus === 'DISETOR'
+            ? SUCCESS_TEXT
+            : norm.taxPaymentStatus === 'TERUTANG'
+            ? DANGER_TEXT
+            : TEXT_MUTED;
+      }
+    },
+  });
+
+  let afterY = (doc.lastAutoTable?.finalY ?? y) + 12;
+  if (afterY > doc.internal.pageSize.getHeight() - 45) {
+    doc.addPage();
+    afterY = 20;
+  }
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.2);
+  doc.setTextColor(...TEXT_MUTED);
+  const legalNote = doc.splitTextToSize(
+    'Dokumen ini merangkum bukti pemotongan PPh atas dividen/bagi hasil serta posisi pajak penghasilan badan/UMKM terutang berdasarkan rekonsiliasi fiskal V-Tax & penutupan buku V-Equity. Pelaporan SPT & penyetoran resmi tetap mengacu pada e-Billing / Coretax DJP.',
+    102,
+  ) as string[];
+  doc.text(legalNote, margin, afterY);
+
+  const sigX = pageWidth - margin - 28;
+  doc.setTextColor(...BRAND_SLATE);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.5);
+  doc.text('Pemotong / Penanggung Jawab Pajak,', sigX, afterY, { align: 'center' });
+  doc.setDrawColor(...BORDER_COLOR);
+  doc.line(sigX - 25, afterY + 19, sigX + 25, afterY + 19);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.6);
+  const sigName = doc.splitTextToSize(company.name || 'VentureLedger ERP', 52) as string[];
+  doc.text(sigName[0], sigX, afterY + 23.5, { align: 'center' });
+
+  drawPageFooters(
+    doc,
+    `${company.name} · Bukti Pajak Dividen & Terutang ${norm.fiscalYear} (${norm.journalReferenceNo})`,
+  );
+
+  const fileName = `Bukti_Pajak_Dividen_Terutang_${safeSlug(company.name)}_${norm.fiscalYear}_${safeSlug(norm.journalReferenceNo)}.pdf`;
   triggerPdfDownload(doc, fileName);
   return fileName;
 }

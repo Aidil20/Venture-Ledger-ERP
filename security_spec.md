@@ -8,6 +8,7 @@
 5. **Temporal Integrity**: `createdAt` must equal `request.time` on creation; `updatedAt` (where applicable) must equal `request.time` on create and update.
 6. **Bounded Payloads**: Every string enforces `.size()` limits matching `firebase-blueprint.json`; `journal.lines` is bounded to `2..50` items and `closing.allocations` to `1..20` items.
 7. **Immutable Accounting Ledger**: `journals`, `stockMovements`, and `closings` cannot be overwritten or deleted from client SDKs (append-only ledger integrity).
+8. **Pro Subscription Tamper Protection**: Client company creation only permits `subscription.status == 'TRIAL'` bounded within 15 days; clients are strictly forbidden from modifying `subscription`, and subcollection writes require an active (`TRIAL` or `ACTIVE`) subscription whose `expiresAt > request.time` (expired companies remain readable in Read-Only Grace Mode).
 
 ## 2. The "Dirty Dozen" Attack Payloads (All Must Return `PERMISSION_DENIED`)
 1. **Cross-Tenant Read**: User B reads `/users/{userA}/companies/{coId}` -> DENIED (`!isOwner(uid)`).
@@ -22,3 +23,4 @@
 10. **Ledger Deletion Attempt**: Delete a posted `JournalEntry` or `StockMovement` -> DENIED (`allow update, delete: if false`).
 11. **Unbounded Array Injection**: Create `JournalEntry` with `lines` array of 100 items -> DENIED (`data.lines.size() <= 50`).
 12. **Blanket List Scraping**: User B queries `collection('companies')` across `/users/{userA}` -> DENIED (`allow list` evaluates `isOwner(uid) && resource.data.ownerUid == request.auth.uid`).
+13. **Client Subscription Elevation**: Client attempts to create a company with `subscription.status: 'ACTIVE'`, backdate/extend `expiresAt > +15d`, update `subscription` via client SDK, or write journals after `expiresAt` -> DENIED (`hasActiveSubscription` & `!affectedKeys().hasAny(['subscription'])`).

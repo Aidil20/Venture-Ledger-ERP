@@ -1,6 +1,10 @@
 import React, { useEffect, useState } from 'react';
-import { Plus, Trash2 } from 'lucide-react';
+import { CreditCard, ExternalLink, FileText, Mail, Plus, ShieldCheck, Trash2 } from 'lucide-react';
 import { useErp } from '../../context/ErpContext';
+import { COMPANY_LEGAL_IDENTITY, LEGAL_ROUTE_LINKS } from '../../data/legal-documents';
+import { navigateToPath } from '../../lib/legal-navigation';
+import { PRO_MONTHLY_PRICE_IDR, formatSubscriptionExpiryID } from '../../shared/subscription';
+import { deriveCoretaxNitku22, formatIDR, normalizeCoretaxTin16 } from '../../shared/erp-engine';
 import type { AccountingStandard, EntityType, OwnerTaxType, TaxRegime } from '../../shared/erp-types';
 
 interface CompanySettingsViewProps {
@@ -8,8 +12,19 @@ interface CompanySettingsViewProps {
 }
 
 export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpenNewCompany }) => {
-  const { companies, activeCompany, switchCompany, owners, updateCompany, saveOwners, notify } =
-    useErp();
+  const {
+    mode,
+    companies,
+    activeCompany,
+    switchCompany,
+    owners,
+    updateCompany,
+    saveOwners,
+    subscription,
+    openPaywall,
+    guardProAction,
+    notify,
+  } = useErp();
 
   const [name, setName] = useState(activeCompany?.name ?? '');
   const [entityType, setEntityType] = useState<EntityType>(activeCompany?.entityType ?? 'PT_UMUM');
@@ -20,11 +35,13 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
     activeCompany?.taxRegime ?? 'PPH_BADAN_UMUM',
   );
   const [npwp, setNpwp] = useState(activeCompany?.npwp ?? '');
+  const [nitku, setNitku] = useState(activeCompany?.nitku ?? '');
   const [address, setAddress] = useState(activeCompany?.address ?? '');
   const [ownerDrafts, setOwnerDrafts] = useState(
     owners.map((o) => ({
       ownerName: o.ownerName,
       ownerTaxType: o.ownerTaxType,
+      npwpOrNik: o.npwpOrNik ?? '',
       role: o.role,
       profitSharePercentage: o.profitSharePercentage,
       capitalContribution: o.capitalContribution,
@@ -38,6 +55,7 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
       setAccountingStandard(activeCompany.accountingStandard);
       setTaxRegime(activeCompany.taxRegime);
       setNpwp(activeCompany.npwp);
+      setNitku(activeCompany.nitku ?? '');
       setAddress(activeCompany.address);
     }
   }, [activeCompany]);
@@ -47,6 +65,7 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
       owners.map((o) => ({
         ownerName: o.ownerName,
         ownerTaxType: o.ownerTaxType,
+        npwpOrNik: o.npwpOrNik ?? '',
         role: o.role,
         profitSharePercentage: o.profitSharePercentage,
         capitalContribution: o.capitalContribution,
@@ -54,12 +73,15 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
     );
   }, [owners]);
 
+  const tinPreview = normalizeCoretaxTin16(npwp);
+  const nitkuPreview = deriveCoretaxNitku22(tinPreview.tin16, nitku);
   const totalPct = ownerDrafts.reduce((s, o) => s + Number(o.profitSharePercentage || 0), 0);
 
   const handleSaveCompany = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!guardProAction('Ubah Profil Badan Usaha')) return;
     try {
-      await updateCompany({ name, entityType, accountingStandard, taxRegime, npwp, address });
+      await updateCompany({ name, entityType, accountingStandard, taxRegime, npwp, nitku, address });
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Gagal memperbarui profil.');
     }
@@ -67,6 +89,7 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
 
   const handleSaveOwners = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!guardProAction('Ubah Komposisi Pemilik / Sekutu')) return;
     try {
       await saveOwners(ownerDrafts);
     } catch (err) {
@@ -76,6 +99,68 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
 
   return (
     <div className="space-y-6">
+      {mode === 'auth' && activeCompany && (
+        <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+          <div className="px-6 py-4 bg-slate-900 text-white flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <ShieldCheck className="w-5 h-5 text-sky-400 shrink-0" />
+              <div>
+                <h2 className="text-sm font-semibold">Langganan Paket Pro &amp; Penagihan</h2>
+                <p className="text-xs text-slate-300 mt-0.5">
+                  Paket Pro tunggal Rp150.000 / 30 hari per entitas usaha · Pembayaran via Midtrans
+                </p>
+              </div>
+            </div>
+            <span
+              className={`px-2.5 py-1 text-[11px] font-semibold rounded ${
+                !subscription.isProActive
+                  ? 'bg-red-500/20 text-red-200 border border-red-400/40'
+                  : subscription.isTrial
+                  ? 'bg-sky-500/20 text-sky-200 border border-sky-400/40'
+                  : 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/40'
+              }`}
+            >
+              {!subscription.isProActive
+                ? 'Expired (Read-Only)'
+                : subscription.isTrial
+                ? `Uji Coba Gratis · ${subscription.daysLeft} hari tersisa`
+                : `Paket Pro Aktif · ${subscription.daysLeft} hari tersisa`}
+            </span>
+          </div>
+          <div className="p-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+            <div className="space-y-1 text-xs text-slate-600">
+              <div>
+                Entitas Aktif: <strong className="text-slate-900">{activeCompany.name}</strong>
+              </div>
+              <div>
+                Berlaku s.d.:{' '}
+                <strong className="font-mono text-slate-900">
+                  {formatSubscriptionExpiryID(subscription.expiresAtIso)}
+                </strong>
+                {subscription.lastOrderId ? (
+                  <span className="ml-2 text-slate-500 font-mono">
+                    (Ref: {subscription.lastOrderId})
+                  </span>
+                ) : null}
+              </div>
+              <p className="text-[11px] text-slate-500">
+                Perpanjangan lebih awal otomatis menambahkan +30 hari di atas tanggal berakhir
+                saat ini tanpa memotong sisa hari aktif.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => openPaywall('Langganan Paket Pro')}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-sky-600 hover:bg-sky-700 rounded-md whitespace-nowrap shrink-0"
+            >
+              <CreditCard className="w-4 h-4" />
+              {subscription.isProActive
+                ? `Perpanjang +30 Hari (${formatIDR(PRO_MONTHLY_PRICE_IDR)})`
+                : `Aktifkan Paket Pro (${formatIDR(PRO_MONTHLY_PRICE_IDR)})`}
+            </button>
+          </div>
+        </section>
+      )}
       <section className="bg-white border border-slate-200 rounded-lg p-6">
         <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
           <div>
@@ -188,15 +273,37 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
             </div>
             <div>
               <label htmlFor="cfg-npwp" className="block text-xs font-medium text-slate-700 mb-1">
-                NPWP / NITKU
+                NPWP Badan (15 atau 16 Digit Coretax)
               </label>
               <input
                 id="cfg-npwp"
                 type="text"
                 value={npwp}
                 onChange={(e) => setNpwp(e.target.value)}
+                placeholder="Contoh: 09.452.810.3-014.000 atau 16 digit"
                 className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-md"
               />
+              <p className="mt-1 text-[11px] font-mono text-slate-500">
+                TIN Coretax: <strong className="text-slate-800">{tinPreview.tin16}</strong> ·{' '}
+                {tinPreview.formattedNote}
+              </p>
+            </div>
+            <div>
+              <label htmlFor="cfg-nitku" className="block text-xs font-medium text-slate-700 mb-1">
+                NITKU / ID TKU (22 Digit atau 6 Digit Cabang)
+              </label>
+              <input
+                id="cfg-nitku"
+                type="text"
+                value={nitku}
+                onChange={(e) => setNitku(e.target.value)}
+                placeholder="Kosongkan untuk Pusat (000000)"
+                className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-md"
+              />
+              <p className="mt-1 text-[11px] font-mono text-slate-500">
+                ID TKU XML: <strong className="text-slate-800">{nitkuPreview.nitku22}</strong>
+                {nitkuPreview.isDefaultHq ? ' (Kantor Pusat)' : ''}
+              </p>
             </div>
             <div className="sm:col-span-2">
               <label htmlFor="cfg-addr" className="block text-xs font-medium text-slate-700 mb-1">
@@ -243,6 +350,7 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
                 {
                   ownerName: '',
                   ownerTaxType: 'WP_OP',
+                  npwpOrNik: '',
                   role: 'Pemegang Saham',
                   profitSharePercentage: 0,
                   capitalContribution: 0,
@@ -269,7 +377,7 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
                     prev.map((row, i) => (i === idx ? { ...row, ownerName: e.target.value } : row)),
                   )
                 }
-                className="col-span-4 px-2.5 py-2 text-xs border border-slate-300 rounded-md"
+                className="col-span-3 px-2.5 py-2 text-xs border border-slate-300 rounded-md"
               />
               <select
                 aria-label={`Status pajak ${idx + 1}`}
@@ -281,11 +389,23 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
                     ),
                   )
                 }
-                className="col-span-3 px-2 py-2 text-xs border border-slate-300 rounded-md bg-white"
+                className="col-span-2 px-2 py-2 text-xs border border-slate-300 rounded-md bg-white"
               >
                 <option value="WP_OP">WP Orang Pribadi</option>
                 <option value="WP_BADAN">WP Badan DN</option>
               </select>
+              <input
+                type="text"
+                placeholder="NIK / NPWP 16 Digit"
+                aria-label={`NIK atau NPWP pemilik ${idx + 1}`}
+                value={o.npwpOrNik}
+                onChange={(e) =>
+                  setOwnerDrafts((prev) =>
+                    prev.map((row, i) => (i === idx ? { ...row, npwpOrNik: e.target.value } : row)),
+                  )
+                }
+                className="col-span-3 px-2 py-2 text-xs font-mono border border-slate-300 rounded-md"
+              />
               <input
                 type="text"
                 placeholder="Peran"
@@ -311,7 +431,7 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
                     ),
                   )
                 }
-                className="col-span-2 px-2 py-2 text-xs font-mono tabular-nums border border-slate-300 rounded-md"
+                className="col-span-1 px-2 py-2 text-xs font-mono tabular-nums border border-slate-300 rounded-md"
               />
               <button
                 type="button"
@@ -334,6 +454,77 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
             </button>
           </div>
         </form>
+      </section>
+
+      <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+        <div className="px-6 py-4 border-b border-slate-200 flex items-center gap-2">
+          <FileText className="w-4 h-4 text-sky-600 shrink-0" />
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900">
+              Legalitas Layanan, Privasi &amp; Penghapusan Data (UU PDP)
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Dikelola oleh {COMPANY_LEGAL_IDENTITY.companyLegalName} · {COMPANY_LEGAL_IDENTITY.address}
+            </p>
+          </div>
+        </div>
+        <div className="p-6 space-y-5">
+          <div className="flex flex-wrap gap-2.5">
+            {LEGAL_ROUTE_LINKS.map((link) => (
+              <a
+                key={link.path}
+                href={link.path}
+                onClick={(e) => {
+                  if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                    e.preventDefault();
+                    navigateToPath(link.path);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-800 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-md whitespace-nowrap"
+              >
+                <span>{link.shortLabel}</span>
+                <ExternalLink className="w-3 h-3 text-slate-500" />
+              </a>
+            ))}
+            <a
+              href="/legal"
+              onClick={(e) => {
+                if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                  e.preventDefault();
+                  navigateToPath('/legal');
+                }
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-sky-700 bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded-md whitespace-nowrap"
+            >
+              <span>Dokumen Legalitas Lengkap (PDF)</span>
+              <ExternalLink className="w-3 h-3" />
+            </a>
+          </div>
+
+          <div className="p-4 rounded-md bg-slate-50 border border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+            <div className="space-y-1 text-xs text-slate-700 leading-relaxed">
+              <div className="font-semibold text-slate-900">
+                Hak Subjek Data &amp; Penghapusan Akun (UU PDP No. 27 Tahun 2022)
+              </div>
+              <p>
+                Anda berhak mengakses, mengunduh salinan laporan pembukuan, menarik persetujuan, atau
+                mengajukan penghapusan akun beserta seluruh data pembukuan kapan saja melalui email ke{' '}
+                <strong className="text-slate-900">{COMPANY_LEGAL_IDENTITY.email}</strong> atau
+                WhatsApp{' '}
+                <strong className="text-slate-900">{COMPANY_LEGAL_IDENTITY.whatsappRaw}</strong>.
+              </p>
+            </div>
+            <a
+              href={`mailto:${COMPANY_LEGAL_IDENTITY.email}?subject=${encodeURIComponent(
+                `Permohonan Penghapusan Akun & Data UU PDP — ${activeCompany?.name ?? 'VentureLedger ERP'}`,
+              )}`}
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-slate-900 bg-white hover:bg-slate-100 border border-slate-300 rounded-md whitespace-nowrap shrink-0"
+            >
+              <Mail className="w-3.5 h-3.5" />
+              Ajukan Penghapusan Data
+            </a>
+          </div>
+        </div>
       </section>
     </div>
   );
