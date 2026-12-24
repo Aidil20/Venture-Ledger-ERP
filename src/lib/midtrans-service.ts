@@ -5,6 +5,14 @@ import {
   TRIAL_DAYS,
 } from '../shared/subscription.ts';
 
+export type MidtransKeyKind =
+  | 'SANDBOX_SERVER'
+  | 'SANDBOX_CLIENT'
+  | 'PRODUCTION_SERVER'
+  | 'PRODUCTION_CLIENT'
+  | 'EMPTY'
+  | 'INVALID';
+
 export interface MidtransClientConfig {
   priceIdr: number;
   durationDays: number;
@@ -14,7 +22,20 @@ export interface MidtransClientConfig {
   configured: boolean;
   preCommercialMode: boolean;
   configIssue: string | null;
+  serverKeyValid: boolean;
+  clientKeyValid: boolean;
+  serverKeyKind: MidtransKeyKind;
+  clientKeyKind: MidtransKeyKind;
   snapJsUrl: string;
+}
+
+function classifyMidtransKey(val: string): MidtransKeyKind {
+  if (!val) return 'EMPTY';
+  if (val.startsWith('SB-Mid-server-')) return 'SANDBOX_SERVER';
+  if (val.startsWith('SB-Mid-client-')) return 'SANDBOX_CLIENT';
+  if (val.startsWith('Mid-server-')) return 'PRODUCTION_SERVER';
+  if (val.startsWith('Mid-client-')) return 'PRODUCTION_CLIENT';
+  return 'INVALID';
 }
 
 export function getMidtransEnv() {
@@ -27,6 +48,14 @@ export function getMidtransEnv() {
 
 export function getMidtransClientConfig(): MidtransClientConfig {
   const { preCommercialMode, serverKey, clientKey, isProduction } = getMidtransEnv();
+  const serverKeyKind = classifyMidtransKey(serverKey);
+  const clientKeyKind = classifyMidtransKey(clientKey);
+  const serverKeyValid = isProduction
+    ? serverKeyKind === 'PRODUCTION_SERVER'
+    : serverKeyKind === 'SANDBOX_SERVER';
+  const clientKeyValid = isProduction
+    ? clientKeyKind === 'PRODUCTION_CLIENT'
+    : clientKeyKind === 'SANDBOX_CLIENT';
 
   if (preCommercialMode) {
     return {
@@ -38,6 +67,10 @@ export function getMidtransClientConfig(): MidtransClientConfig {
       configured: false,
       preCommercialMode: true,
       configIssue: null,
+      serverKeyValid,
+      clientKeyValid,
+      serverKeyKind,
+      clientKeyKind,
       snapJsUrl: 'https://app.sandbox.midtrans.com/snap/snap.js',
     };
   }
@@ -64,6 +97,10 @@ export function getMidtransClientConfig(): MidtransClientConfig {
     configured: isValid,
     preCommercialMode: false,
     configIssue,
+    serverKeyValid,
+    clientKeyValid,
+    serverKeyKind,
+    clientKeyKind,
     snapJsUrl: isProduction
       ? 'https://app.midtrans.com/snap/snap.js'
       : 'https://app.sandbox.midtrans.com/snap/snap.js',
@@ -87,9 +124,14 @@ export function validateMidtransConfig(): {
         : 'MIDTRANS_NOT_CONFIGURED:Mode Sandbox aktif, tetapi MIDTRANS_SERVER_KEY (SB-Mid-server-...) dan MIDTRANS_CLIENT_KEY (SB-Mid-client-...) belum diisi pada Secrets server.',
     );
   }
-  if (clientKey.startsWith('Mid-server-') || clientKey.startsWith('SB-Mid-server-')) {
+  if (clientKey.startsWith('SB-Mid-server-')) {
     throw new Error(
-      'MIDTRANS_NOT_CONFIGURED:MIDTRANS_CLIENT_KEY berisi Server Key. Ganti dengan Client Key Sandbox (berawalan SB-Mid-client-...).',
+      'MIDTRANS_NOT_CONFIGURED:MIDTRANS_CLIENT_KEY saat ini terisi Server Key Sandbox (awalan SB-Mid-server-...), bukan Client Key. Di Dashboard Midtrans Sandbox → Settings → Access Keys, salin kolom Client Key (awalan SB-Mid-client-...), bukan Server Key.',
+    );
+  }
+  if (clientKey.startsWith('Mid-server-')) {
+    throw new Error(
+      'MIDTRANS_NOT_CONFIGURED:MIDTRANS_CLIENT_KEY berisi Server Key Production (awalan Mid-server-...). Ganti dengan Client Key Sandbox (berawalan SB-Mid-client-...).',
     );
   }
   if (serverKey.startsWith('Mid-client-') || serverKey.startsWith('SB-Mid-client-')) {

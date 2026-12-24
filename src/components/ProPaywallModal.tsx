@@ -90,6 +90,9 @@ export const ProPaywallModal: React.FC = () => {
   const [midtransIsProduction, setMidtransIsProduction] = useState(false);
   const [preCommercialMode, setPreCommercialMode] = useState(false);
   const [midtransConfigIssue, setMidtransConfigIssue] = useState<string | null>(null);
+  const [serverKeyValid, setServerKeyValid] = useState(false);
+  const [clientKeyValid, setClientKeyValid] = useState(false);
+  const [clientKeyKind, setClientKeyKind] = useState<string>('EMPTY');
   const [lastPaidOrderId, setLastPaidOrderId] = useState<string | null>(null);
 
   useEffect(() => {
@@ -113,6 +116,9 @@ export const ProPaywallModal: React.FC = () => {
             isProduction?: boolean;
             preCommercialMode?: boolean;
             configIssue?: string | null;
+            serverKeyValid?: boolean;
+            clientKeyValid?: boolean;
+            clientKeyKind?: string;
           } | null,
         ) => {
           if (!cancelled && cfg) {
@@ -120,6 +126,9 @@ export const ProPaywallModal: React.FC = () => {
             setMidtransConfigured(Boolean(cfg.configured));
             setMidtransIsProduction(Boolean(cfg.isProduction));
             setMidtransConfigIssue(cfg.configIssue ?? null);
+            setServerKeyValid(Boolean(cfg.serverKeyValid));
+            setClientKeyValid(Boolean(cfg.clientKeyValid));
+            setClientKeyKind(cfg.clientKeyKind ?? 'EMPTY');
           }
         },
       )
@@ -420,18 +429,31 @@ export const ProPaywallModal: React.FC = () => {
               )}
 
               {isSandboxAwaitingKeys && (
-                <div className="p-3.5 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-950 leading-relaxed space-y-1.5">
+                <div className="p-3.5 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-950 leading-relaxed space-y-2">
                   <p>
-                    <strong>Mode Sandbox Aktif — Kredensial Sandbox Diperlukan:</strong> Atur{' '}
-                    <code className="font-mono bg-white/80 px-1 rounded">MIDTRANS_SERVER_KEY</code>{' '}
-                    (berawalan <code className="font-mono">SB-Mid-server-...</code>) dan{' '}
-                    <code className="font-mono bg-white/80 px-1 rounded">MIDTRANS_CLIENT_KEY</code>{' '}
-                    (berawalan <code className="font-mono">SB-Mid-client-...</code>) di{' '}
-                    <strong>Settings → Secrets</strong> pada server aplikasi.
+                    <strong>Mode Sandbox Aktif — Status Kunci Server (Secrets):</strong>
                   </p>
+                  <ul className="space-y-1 text-[11px] bg-white/80 border border-amber-200 rounded p-2.5">
+                    <li className="flex items-center justify-between gap-2">
+                      <code className="font-mono font-semibold text-slate-900">MIDTRANS_SERVER_KEY</code>
+                      <span className={serverKeyValid ? 'text-emerald-700 font-semibold' : 'text-red-700 font-semibold'}>
+                        {serverKeyValid ? '✓ Valid (SB-Mid-server-...)' : '✕ Belum sesuai (wajib SB-Mid-server-...)'}
+                      </span>
+                    </li>
+                    <li className="flex items-center justify-between gap-2">
+                      <code className="font-mono font-semibold text-slate-900">MIDTRANS_CLIENT_KEY</code>
+                      <span className={clientKeyValid ? 'text-emerald-700 font-semibold' : 'text-red-700 font-semibold'}>
+                        {clientKeyValid
+                          ? '✓ Valid (SB-Mid-client-...)'
+                          : clientKeyKind === 'SANDBOX_SERVER' || clientKeyKind === 'PRODUCTION_SERVER'
+                          ? '✕ Masih berisi Server Key (ganti SB-Mid-client-...)'
+                          : '✕ Belum sesuai (wajib SB-Mid-client-...)'}
+                      </span>
+                    </li>
+                  </ul>
                   {midtransConfigIssue && (
                     <p className="text-[11px] text-red-800 bg-red-50 border border-red-200 rounded px-2.5 py-1.5">
-                      <strong>Detail Konfigurasi:</strong> {midtransConfigIssue}
+                      <strong>Detail:</strong> {midtransConfigIssue}
                     </p>
                   )}
                 </div>
@@ -677,7 +699,7 @@ export const ProPaywallModal: React.FC = () => {
             </div>
           )}
 
-          {modalError && (
+          {modalError && (!isSandboxAwaitingKeys || modalError !== midtransConfigIssue) && (
             <div className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800 leading-relaxed">
               {modalError}
             </div>

@@ -903,12 +903,21 @@ test('getMidtransClientConfig defaults to Sandbox mode, validates SB-Mid-* keys 
     assert.equal(sandboxReadyCfg.configIssue, null);
     assert.equal(sandboxReadyCfg.snapJsUrl, 'https://app.sandbox.midtrans.com/snap/snap.js');
 
-    // 2. Sandbox rejects Production Mid-server- key in MIDTRANS_CLIENT_KEY
+    // 2. Sandbox rejects SB-Mid-server- or Mid-server- key in MIDTRANS_CLIENT_KEY while keeping serverKeyValid=true
+    process.env.MIDTRANS_CLIENT_KEY = 'SB-Mid-server-wrong-on-purpose';
+    const sandboxServerInClientCfg = getMidtransClientConfig();
+    assert.equal(sandboxServerInClientCfg.preCommercialMode, false);
+    assert.equal(sandboxServerInClientCfg.configured, false);
+    assert.equal(sandboxServerInClientCfg.clientKey, '');
+    assert.equal(sandboxServerInClientCfg.serverKeyValid, true);
+    assert.equal(sandboxServerInClientCfg.clientKeyValid, false);
+    assert.equal(sandboxServerInClientCfg.clientKeyKind, 'SANDBOX_SERVER');
+    assert.ok(sandboxServerInClientCfg.configIssue?.includes('SB-Mid-server-'));
+
     process.env.MIDTRANS_CLIENT_KEY = 'Mid-server-wrong-on-purpose';
     const mismatchCfg = getMidtransClientConfig();
-    assert.equal(mismatchCfg.preCommercialMode, false);
     assert.equal(mismatchCfg.configured, false);
-    assert.equal(mismatchCfg.clientKey, '');
+    assert.equal(mismatchCfg.clientKeyKind, 'PRODUCTION_SERVER');
     assert.ok(mismatchCfg.configIssue?.includes('Server Key'));
 
     // 3. Sandbox rejects Production Mid-client- key when MIDTRANS_IS_PRODUCTION is false

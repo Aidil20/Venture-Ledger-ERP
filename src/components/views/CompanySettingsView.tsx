@@ -80,6 +80,9 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
     preCommercialMode: boolean;
     configIssue: string | null;
     clientKeyPrefix: string;
+    serverKeyValid: boolean;
+    clientKeyValid: boolean;
+    clientKeyKind: string;
   } | null>(null);
 
   useEffect(() => {
@@ -94,6 +97,9 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
             preCommercialMode?: boolean;
             configIssue?: string | null;
             clientKey?: string;
+            serverKeyValid?: boolean;
+            clientKeyValid?: boolean;
+            clientKeyKind?: string;
           } | null,
         ) => {
           if (!cancelled && cfg) {
@@ -104,6 +110,9 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
               preCommercialMode: cfg.preCommercialMode === true,
               configIssue: cfg.configIssue ?? null,
               clientKeyPrefix: ck ? `${ck.slice(0, 14)}••••${ck.slice(-4)}` : '',
+              serverKeyValid: Boolean(cfg.serverKeyValid),
+              clientKeyValid: Boolean(cfg.clientKeyValid),
+              clientKeyKind: cfg.clientKeyKind ?? 'EMPTY',
             });
           }
         },
@@ -239,8 +248,23 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
           </div>
           <div className="p-6 space-y-4">
             {billingCfg && !billingCfg.preCommercialMode && billingCfg.configIssue && (
-              <div className="p-3.5 rounded-md bg-amber-50 border border-amber-200 text-xs text-amber-950 leading-relaxed">
-                <strong>Status Kredensial Midtrans Sandbox:</strong> {billingCfg.configIssue}
+              <div className="p-3.5 rounded-md bg-amber-50 border border-amber-200 text-xs text-amber-950 leading-relaxed space-y-2">
+                <div>
+                  <strong>Status Kredensial Midtrans Sandbox:</strong> {billingCfg.configIssue}
+                </div>
+                <div className="flex flex-wrap gap-3 text-[11px] pt-1">
+                  <span className={billingCfg.serverKeyValid ? 'text-emerald-800 font-semibold' : 'text-red-700 font-semibold'}>
+                    MIDTRANS_SERVER_KEY: {billingCfg.serverKeyValid ? '✓ Valid (SB-Mid-server-...)' : '✕ Wajib SB-Mid-server-...'}
+                  </span>
+                  <span className={billingCfg.clientKeyValid ? 'text-emerald-800 font-semibold' : 'text-red-700 font-semibold'}>
+                    MIDTRANS_CLIENT_KEY:{' '}
+                    {billingCfg.clientKeyValid
+                      ? '✓ Valid (SB-Mid-client-...)'
+                      : billingCfg.clientKeyKind === 'SANDBOX_SERVER' || billingCfg.clientKeyKind === 'PRODUCTION_SERVER'
+                      ? '✕ Masih berisi Server Key (wajib SB-Mid-client-...)'
+                      : '✕ Wajib SB-Mid-client-...'}
+                  </span>
+                </div>
               </div>
             )}
             {billingCfg && !billingCfg.preCommercialMode && billingCfg.configured && (
