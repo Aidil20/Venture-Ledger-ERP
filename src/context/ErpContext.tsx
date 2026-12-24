@@ -1,14 +1,18 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { auth, logOut, signInWithGoogle } from '../lib/firebase';
 import { useSubscription, type SubscriptionHookState } from '../hooks/useSubscription';
 import { loadMidtransSnapScript } from '../lib/snap-loader';
+import { computeExtendedExpiresAt } from '../shared/subscription';
 import {
+  type FirestoreCursor,
   ensureUserProfileDoc,
   fsAddInventoryItem,
   fsExecuteProfitClosing,
   fsListCompanies,
   fsLoadCompanyWorkspace,
+  fsLoadMoreJournals,
+  fsLoadMoreStockMovements,
   fsRecordExpense,
   fsRecordPurchase,
   fsRecordSale,
@@ -21,6 +25,7 @@ import {
   fsUpdateInventoryItem,
 } from '../lib/firestore-service';
 import {
+  type PreCommercialMidtransOrder,
   assertBalancedJournal,
   buildAccountActivityMap,
   buildClosingDividendPayoutJournalLines,
@@ -30,6 +35,7 @@ import {
   buildCoretaxDividendEbupotXml,
   buildCoretaxSptWorksheetXml,
   buildCoretaxTaxInvoiceBulkXml,
+  buildPreCommercialMidtransOrder,
   buildPurchaseJournalLines,
   buildSaleJournalLines,
   buildStockInJournalLines,
@@ -43,6 +49,7 @@ import {
   generateBalanceSheet,
   generateIncomeStatement,
   getSettlementAccount,
+  mergePaginatedById,
   normalizeClosingRecord,
   round2,
   roundRupiah,
@@ -259,6 +266,12 @@ interface ErpContextValue {
   lowStockCount: number;
   journals: JournalEntry[];
   closingHistory: ClosingHistoryRecord[];
+  hasMoreJournals: boolean;
+  loadingMoreJournals: boolean;
+  loadMoreJournals: () => Promise<void>;
+  hasMoreStockMovements: boolean;
+  loadingMoreStockMovements: boolean;
+  loadMoreStockMovements: () => Promise<void>;
 
   incomeStatement: IncomeStatementReport | null;
   balanceSheet: BalanceSheetReport | null;
@@ -316,9 +329,16 @@ interface ErpContextValue {
   paywallFeature: string | null;
   openPaywall: (featureLabel?: string) => void;
   closePaywall: () => void;
+  midtransFlowDocOpen: boolean;
+  openMidtransFlowDoc: () => void;
+  closeMidtransFlowDoc: () => void;
   guardProAction: (featureLabel: string) => boolean;
-  startProCheckout: () => Promise<{ orderId: string; status: 'PAID' | 'PENDING' | 'CLOSED' }>;
-  verifyProPayment: (orderId: string) => Promise<boolean>;
+  startProCheckout: () => Promise<{
+    orderId: string;
+    status: 'PAID' | 'PENDING' | 'CLOSED' | 'SIMULATOR';
+    simulationOrder?: PreCommercialMidtransOrder;
+  }>;
+  verifyProPayment: (orderId: string, simulatedMethod?: string) => Promise<boolean>;
 }
 
 const ErpContext = createContext<ErpContextValue | null>(null);
@@ -357,6 +377,17 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [paywallOpen, setPaywallOpen] = useState(false);
   const [paywallFeature, setPaywallFeature] = useState<string | null>(null);
+  const [midtransFlowDocOpen, setMidtransFlowDocOpen] = useState(false);
+  const [hasMoreJournals, setHasMoreJournals] = useState(false);
+  const [loadingMoreJournals, setLoadingMoreJournals] = useState(false);
+  const [hasMoreStockMovements, setHasMoreStockMovements] = useState(false);
+  const [loadingMoreStockMovements, setLoadingMoreStockMovements] = useState(false);
+
+  const ensuredProfileUidRef = useRef<string | null>(null);
+  const cloudCompaniesRef = useRef<CompanyProfile[]>([]);
+  cloudCompaniesRef.current = cloudCompanies;
+  const journalsCursorRef = useRef<FirestoreCursor>(null);
+  const stockMovementsCursorRef = useRef<FirestoreCursor>(null);
 
   const mode: 'landing' | 'demo' | 'auth' = !workspaceEntered
     ? 'landing'
@@ -408,7 +439,8 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setLoading(true);
       setError(null);
       try {
-        const ws = await fsLoadCompanyWorkspace(user.uid, companyId);
+        const existingCompany = cloudCompaniesRef.current.find((c) => c.id === companyId);
+        const ws = await fsLoadCompanyWorkspace(user.uid, companyId, { existingCompany });
         setCloudAccounts(ws.accounts);
         setCloudOwners(ws.owners);
         setCloudItems(ws.items);
@@ -416,9 +448,15 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setCloudStockMovements(ws.stockMovements);
         setCloudJournals(ws.journals);
         setCloudClosingHistory(ws.closingHistory);
-        setCloudCompanies((prev) =>
-          prev.map((c) => (c.id === companyId ? ws.company : c)),
-        );
+        journalsCursorRef.current = ws.journalsCursor;
+        setHasMoreJournals(ws.hasMoreJournals);
+        stockMovementsCursorRef.current = ws.stockMovementsCursor;
+        setHasMoreStockMovements(ws.hasMoreStockMovements);
+        if (!existingCompany) {
+          setCloudCompanies((prev) =>
+            prev.map((c) => (c.id === companyId ? ws.company : c)),
+          );
+        }
       } catch (err) {
         setError(formatCloudError(err, 'Gagal memuat data Firebase Firestore.'));
       } finally {
@@ -428,12 +466,59 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [user],
   );
 
+  const loadMoreJournals = useCallback(async () => {
+    if (mode !== 'auth' || !user || !cloudActiveId || !journalsCursorRef.current || loadingMoreJournals) {
+      return;
+    }
+    setLoadingMoreJournals(true);
+    try {
+      const page = await fsLoadMoreJournals(user.uid, cloudActiveId, journalsCursorRef.current);
+      journalsCursorRef.current = page.nextCursor;
+      setHasMoreJournals(page.hasMore);
+      setCloudJournals((prev) => mergePaginatedById(prev, page.items));
+    } catch (err) {
+      notify('error', formatCloudError(err, 'Gagal memuat halaman jurnal berikutnya.'));
+    } finally {
+      setLoadingMoreJournals(false);
+    }
+  }, [mode, user, cloudActiveId, loadingMoreJournals, notify]);
+
+  const loadMoreStockMovements = useCallback(async () => {
+    if (
+      mode !== 'auth' ||
+      !user ||
+      !cloudActiveId ||
+      !stockMovementsCursorRef.current ||
+      loadingMoreStockMovements
+    ) {
+      return;
+    }
+    setLoadingMoreStockMovements(true);
+    try {
+      const page = await fsLoadMoreStockMovements(
+        user.uid,
+        cloudActiveId,
+        stockMovementsCursorRef.current,
+      );
+      stockMovementsCursorRef.current = page.nextCursor;
+      setHasMoreStockMovements(page.hasMore);
+      setCloudStockMovements((prev) => mergePaginatedById(prev, page.items));
+    } catch (err) {
+      notify('error', formatCloudError(err, 'Gagal memuat riwayat mutasi stok berikutnya.'));
+    } finally {
+      setLoadingMoreStockMovements(false);
+    }
+  }, [mode, user, cloudActiveId, loadingMoreStockMovements, notify]);
+
   const bootstrapAuthUser = useCallback(async () => {
     if (!user) return;
     setLoading(true);
     setError(null);
     try {
-      await ensureUserProfileDoc(user);
+      if (ensuredProfileUidRef.current !== user.uid) {
+        await ensureUserProfileDoc(user);
+        ensuredProfileUidRef.current = user.uid;
+      }
       const list = await fsListCompanies(user.uid);
       setCloudCompanies(list);
       setCloudActiveId((prev) =>
@@ -449,6 +534,12 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     if (user) {
       void bootstrapAuthUser();
+    } else {
+      ensuredProfileUidRef.current = null;
+      journalsCursorRef.current = null;
+      stockMovementsCursorRef.current = null;
+      setHasMoreJournals(false);
+      setHasMoreStockMovements(false);
     }
   }, [user, bootstrapAuthUser]);
 
@@ -689,6 +780,14 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setPaywallFeature(null);
   }, []);
 
+  const openMidtransFlowDoc = useCallback(() => {
+    setMidtransFlowDocOpen(true);
+  }, []);
+
+  const closeMidtransFlowDoc = useCallback(() => {
+    setMidtransFlowDocOpen(false);
+  }, []);
+
   const guardProAction = useCallback(
     (featureLabel: string): boolean => {
       if (mode !== 'auth') return true;
@@ -700,8 +799,30 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const verifyProPayment = useCallback(
-    async (orderId: string): Promise<boolean> => {
-      if (!user || !activeCompany) return false;
+    async (orderId: string, simulatedMethod?: string): Promise<boolean> => {
+      if (!activeCompany) return false;
+
+      if (mode !== 'auth' || !user) {
+        const nextExpiry = computeExtendedExpiresAt(activeCompany.subscription?.expiresAt);
+        const simSub: CompanyProfile['subscription'] = {
+          plan: 'PRO',
+          status: 'ACTIVE',
+          expiresAt: nextExpiry.toISOString(),
+          lastOrderId: orderId,
+        };
+        setDemoStore((prev) => ({
+          ...prev,
+          companies: prev.companies.map((c) =>
+            c.id === activeCompany.id ? { ...c, subscription: simSub } : c,
+          ),
+        }));
+        notify(
+          'success',
+          `Simulasi Pembayaran Pra-Komersial (${orderId}) berhasil Lunas (Settlement)!`,
+        );
+        return true;
+      }
+
       const idToken = await user.getIdToken();
       const res = await fetch('/api/v1/billing/verify-transaction', {
         method: 'POST',
@@ -709,11 +830,16 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           'Content-Type': 'application/json',
           Authorization: `Bearer ${idToken}`,
         },
-        body: JSON.stringify({ orderId }),
+        body: JSON.stringify({
+          orderId,
+          simulatedMethod,
+          currentExpiresAtIso: activeCompany.subscription?.expiresAt,
+        }),
       });
       const json = (await res.json()) as {
         processed?: boolean;
         alreadyPaid?: boolean;
+        preCommercialSimulated?: boolean;
         subscription?: CompanyProfile['subscription'] | null;
         error?: string;
       };
@@ -728,24 +854,42 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             ),
           );
         }
-        await loadCloudWorkspace(activeCompany.id);
-        setPaywallOpen(false);
-        setPaywallFeature(null);
-        notify('success', 'Paket Pro berhasil diaktifkan (+30 hari)! Semua fitur penuh telah dibuka.');
+        notify(
+          'success',
+          json.preCommercialSimulated
+            ? `Uji Pembayaran Pra-Komersial (${orderId}) berstatus Settlement! Status pratinjau Paket Pro +30 hari aktif.`
+            : 'Paket Pro berhasil diaktifkan (+30 hari)! Semua fitur penuh telah dibuka.',
+        );
         return true;
       }
       return false;
     },
-    [user, activeCompany, loadCloudWorkspace, notify],
+    [activeCompany, mode, user, notify],
   );
 
   const startProCheckout = useCallback(async (): Promise<{
     orderId: string;
-    status: 'PAID' | 'PENDING' | 'CLOSED';
+    status: 'PAID' | 'PENDING' | 'CLOSED' | 'SIMULATOR';
+    simulationOrder?: PreCommercialMidtransOrder;
   }> => {
-    if (mode !== 'auth' || !user || !activeCompany) {
-      throw new Error('Silakan masuk dengan Google dan pilih entitas usaha terlebih dahulu.');
+    if (!activeCompany) {
+      throw new Error('Pilih entitas usaha terlebih dahulu.');
     }
+
+    if (mode !== 'auth' || !user) {
+      const simOrder = buildPreCommercialMidtransOrder({
+        companyId: activeCompany.id,
+        companyName: activeCompany.name,
+        customerEmail: 'pt.ventuream@gmail.com',
+        customerName: 'Direktur / Pemilik UMKM',
+      });
+      return {
+        orderId: simOrder.orderId,
+        status: 'SIMULATOR',
+        simulationOrder: simOrder,
+      };
+    }
+
     const idToken = await user.getIdToken();
     const res = await fetch('/api/v1/billing/create-transaction', {
       method: 'POST',
@@ -753,42 +897,84 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         'Content-Type': 'application/json',
         Authorization: `Bearer ${idToken}`,
       },
-      body: JSON.stringify({ companyId: activeCompany.id }),
+      body: JSON.stringify({
+        companyId: activeCompany.id,
+        companyName: activeCompany.name,
+      }),
     });
     const data = (await res.json()) as {
+      mode?: 'MIDTRANS_SANDBOX' | 'MIDTRANS_PRODUCTION' | 'PRE_COMMERCIAL_SIMULATION';
       orderId?: string;
       snapToken?: string;
       clientKey?: string;
       snapJsUrl?: string;
+      amount?: number;
+      companyName?: string;
+      customerEmail?: string;
+      customerName?: string;
+      createdAtIso?: string;
+      vaNumberByChannel?: PreCommercialMidtransOrder['vaNumberByChannel'];
       error?: string;
     };
-    if (!res.ok || !data.snapToken || !data.clientKey || !data.snapJsUrl || !data.orderId) {
-      throw new Error(data.error || 'Gagal membuat transaksi Midtrans Snap.');
+    if (!res.ok || !data.orderId) {
+      throw new Error(data.error || 'Gagal membuat transaksi Midtrans.');
     }
 
-    await loadMidtransSnapScript(data.snapJsUrl, data.clientKey);
-    const orderId = data.orderId;
+    if (
+      (data.mode === 'MIDTRANS_SANDBOX' || data.mode === 'MIDTRANS_PRODUCTION') &&
+      data.snapToken &&
+      data.clientKey &&
+      data.snapJsUrl
+    ) {
+      await loadMidtransSnapScript(data.snapJsUrl, data.clientKey);
+      const orderId = data.orderId;
 
-    return new Promise((resolve, reject) => {
-      window.snap!.pay(data.snapToken!, {
-        onSuccess: () => {
-          void verifyProPayment(orderId)
-            .then((paid) => resolve({ orderId, status: paid ? 'PAID' : 'PENDING' }))
-            .catch((err) => reject(err));
-        },
-        onPending: () => {
-          notify('info', 'Pembayaran menunggu penyelesaian. Klik Verifikasi setelah transfer selesai.');
-          resolve({ orderId, status: 'PENDING' });
-        },
-        onError: (snapErr) => {
-          reject(new Error(snapErr?.status_message || 'Pembayaran Midtrans gagal diproses.'));
-        },
-        onClose: () => {
-          resolve({ orderId, status: 'CLOSED' });
-        },
+      return new Promise((resolve, reject) => {
+        window.snap!.pay(data.snapToken!, {
+          onSuccess: () => {
+            void verifyProPayment(orderId)
+              .then((paid) => resolve({ orderId, status: paid ? 'PAID' : 'PENDING' }))
+              .catch((err) => reject(err));
+          },
+          onPending: () => {
+            notify('info', 'Pembayaran menunggu penyelesaian. Klik Verifikasi setelah transfer selesai.');
+            resolve({ orderId, status: 'PENDING' });
+          },
+          onError: (snapErr) => {
+            reject(new Error(snapErr?.status_message || 'Pembayaran Midtrans gagal diproses.'));
+          },
+          onClose: () => {
+            resolve({ orderId, status: 'CLOSED' });
+          },
+        });
       });
-    });
-  }, [mode, user, activeCompany, verifyProPayment, notify]);
+    }
+
+    const simulationOrder: PreCommercialMidtransOrder = {
+      orderId: data.orderId,
+      companyId: activeCompany.id,
+      companyName: data.companyName || activeCompany.name,
+      customerEmail: data.customerEmail || user.email || 'merchant@ventuream.id',
+      customerName: data.customerName || user.displayName || 'Pengguna VentureLedger',
+      itemName: 'VentureLedger ERP Paket Pro (30 Hari)',
+      grossAmount: data.amount ?? 150_000,
+      createdAtIso: data.createdAtIso ?? new Date().toISOString(),
+      vaNumberByChannel:
+        data.vaNumberByChannel ??
+        buildPreCommercialMidtransOrder({
+          companyId: activeCompany.id,
+          companyName: activeCompany.name,
+          customerEmail: user.email || 'merchant@ventuream.id',
+          customerName: user.displayName || 'Pengguna VentureLedger',
+        }).vaNumberByChannel,
+    };
+
+    return {
+      orderId: simulationOrder.orderId,
+      status: 'SIMULATOR',
+      simulationOrder,
+    };
+  }, [activeCompany, mode, user, verifyProPayment, notify]);
 
   const setStandardOverride = useCallback(
     (std: AccountingStandard) => {
@@ -985,14 +1171,14 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       if (!user) throw new Error('Silakan masuk dengan Google terlebih dahulu.');
       try {
-        await fsReplaceOwners(user.uid, activeCompany.id, owners, newOwners);
-        await loadCloudWorkspace(activeCompany.id);
+        const createdOwners = await fsReplaceOwners(user.uid, activeCompany.id, owners, newOwners);
+        setCloudOwners(createdOwners);
         notify('success', 'Komposisi pemilik / sekutu tersimpan di Firebase Firestore.');
       } catch (err) {
         throw new Error(formatCloudError(err, 'Gagal menyimpan pemilik.'));
       }
     },
-    [activeCompany, mode, user, owners, loadCloudWorkspace, guardProAction, notify],
+    [activeCompany, mode, user, owners, guardProAction, notify],
   );
 
   const addInventoryItem = useCallback(
@@ -1027,14 +1213,16 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       if (!user) throw new Error('Silakan masuk dengan Google terlebih dahulu.');
       try {
-        await fsAddInventoryItem(user.uid, activeCompany.id, items, payload);
-        await loadCloudWorkspace(activeCompany.id);
-        notify('success', `SKU ${payload.sku.toUpperCase()} ditambahkan.`);
+        const createdItem = await fsAddInventoryItem(user.uid, activeCompany.id, items, payload);
+        setCloudItems((prev) =>
+          [...prev, createdItem].sort((a, b) => a.sku.localeCompare(b.sku)),
+        );
+        notify('success', `SKU ${createdItem.sku} ditambahkan.`);
       } catch (err) {
         throw new Error(formatCloudError(err, 'Gagal menambahkan SKU.'));
       }
     },
-    [activeCompany, mode, user, items, loadCloudWorkspace, guardProAction, notify],
+    [activeCompany, mode, user, items, guardProAction, notify],
   );
 
   const updateInventoryItem = useCallback(
@@ -1062,13 +1250,15 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (!user) throw new Error('Silakan masuk dengan Google terlebih dahulu.');
       try {
         await fsUpdateInventoryItem(user.uid, activeCompany.id, itemId, patch);
-        await loadCloudWorkspace(activeCompany.id);
+        setCloudItems((prev) =>
+          prev.map((item) => (item.id === itemId ? { ...item, ...patch } : item)),
+        );
         notify('success', 'Pengaturan stok minimum barang tersimpan.');
       } catch (err) {
         throw new Error(formatCloudError(err, 'Gagal memperbarui barang.'));
       }
     },
-    [activeCompany, mode, user, loadCloudWorkspace, guardProAction, notify],
+    [activeCompany, mode, user, guardProAction, notify],
   );
 
   const submitStockMovement = useCallback(
@@ -1187,8 +1377,21 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       if (!user) throw new Error('Silakan masuk dengan Google terlebih dahulu.');
       try {
-        await fsRecordStockMovement(user.uid, activeCompany.id, items, batches, payload);
-        await loadCloudWorkspace(activeCompany.id);
+        const res = await fsRecordStockMovement(user.uid, activeCompany.id, items, batches, payload);
+        if (res.newBatch) {
+          setCloudBatches((prev) => [...prev, res.newBatch!]);
+        } else if (res.updatedBatches.length > 0) {
+          const updMap = new Map(res.updatedBatches.map((u) => [u.id, u.qtyRemaining]));
+          setCloudBatches((prev) =>
+            prev
+              .map((b) => (updMap.has(b.id) ? { ...b, qtyRemaining: updMap.get(b.id)! } : b))
+              .filter((b) => b.qtyRemaining > 0),
+          );
+        }
+        if (res.newJournal) {
+          setCloudJournals((prev) => [res.newJournal!, ...prev]);
+        }
+        setCloudStockMovements((prev) => [res.newMovement, ...prev]);
         notify(
           'success',
           `${payload.direction === 'IN' ? 'Barang masuk' : 'Barang keluar'} ${payload.referenceNo} tersimpan ke Firebase Firestore.`,
@@ -1197,7 +1400,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         throw new Error(formatCloudError(err, 'Gagal mencatat mutasi stok.'));
       }
     },
-    [activeCompany, mode, user, items, batches, loadCloudWorkspace, guardProAction, notify],
+    [activeCompany, mode, user, items, batches, guardProAction, notify],
   );
 
   const submitPurchase = useCallback(
@@ -1276,14 +1479,16 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       if (!user) throw new Error('Silakan masuk dengan Google terlebih dahulu.');
       try {
-        await fsRecordPurchase(user.uid, activeCompany.id, items, batches, payload);
-        await loadCloudWorkspace(activeCompany.id);
+        const res = await fsRecordPurchase(user.uid, activeCompany.id, items, batches, payload);
+        setCloudBatches((prev) => [...prev, res.newBatch]);
+        setCloudJournals((prev) => [res.newJournal, ...prev]);
+        setCloudStockMovements((prev) => [res.newMovement, ...prev]);
         notify('success', `Pembelian ${payload.referenceNo} & jurnal FIFO berhasil diposting.`);
       } catch (err) {
         throw new Error(formatCloudError(err, 'Gagal mencatat pembelian.'));
       }
     },
-    [activeCompany, mode, user, items, batches, loadCloudWorkspace, guardProAction, notify],
+    [activeCompany, mode, user, items, batches, guardProAction, notify],
   );
 
   const submitSale = useCallback(
@@ -1365,17 +1570,24 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       if (!user) throw new Error('Silakan masuk dengan Google terlebih dahulu.');
       try {
-        const totalCogs = await fsRecordSale(user.uid, activeCompany.id, items, batches, payload);
-        await loadCloudWorkspace(activeCompany.id);
+        const res = await fsRecordSale(user.uid, activeCompany.id, items, batches, payload);
+        const updMap = new Map(res.updatedBatches.map((u) => [u.id, u.qtyRemaining]));
+        setCloudBatches((prev) =>
+          prev
+            .map((b) => (updMap.has(b.id) ? { ...b, qtyRemaining: updMap.get(b.id)! } : b))
+            .filter((b) => b.qtyRemaining > 0),
+        );
+        setCloudJournals((prev) => [res.newJournal, ...prev]);
+        setCloudStockMovements((prev) => [...res.newMovements, ...prev]);
         notify(
           'success',
-          `Penjualan ${payload.invoiceNo} diposting. 4 baris jurnal & HPP FIFO Rp ${Math.round(totalCogs).toLocaleString('id-ID')} otomatis tercatat.`,
+          `Penjualan ${payload.invoiceNo} diposting. 4 baris jurnal & HPP FIFO Rp ${Math.round(res.totalCogs).toLocaleString('id-ID')} otomatis tercatat.`,
         );
       } catch (err) {
         throw new Error(formatCloudError(err, 'Gagal mencatat penjualan.'));
       }
     },
-    [activeCompany, mode, user, batches, items, loadCloudWorkspace, guardProAction, notify],
+    [activeCompany, mode, user, batches, items, guardProAction, notify],
   );
 
   const submitExpense = useCallback(
@@ -1422,14 +1634,14 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       if (!user) throw new Error('Silakan masuk dengan Google terlebih dahulu.');
       try {
-        await fsRecordExpense(user.uid, activeCompany.id, accounts, payload);
-        await loadCloudWorkspace(activeCompany.id);
+        const newJournal = await fsRecordExpense(user.uid, activeCompany.id, accounts, payload);
+        setCloudJournals((prev) => [newJournal, ...prev]);
         notify('success', `Transaksi ${payload.referenceNo} berhasil diposting ke Buku Besar.`);
       } catch (err) {
         throw new Error(formatCloudError(err, 'Gagal mencatat transaksi.'));
       }
     },
-    [activeCompany, mode, user, accounts, loadCloudWorkspace, guardProAction, notify],
+    [activeCompany, mode, user, accounts, guardProAction, notify],
   );
 
   const submitProfitClosing = useCallback(
@@ -1578,7 +1790,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       if (!user) throw new Error('Silakan masuk dengan Google terlebih dahulu.');
       try {
-        const record = await fsExecuteProfitClosing(user.uid, activeCompany, accounts, owners, {
+        const res = await fsExecuteProfitClosing(user.uid, activeCompany, accounts, owners, {
           fiscalYear,
           netProfitAfterTax: fiscalReconciliation.netProfitAfterTaxForDividend,
           retainedEarningsPct: params.retainedEarningsPct,
@@ -1589,12 +1801,15 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           paymentMethod: params.paymentMethod,
           paidDate: params.paidDate,
         });
-        await loadCloudWorkspace(activeCompany.id);
+        if (res.newJournals.length > 0) {
+          setCloudJournals((prev) => [...res.newJournals, ...prev]);
+        }
+        setCloudClosingHistory((prev) => [res.record, ...prev]);
         notify(
           'success',
-          `Tutup buku ${fiscalYear} berhasil. Jurnal ${record.journalReferenceNo} diposting.`,
+          `Tutup buku ${fiscalYear} berhasil. Jurnal ${res.record.journalReferenceNo} diposting.`,
         );
-        return record;
+        return res.record;
       } catch (err) {
         throw new Error(formatCloudError(err, 'Gagal menjalankan tutup buku.'));
       }
@@ -1607,7 +1822,6 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       fiscalYear,
       owners,
       accounts,
-      loadCloudWorkspace,
       guardProAction,
       notify,
     ],
@@ -1671,14 +1885,25 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       if (!user) throw new Error('Silakan masuk dengan Google terlebih dahulu.');
       try {
-        const settleRef = await fsSettleClosingDividend(user.uid, activeCompany.id, norm, params);
-        await loadCloudWorkspace(activeCompany.id);
-        notify('success', `Pencairan dividen ${settleRef} tersimpan di Firebase Firestore.`);
+        const res = await fsSettleClosingDividend(user.uid, activeCompany.id, norm, params);
+        const updatedRecord = normalizeClosingRecord({
+          ...norm,
+          dividendPayoutStatus: 'DIBAYAR',
+          dividendPaidDate: params.paidDate,
+          dividendPaymentMethod: params.paymentMethod,
+          dividendSettlementRefNo: res.settlementRefNo,
+          updatedAt: new Date().toISOString(),
+        });
+        setCloudJournals((prev) => [res.newJournal, ...prev]);
+        setCloudClosingHistory((prev) =>
+          prev.map((r) => (r.id === recordId ? updatedRecord : r)),
+        );
+        notify('success', `Pencairan dividen ${res.settlementRefNo} tersimpan di Firebase Firestore.`);
       } catch (err) {
         throw new Error(formatCloudError(err, 'Gagal mencatat pencairan dividen.'));
       }
     },
-    [activeCompany, closingHistory, mode, user, loadCloudWorkspace, guardProAction, notify],
+    [activeCompany, closingHistory, mode, user, guardProAction, notify],
   );
 
   const settleClosingTax = useCallback(
@@ -1742,14 +1967,26 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       if (!user) throw new Error('Silakan masuk dengan Google terlebih dahulu.');
       try {
-        const settleRef = await fsSettleClosingTax(user.uid, activeCompany.id, norm, params);
-        await loadCloudWorkspace(activeCompany.id);
-        notify('success', `Setoran pajak ${settleRef} tersimpan di Firebase Firestore.`);
+        const res = await fsSettleClosingTax(user.uid, activeCompany.id, norm, params);
+        const updatedRecord = normalizeClosingRecord({
+          ...norm,
+          taxPaymentStatus: 'DISETOR',
+          taxPaidDate: params.paidDate,
+          taxPaymentMethod: params.paymentMethod,
+          taxNtpn: (params.taxNtpn ?? '').trim(),
+          taxSettlementRefNo: res.settlementRefNo,
+          updatedAt: new Date().toISOString(),
+        });
+        setCloudJournals((prev) => [res.newJournal, ...prev]);
+        setCloudClosingHistory((prev) =>
+          prev.map((r) => (r.id === recordId ? updatedRecord : r)),
+        );
+        notify('success', `Setoran pajak ${res.settlementRefNo} tersimpan di Firebase Firestore.`);
       } catch (err) {
         throw new Error(formatCloudError(err, 'Gagal mencatat setoran pajak.'));
       }
     },
-    [activeCompany, closingHistory, mode, user, loadCloudWorkspace, guardProAction, notify],
+    [activeCompany, closingHistory, mode, user, guardProAction, notify],
   );
 
   const exportCoretaxCsv = useCallback(() => {
@@ -1890,6 +2127,12 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     lowStockCount,
     journals,
     closingHistory,
+    hasMoreJournals: mode === 'auth' ? hasMoreJournals : false,
+    loadingMoreJournals,
+    loadMoreJournals,
+    hasMoreStockMovements: mode === 'auth' ? hasMoreStockMovements : false,
+    loadingMoreStockMovements,
+    loadMoreStockMovements,
     incomeStatement,
     balanceSheet,
     fiscalReconciliation,
@@ -1925,6 +2168,9 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     paywallFeature,
     openPaywall,
     closePaywall,
+    midtransFlowDocOpen,
+    openMidtransFlowDoc,
+    closeMidtransFlowDoc,
     guardProAction,
     startProCheckout,
     verifyProPayment,

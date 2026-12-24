@@ -841,4 +841,108 @@ test('Coretax Jalur 1 XML helpers normalize 15/16-digit TIN, derive 22-digit NIT
   assert.match(ebupotRes.xml, /<NTPN>NTPN-ABC12345<\/NTPN>/);
 });
 
+test('mergePaginatedById deduplicates cursored pages while preserving order and Pra-Komersial Midtrans order builder works', async () => {
+  const {
+    MIDTRANS_PRE_COMMERCIAL_STEPS,
+    buildPreCommercialMidtransOrder,
+    mergePaginatedById,
+  } = await import('./erp-engine.ts');
+
+  const page1 = [
+    { id: 'j-3', label: 'C' },
+    { id: 'j-2', label: 'B' },
+  ];
+  const page2 = [
+    { id: 'j-2', label: 'B-dup' },
+    { id: 'j-1', label: 'A' },
+  ];
+  const merged = mergePaginatedById(page1, page2);
+  assert.deepEqual(
+    merged.map((x) => x.id),
+    ['j-3', 'j-2', 'j-1'],
+  );
+  assert.equal(merged[1].label, 'B');
+
+  assert.equal(MIDTRANS_PRE_COMMERCIAL_STEPS.length, 4);
+  assert.equal(MIDTRANS_PRE_COMMERCIAL_STEPS[0].stepNumber, 1);
+  assert.equal(MIDTRANS_PRE_COMMERCIAL_STEPS[3].stepNumber, 4);
+
+  const order = buildPreCommercialMidtransOrder({
+    companyId: 'demo-co-1',
+    companyName: 'PT Venture Kopi Nusantara',
+    customerEmail: 'pt.ventuream@gmail.com',
+    customerName: 'Aidil Syahdan',
+    now: new Date('2026-12-23T12:00:00.000Z'),
+  });
+  assert.ok(order.orderId.startsWith('PRECOM-'));
+  assert.equal(order.grossAmount, 150_000);
+  assert.ok(order.vaNumberByChannel.BCA_VA.startsWith('3901'));
+  assert.ok(order.vaNumberByChannel.QRIS.startsWith('QRIS-MT-'));
+});
+
+test('getMidtransClientConfig defaults to Sandbox mode, validates SB-Mid-* keys strictly, and supports explicit Pra-Komersial override', async () => {
+  const { getMidtransClientConfig } = await import('../lib/midtrans-service.ts');
+  const { buildMidtransOrderId } = await import('./erp-engine.ts');
+  const prevPreCom = process.env.MIDTRANS_PRE_COMMERCIAL;
+  const prevIsProd = process.env.MIDTRANS_IS_PRODUCTION;
+  const prevServerKey = process.env.MIDTRANS_SERVER_KEY;
+  const prevClientKey = process.env.MIDTRANS_CLIENT_KEY;
+
+  try {
+    // 1. Default Sandbox mode with valid SB-Mid-* keys
+    delete process.env.MIDTRANS_PRE_COMMERCIAL;
+    process.env.MIDTRANS_IS_PRODUCTION = 'false';
+    process.env.MIDTRANS_SERVER_KEY = 'SB-Mid-server-test-sandbox-secret';
+    process.env.MIDTRANS_CLIENT_KEY = 'SB-Mid-client-test-sandbox-public';
+
+    const sandboxReadyCfg = getMidtransClientConfig();
+    assert.equal(sandboxReadyCfg.preCommercialMode, false);
+    assert.equal(sandboxReadyCfg.isProduction, false);
+    assert.equal(sandboxReadyCfg.configured, true);
+    assert.equal(sandboxReadyCfg.clientKey, 'SB-Mid-client-test-sandbox-public');
+    assert.equal(sandboxReadyCfg.configIssue, null);
+    assert.equal(sandboxReadyCfg.snapJsUrl, 'https://app.sandbox.midtrans.com/snap/snap.js');
+
+    // 2. Sandbox rejects Production Mid-server- key in MIDTRANS_CLIENT_KEY
+    process.env.MIDTRANS_CLIENT_KEY = 'Mid-server-wrong-on-purpose';
+    const mismatchCfg = getMidtransClientConfig();
+    assert.equal(mismatchCfg.preCommercialMode, false);
+    assert.equal(mismatchCfg.configured, false);
+    assert.equal(mismatchCfg.clientKey, '');
+    assert.ok(mismatchCfg.configIssue?.includes('Server Key'));
+
+    // 3. Sandbox rejects Production Mid-client- key when MIDTRANS_IS_PRODUCTION is false
+    process.env.MIDTRANS_SERVER_KEY = 'Mid-server-prod-key';
+    process.env.MIDTRANS_CLIENT_KEY = 'Mid-client-prod-key';
+    const prodInSandboxCfg = getMidtransClientConfig();
+    assert.equal(prodInSandboxCfg.configured, false);
+    assert.ok(prodInSandboxCfg.configIssue?.includes('SB-Mid-'));
+
+    // 4. Explicit Pra-Komersial override still works when MIDTRANS_PRE_COMMERCIAL=true
+    process.env.MIDTRANS_PRE_COMMERCIAL = 'true';
+    const preComCfg = getMidtransClientConfig();
+    assert.equal(preComCfg.preCommercialMode, true);
+    assert.equal(preComCfg.configured, false);
+    assert.equal(preComCfg.clientKey, '');
+    assert.equal(preComCfg.configIssue, null);
+
+    // 5. Order ID prefix follows Sandbox vs Production
+    const sbxOrderId = buildMidtransOrderId({ companyId: 'co-abc123', isProduction: false });
+    const proOrderId = buildMidtransOrderId({ companyId: 'co-abc123', isProduction: true });
+    assert.ok(sbxOrderId.startsWith('VLD-SBX-'));
+    assert.ok(proOrderId.startsWith('VLD-PRO-'));
+  } finally {
+    if (prevPreCom === undefined) delete process.env.MIDTRANS_PRE_COMMERCIAL;
+    else process.env.MIDTRANS_PRE_COMMERCIAL = prevPreCom;
+
+    if (prevIsProd === undefined) delete process.env.MIDTRANS_IS_PRODUCTION;
+    else process.env.MIDTRANS_IS_PRODUCTION = prevIsProd;
+
+    if (prevServerKey === undefined) delete process.env.MIDTRANS_SERVER_KEY;
+    else process.env.MIDTRANS_SERVER_KEY = prevServerKey;
+
+    if (prevClientKey === undefined) delete process.env.MIDTRANS_CLIENT_KEY;
+    else process.env.MIDTRANS_CLIENT_KEY = prevClientKey;
+  }
+});
 

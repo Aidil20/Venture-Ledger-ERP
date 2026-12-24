@@ -30,6 +30,13 @@ export function useSubscription(
 
   const [state, setState] = useState<SubscriptionHookState>(() => {
     if (isDemo) {
+      if (fallbackSub) {
+        return {
+          ...evaluateSubscriptionState(fallbackSub),
+          loading: false,
+          missingField: false,
+        };
+      }
       return {
         isProActive: true,
         isTrial: true,
@@ -52,17 +59,25 @@ export function useSubscription(
 
   useEffect(() => {
     if (isDemo) {
-      setState({
-        isProActive: true,
-        isTrial: true,
-        daysLeft: 14,
-        isExpiringSoon: false,
-        status: 'TRIAL',
-        expiresAtIso: null,
-        lastOrderId: '',
-        loading: false,
-        missingField: false,
-      });
+      if (fallbackSub) {
+        setState({
+          ...evaluateSubscriptionState(fallbackSub),
+          loading: false,
+          missingField: false,
+        });
+      } else {
+        setState({
+          isProActive: true,
+          isTrial: true,
+          daysLeft: 14,
+          isExpiringSoon: false,
+          status: 'TRIAL',
+          expiresAtIso: null,
+          lastOrderId: '',
+          loading: false,
+          missingField: false,
+        });
+      }
       return;
     }
 
@@ -99,6 +114,14 @@ export function useSubscription(
           | undefined;
 
         if (!rawSub) {
+          if (fallbackSub?.status === 'ACTIVE' && fallbackSub.expiresAt) {
+            setState({
+              ...evaluateSubscriptionState(fallbackSub),
+              loading: false,
+              missingField: false,
+            });
+            return;
+          }
           // Legacy entity before subscription field rollout -> signal server trial backfill
           setState({
             isProActive: true,
@@ -121,15 +144,32 @@ export function useSubscription(
             ? rawSub.expiresAt
             : '';
 
-        const evaluated = evaluateSubscriptionState({
+        const remoteEvaluated = evaluateSubscriptionState({
           plan: 'PRO',
           status: rawSub.status ?? 'EXPIRED',
           expiresAt: expiresIso,
           lastOrderId: rawSub.lastOrderId ?? '',
         });
 
+        const fallbackMs = fallbackSub?.expiresAt ? new Date(fallbackSub.expiresAt).getTime() : 0;
+        const remoteMs = remoteEvaluated.expiresAtIso
+          ? new Date(remoteEvaluated.expiresAtIso).getTime()
+          : 0;
+        if (
+          fallbackSub?.status === 'ACTIVE' &&
+          Boolean(fallbackSub.lastOrderId) &&
+          fallbackMs > remoteMs
+        ) {
+          setState({
+            ...evaluateSubscriptionState(fallbackSub),
+            loading: false,
+            missingField: false,
+          });
+          return;
+        }
+
         setState({
-          ...evaluated,
+          ...remoteEvaluated,
           loading: false,
           missingField: false,
         });
@@ -148,7 +188,7 @@ export function useSubscription(
     );
 
     return () => unsub();
-  }, [isDemo, uid, companyId]);
+  }, [isDemo, uid, companyId, fallbackSub]);
 
   return state;
 }

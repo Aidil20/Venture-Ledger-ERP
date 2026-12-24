@@ -21,7 +21,7 @@ import type { CashFlowStatementLine, ReportPeriodType } from '../../shared/erp-t
 import { FinancialRatioCards } from './FinancialRatioCards';
 
 export const JournalLedgerView: React.FC = () => {
-  const { journals, accounts } = useErp();
+  const { journals, accounts, hasMoreJournals, loadingMoreJournals, loadMoreJournals } = useErp();
   const [tab, setTab] = useState<'journals' | 'coa'>('journals');
   const [search, setSearch] = useState('');
   const [typeFilter, setTypeFilter] = useState<string>('ALL');
@@ -152,6 +152,18 @@ export const JournalLedgerView: React.FC = () => {
                 </article>
               );
             })
+          )}
+          {hasMoreJournals && (
+            <div className="pt-2 flex justify-center">
+              <button
+                type="button"
+                disabled={loadingMoreJournals}
+                onClick={() => void loadMoreJournals()}
+                className="px-4 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md disabled:opacity-50"
+              >
+                {loadingMoreJournals ? 'Memuat jurnal sebelumnya...' : 'Muat Lebih Banyak Jurnal'}
+              </button>
+            </div>
           )}
         </div>
       ) : (

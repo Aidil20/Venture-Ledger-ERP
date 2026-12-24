@@ -56,6 +56,9 @@ export const InventoryManagementView: React.FC = () => {
     updateInventoryItem,
     submitStockMovement,
     exportStockMutationsCsv,
+    hasMoreStockMovements,
+    loadingMoreStockMovements,
+    loadMoreStockMovements,
     setActiveNav,
     guardProAction,
     notify,
@@ -1240,6 +1243,20 @@ export const InventoryManagementView: React.FC = () => {
                     ))}
                   </tbody>
                 </table>
+              </div>
+            )}
+            {hasMoreStockMovements && (
+              <div className="px-5 py-3 border-t border-slate-200 bg-slate-50 flex justify-center">
+                <button
+                  type="button"
+                  disabled={loadingMoreStockMovements}
+                  onClick={() => void loadMoreStockMovements()}
+                  className="px-4 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-md disabled:opacity-50"
+                >
+                  {loadingMoreStockMovements
+                    ? 'Memuat mutasi sebelumnya...'
+                    : 'Muat Lebih Banyak Mutasi'}
+                </button>
               </div>
             )}
           </section>

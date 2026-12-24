@@ -16,6 +16,11 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == uid;
     }
 
+    function isVerifiedOwner(uid) {
+      return isOwner(uid)
+        && request.auth.token.email_verified == true;
+    }
+
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
@@ -36,18 +41,16 @@ service cloud.firestore {
       return val is number && val >= 0;
     }
 
-    function companyExistsAndOwned(uid, companyId) {
-      return existsAfter(/databases/$(database)/documents/users/$(uid)/companies/$(companyId))
-        && getAfter(/databases/$(database)/documents/users/$(uid)/companies/$(companyId)).data.ownerUid == request.auth.uid;
-    }
-
-    function hasActiveSubscription(uid, companyId) {
-      let companyData = getAfter(/databases/$(database)/documents/users/$(uid)/companies/$(companyId)).data;
-      return companyData.ownerUid == request.auth.uid
-        && companyData.subscription is map
-        && companyData.subscription.expiresAt is timestamp
-        && companyData.subscription.expiresAt > request.time
-        && companyData.subscription.status in ['ACTIVE', 'TRIAL'];
+    // Single getAfter() lookup combines tenant ownership + active subscription checks
+    // (cuts rule lookup cost from 3 down to 1 per subcollection write in batches).
+    function companyOwnedAndActive(uid, companyId) {
+      let companyDoc = getAfter(/databases/$(database)/documents/users/$(uid)/companies/$(companyId));
+      return companyDoc != null
+        && companyDoc.data.ownerUid == request.auth.uid
+        && companyDoc.data.subscription is map
+        && companyDoc.data.subscription.expiresAt is timestamp
+        && companyDoc.data.subscription.expiresAt > request.time
+        && companyDoc.data.subscription.status in ['ACTIVE', 'TRIAL'];
     }
 
     function isValidSubscription(sub) {
@@ -280,12 +283,12 @@ service cloud.firestore {
     match /users/{uid} {
       allow get: if isOwner(uid) && isValidId(uid);
       allow list: if false;
-      allow create: if isOwner(uid)
+      allow create: if isVerifiedOwner(uid)
         && isValidId(uid)
         && isValidUserProfile(incoming(), uid)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
-      allow update: if isOwner(uid)
+      allow update: if isVerifiedOwner(uid)
         && isValidId(uid)
         && isValidUserProfile(incoming(), uid)
         && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'updatedAt'])
@@ -298,7 +301,7 @@ service cloud.firestore {
       match /companies/{companyId} {
         allow get: if isOwner(uid) && isValidId(companyId);
         allow list: if isOwner(uid) && existing().ownerUid == request.auth.uid;
-        allow create: if isOwner(uid)
+        allow create: if isVerifiedOwner(uid)
           && isValidId(companyId)
           && isValidCompany(incoming())
           && incoming().subscription.status == 'TRIAL'
@@ -307,7 +310,7 @@ service cloud.firestore {
           && incoming().subscription.expiresAt <= request.time + duration.value(15, 'd')
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
-        allow update: if isOwner(uid)
+        allow update: if isVerifiedOwner(uid)
           && isValidId(companyId)
           && isValidCompany(incoming())
           && !incoming().diff(existing()).affectedKeys().hasAny(['subscription'])
@@ -328,12 +331,11 @@ service cloud.firestore {
         match /accounts/{accountId} {
           allow get: if isOwner(uid) && isValidId(companyId) && isValidId(accountId);
           allow list: if isOwner(uid) && existing().ownerUid == request.auth.uid;
-          allow create: if isOwner(uid)
+          allow create: if isVerifiedOwner(uid)
             && isValidId(companyId) && isValidId(accountId)
             && isValidChartOfAccount(incoming(), companyId)
             && incoming().createdAt == request.time
-            && companyExistsAndOwned(uid, companyId)
-            && hasActiveSubscription(uid, companyId);
+            && companyOwnedAndActive(uid, companyId);
           allow update, delete: if false;
         }
 
@@ -341,13 +343,12 @@ service cloud.firestore {
         match /owners/{ownerId} {
           allow get: if isOwner(uid) && isValidId(companyId) && isValidId(ownerId);
           allow list: if isOwner(uid) && existing().ownerUid == request.auth.uid;
-          allow create: if isOwner(uid)
+          allow create: if isVerifiedOwner(uid)
             && isValidId(companyId) && isValidId(ownerId)
             && isValidCompanyOwner(incoming(), companyId)
             && incoming().createdAt == request.time
-            && companyExistsAndOwned(uid, companyId)
-            && hasActiveSubscription(uid, companyId);
-          allow update: if isOwner(uid)
+            && companyOwnedAndActive(uid, companyId);
+          allow update: if isVerifiedOwner(uid)
             && isValidId(companyId) && isValidId(ownerId)
             && isValidCompanyOwner(incoming(), companyId)
             && incoming().diff(existing()).affectedKeys().hasOnly([
@@ -356,26 +357,23 @@ service cloud.firestore {
             && incoming().ownerUid == existing().ownerUid
             && incoming().companyId == existing().companyId
             && incoming().createdAt == existing().createdAt
-            && companyExistsAndOwned(uid, companyId)
-            && hasActiveSubscription(uid, companyId);
-          allow delete: if isOwner(uid)
+            && companyOwnedAndActive(uid, companyId);
+          allow delete: if isVerifiedOwner(uid)
             && isValidId(companyId) && isValidId(ownerId)
-            && companyExistsAndOwned(uid, companyId)
-            && hasActiveSubscription(uid, companyId);
+            && companyOwnedAndActive(uid, companyId);
         }
 
         // ---- Inventory Items (SKU & Minimum Stock) ----
         match /items/{itemId} {
           allow get: if isOwner(uid) && isValidId(companyId) && isValidId(itemId);
           allow list: if isOwner(uid) && existing().ownerUid == request.auth.uid;
-          allow create: if isOwner(uid)
+          allow create: if isVerifiedOwner(uid)
             && isValidId(companyId) && isValidId(itemId)
             && isValidInventoryItem(incoming(), companyId)
             && incoming().createdAt == request.time
             && incoming().updatedAt == request.time
-            && companyExistsAndOwned(uid, companyId)
-            && hasActiveSubscription(uid, companyId);
-          allow update: if isOwner(uid)
+            && companyOwnedAndActive(uid, companyId);
+          allow update: if isVerifiedOwner(uid)
             && isValidId(companyId) && isValidId(itemId)
             && isValidInventoryItem(incoming(), companyId)
             && incoming().diff(existing()).affectedKeys().hasOnly([
@@ -386,8 +384,7 @@ service cloud.firestore {
             && incoming().sku == existing().sku
             && incoming().createdAt == existing().createdAt
             && incoming().updatedAt == request.time
-            && companyExistsAndOwned(uid, companyId)
-            && hasActiveSubscription(uid, companyId);
+            && companyOwnedAndActive(uid, companyId);
           allow delete: if false;
         }
 
@@ -395,13 +392,12 @@ service cloud.firestore {
         match /batches/{batchId} {
           allow get: if isOwner(uid) && isValidId(companyId) && isValidId(batchId);
           allow list: if isOwner(uid) && existing().ownerUid == request.auth.uid;
-          allow create: if isOwner(uid)
+          allow create: if isVerifiedOwner(uid)
             && isValidId(companyId) && isValidId(batchId)
             && isValidInventoryBatch(incoming(), companyId)
             && incoming().createdAt == request.time
-            && companyExistsAndOwned(uid, companyId)
-            && hasActiveSubscription(uid, companyId);
-          allow update: if isOwner(uid)
+            && companyOwnedAndActive(uid, companyId);
+          allow update: if isVerifiedOwner(uid)
             && isValidId(companyId) && isValidId(batchId)
             && isValidInventoryBatch(incoming(), companyId)
             && incoming().diff(existing()).affectedKeys().hasOnly(['qtyRemaining'])
@@ -410,8 +406,7 @@ service cloud.firestore {
             && incoming().companyId == existing().companyId
             && incoming().itemId == existing().itemId
             && incoming().createdAt == existing().createdAt
-            && companyExistsAndOwned(uid, companyId)
-            && hasActiveSubscription(uid, companyId);
+            && companyOwnedAndActive(uid, companyId);
           allow delete: if false;
         }
 
@@ -419,12 +414,11 @@ service cloud.firestore {
         match /stockMovements/{movementId} {
           allow get: if isOwner(uid) && isValidId(companyId) && isValidId(movementId);
           allow list: if isOwner(uid) && existing().ownerUid == request.auth.uid;
-          allow create: if isOwner(uid)
+          allow create: if isVerifiedOwner(uid)
             && isValidId(companyId) && isValidId(movementId)
             && isValidStockMovement(incoming(), companyId)
             && incoming().createdAt == request.time
-            && companyExistsAndOwned(uid, companyId)
-            && hasActiveSubscription(uid, companyId);
+            && companyOwnedAndActive(uid, companyId);
           allow update, delete: if false;
         }
 
@@ -432,12 +426,11 @@ service cloud.firestore {
         match /journals/{journalId} {
           allow get: if isOwner(uid) && isValidId(companyId) && isValidId(journalId);
           allow list: if isOwner(uid) && existing().ownerUid == request.auth.uid;
-          allow create: if isOwner(uid)
+          allow create: if isVerifiedOwner(uid)
             && isValidId(companyId) && isValidId(journalId)
             && isValidJournalEntry(incoming(), companyId)
             && incoming().createdAt == request.time
-            && companyExistsAndOwned(uid, companyId)
-            && hasActiveSubscription(uid, companyId);
+            && companyOwnedAndActive(uid, companyId);
           allow update, delete: if false;
         }
 
@@ -445,14 +438,13 @@ service cloud.firestore {
         match /closings/{closingId} {
           allow get: if isOwner(uid) && isValidId(companyId) && isValidId(closingId);
           allow list: if isOwner(uid) && existing().ownerUid == request.auth.uid;
-          allow create: if isOwner(uid)
+          allow create: if isVerifiedOwner(uid)
             && isValidId(companyId) && isValidId(closingId)
             && isValidClosingDistribution(incoming(), companyId)
             && incoming().createdAt == request.time
             && (!('updatedAt' in incoming()) || incoming().updatedAt == request.time)
-            && companyExistsAndOwned(uid, companyId)
-            && hasActiveSubscription(uid, companyId);
-          allow update: if isOwner(uid)
+            && companyOwnedAndActive(uid, companyId);
+          allow update: if isVerifiedOwner(uid)
             && isValidId(companyId) && isValidId(closingId)
             && isValidClosingDistribution(incoming(), companyId)
             && incoming().ownerUid == existing().ownerUid
@@ -483,8 +475,7 @@ service cloud.firestore {
                 ])
               )
             )
-            && companyExistsAndOwned(uid, companyId)
-            && hasActiveSubscription(uid, companyId);
+            && companyOwnedAndActive(uid, companyId);
           allow delete: if false;
         }
       }

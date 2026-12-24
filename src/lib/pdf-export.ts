@@ -1,6 +1,12 @@
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import { STOCK_REASON_LABELS, formatIDR, normalizeClosingRecord } from '../shared/erp-engine';
+import { COMPANY_LEGAL_IDENTITY } from '../data/legal-documents';
+import {
+  MIDTRANS_PRE_COMMERCIAL_STEPS,
+  STOCK_REASON_LABELS,
+  formatIDR,
+  normalizeClosingRecord,
+} from '../shared/erp-engine';
 import type {
   BalanceSheetReport,
   CashFlowStatementReport,
@@ -1419,6 +1425,402 @@ export function downloadDividendTaxProofPdf(
   );
 
   const fileName = `Bukti_Pajak_Dividen_Terutang_${safeSlug(company.name)}_${norm.fiscalYear}_${safeSlug(norm.journalReferenceNo)}.pdf`;
+  triggerPdfDownload(doc, fileName);
+  return fileName;
+}
+
+export interface MidtransFlowScreenshotAsset {
+  dataUrl: string;
+  format: 'PNG' | 'JPEG';
+  width: number;
+  height: number;
+  fileName?: string;
+}
+
+export interface MidtransOnboardingFlowPdfOptions {
+  appUrl: string;
+  companyName: string;
+  sampleOrderId?: string;
+  sampleChannelLabel?: string;
+  screenshots?: Partial<Record<1 | 2 | 3 | 4, MidtransFlowScreenshotAsset>>;
+}
+
+function drawVectorStepMockup(
+  doc: jsPDF,
+  stepNumber: 1 | 2 | 3 | 4,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  opts: { appUrl: string; companyName: string; orderId: string; channelLabel: string },
+): void {
+  // Outer browser/app frame
+  doc.setFillColor(248, 250, 252);
+  doc.setDrawColor(...BORDER_COLOR);
+  doc.setLineWidth(0.35);
+  doc.roundedRect(x, y, w, h, 2, 2, 'FD');
+
+  // Top browser address bar
+  doc.setFillColor(241, 245, 249);
+  doc.rect(x, y, w, 7.5, 'F');
+  doc.setDrawColor(...BORDER_COLOR);
+  doc.line(x, y + 7.5, x + w, y + 7.5);
+  doc.setFont('courier', 'normal');
+  doc.setFontSize(7);
+  doc.setTextColor(...TEXT_MUTED);
+  doc.text(`URL: ${opts.appUrl.slice(0, 72)}`, x + 4, y + 5);
+
+  const cardX = x + 16;
+  const cardW = w - 32;
+  const cardY = y + 11;
+  const cardH = h - 15;
+
+  // Inner modal card
+  doc.setFillColor(255, 255, 255);
+  doc.setDrawColor(203, 213, 225);
+  doc.roundedRect(cardX, cardY, cardW, cardH, 1.8, 1.8, 'FD');
+
+  // Modal dark slate header
+  doc.setFillColor(...BRAND_SLATE);
+  doc.rect(cardX, cardY, cardW, 12, 'F');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.5);
+  doc.setTextColor(255, 255, 255);
+
+  const headerTitle =
+    stepNumber === 1
+      ? 'VentureLedger ERP — Aktifkan Paket Pro (Rp150.000 / 30 Hari)'
+      : stepNumber === 2
+      ? 'Midtrans Snap — Pilih Metode Pembayaran'
+      : stepNumber === 3
+      ? `Midtrans Snap — Instruksi Pembayaran (${opts.channelLabel})`
+      : 'Konfirmasi Pembayaran Lunas (SETTLEMENT)';
+  doc.text(headerTitle, cardX + 4, cardY + 5.2);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(6.8);
+  doc.setTextColor(186, 230, 253);
+  doc.text(`Entitas: ${opts.companyName.slice(0, 42)}   |   Order ID: ${opts.orderId}`, cardX + 4, cardY + 9.8);
+
+  const bodyY = cardY + 16;
+  doc.setTextColor(...BRAND_SLATE);
+
+  if (stepNumber === 1) {
+    // Summary status strip
+    doc.setFillColor(248, 250, 252);
+    doc.setDrawColor(...BORDER_COLOR);
+    doc.roundedRect(cardX + 5, bodyY, cardW - 10, 12, 1, 1, 'FD');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.5);
+    doc.text('Status Saat Ini: Uji Coba Gratis / Perpanjangan Paket Pro', cardX + 8, bodyY + 5);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7);
+    doc.setTextColor(...TEXT_MUTED);
+    doc.text('Entitas UMKM: Aktif · Sekali bayar tanpa auto-debit otomatis', cardX + 8, bodyY + 9.5);
+
+    // Pricing box
+    doc.setFillColor(240, 249, 255);
+    doc.setDrawColor(186, 230, 253);
+    doc.roundedRect(cardX + 5, bodyY + 15, cardW - 10, 26, 1, 1, 'FD');
+    doc.setTextColor(...BRAND_SLATE);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8.5);
+    doc.text('VentureLedger ERP Paket Pro (30 Hari)', cardX + 8, bodyY + 21);
+    doc.text('Rp 150.000', cardX + cardW - 8, bodyY + 21, { align: 'right' });
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7);
+    doc.text('• Input POS, FIFO, Jurnal Otomatis & Laporan Keuangan SAK (PDF)', cardX + 8, bodyY + 27);
+    doc.text('• Rekonsiliasi V-Tax & Ekspor XML Coretax DJP + V-Equity Dividen', cardX + 8, bodyY + 32);
+    doc.setTextColor(...TEXT_MUTED);
+    doc.text('Menyetujui /syarat-ketentuan dan /kebijakan-refund', cardX + 8, bodyY + 37.5);
+
+    // Primary button
+    doc.setFillColor(...BRAND_SKY);
+    doc.roundedRect(cardX + cardW - 62, cardY + cardH - 12, 56, 8.5, 1, 1, 'F');
+    doc.setTextColor(255, 255, 255);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.5);
+    doc.text('Lanjutkan Checkout Midtrans ->', cardX + cardW - 34, cardY + cardH - 6.5, { align: 'center' });
+  } else if (stepNumber === 2) {
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8);
+    doc.text('Total Tagihan: Rp 150.000', cardX + 6, bodyY + 3);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7);
+    doc.setTextColor(...TEXT_MUTED);
+    doc.text('Pilih kanal pembayaran yang tersedia:', cardX + 6, bodyY + 8);
+
+    const channels = [
+      { label: 'QRIS (BCA Mobile, Livin, BRImo, GoPay, OVO, Dana)', selected: true },
+      { label: 'BCA Virtual Account (Transfer Otomatis)', selected: false },
+      { label: 'Mandiri Virtual Account (Bill Payment)', selected: false },
+      { label: 'GoPay / Kartu Kredit / Debit Online (3DS)', selected: false },
+    ];
+    channels.forEach((ch, idx) => {
+      const cy = bodyY + 12 + idx * 10.5;
+      doc.setFillColor(ch.selected ? 240 : 255, ch.selected ? 249 : 255, ch.selected ? 255 : 255);
+      doc.setDrawColor(ch.selected ? 2 : 203, ch.selected ? 132 : 213, ch.selected ? 199 : 225);
+      doc.roundedRect(cardX + 6, cy, cardW - 12, 8.5, 1, 1, 'FD');
+      doc.setTextColor(...BRAND_SLATE);
+      doc.setFont('helvetica', ch.selected ? 'bold' : 'normal');
+      doc.setFontSize(7.2);
+      doc.text(`${ch.selected ? '[Dipilih] ' : '[ ] '}${ch.label}`, cardX + 9, cy + 5.6);
+    });
+
+    doc.setFillColor(...BRAND_SKY);
+    doc.roundedRect(cardX + cardW - 56, cardY + cardH - 12, 50, 8.5, 1, 1, 'F');
+    doc.setTextColor(255, 255, 255);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.5);
+    doc.text('Tampilkan Kode Bayar ->', cardX + cardW - 31, cardY + cardH - 6.5, { align: 'center' });
+  } else if (stepNumber === 3) {
+    // QR / VA instruction box
+    doc.setFillColor(248, 250, 252);
+    doc.setDrawColor(...BORDER_COLOR);
+    doc.roundedRect(cardX + 6, bodyY, cardW - 12, 46, 1.2, 1.2, 'FD');
+
+    // Mini QR square on the left
+    const qx = cardX + 12;
+    const qy = bodyY + 6;
+    doc.setFillColor(255, 255, 255);
+    doc.setDrawColor(...BRAND_SLATE);
+    doc.rect(qx, qy, 32, 32, 'FD');
+    doc.setFillColor(...BRAND_SLATE);
+    doc.rect(qx + 3, qy + 3, 8, 8, 'F');
+    doc.rect(qx + 21, qy + 3, 8, 8, 'F');
+    doc.rect(qx + 3, qy + 21, 8, 8, 'F');
+    doc.rect(qx + 13, qy + 13, 6, 6, 'F');
+    doc.rect(qx + 21, qy + 15, 6, 6, 'F');
+    doc.rect(qx + 15, qy + 23, 8, 5, 'F');
+
+    doc.setTextColor(...BRAND_SLATE);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8);
+    doc.text('Nominal Tepat: Rp 150.000', qx + 38, qy + 6);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.2);
+    doc.text(`Order ID: ${opts.orderId}`, qx + 38, qy + 12);
+    doc.text(`Kanal Aktif: ${opts.channelLabel}`, qx + 38, qy + 18);
+    doc.text('Contoh VA BCA: 3901085100001', qx + 38, qy + 24);
+    doc.setTextColor(...TEXT_MUTED);
+    doc.text('Pindai QRIS atau transfer VA sesuai nominal sebelum kedaluwarsa.', qx + 38, qy + 30);
+
+    doc.setFillColor(5, 150, 105);
+    doc.roundedRect(cardX + cardW - 62, cardY + cardH - 12, 56, 8.5, 1, 1, 'F');
+    doc.setTextColor(255, 255, 255);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.2);
+    doc.text('Konfirmasi Settlement (Lunas)', cardX + cardW - 34, cardY + cardH - 6.5, { align: 'center' });
+  } else {
+    // Step 4: Settlement receipt
+    doc.setFillColor(236, 253, 245);
+    doc.setDrawColor(167, 243, 208);
+    doc.roundedRect(cardX + 6, bodyY, cardW - 12, 14, 1.2, 1.2, 'FD');
+    doc.setTextColor(...SUCCESS_TEXT);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8.5);
+    doc.text('STATUS: SETTLEMENT (LUNAS) — PAKET PRO +30 HARI AKTIF', cardX + 10, bodyY + 6);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7);
+    doc.text(`Order ID ${opts.orderId} telah diverifikasi & seluruh fitur ERP terbuka penuh.`, cardX + 10, bodyY + 10.8);
+
+    const receiptRows: Array<[string, string]> = [
+      ['Merchant', `${COMPANY_LEGAL_IDENTITY.companyLegalName} (${COMPANY_LEGAL_IDENTITY.brandName})`],
+      ['Order ID / Referensi', opts.orderId],
+      ['Nominal Pembayaran', 'Rp 150.000 (Sekali bayar · 30 Hari)'],
+      ['Metode Pembayaran', opts.channelLabel],
+    ];
+    receiptRows.forEach(([k, v], i) => {
+      const ry = bodyY + 18 + i * 7.2;
+      doc.setDrawColor(...BORDER_COLOR);
+      doc.line(cardX + 6, ry + 5.2, cardX + cardW - 6, ry + 5.2);
+      doc.setTextColor(...TEXT_MUTED);
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(7.2);
+      doc.text(k, cardX + 8, ry + 3.5);
+      doc.setTextColor(...BRAND_SLATE);
+      doc.setFont('helvetica', 'bold');
+      doc.text(v, cardX + cardW - 8, ry + 3.5, { align: 'right' });
+    });
+  }
+}
+
+export function downloadMidtransOnboardingFlowPdf(
+  options: MidtransOnboardingFlowPdfOptions,
+): string {
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' }) as JsPdfWithAutoTable;
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const pageHeight = doc.internal.pageSize.getHeight();
+  const margin = 14;
+  const contentWidth = pageWidth - margin * 2;
+  const cleanUrl = options.appUrl.trim() || 'https://ventureledger.ventuream.id';
+  const cleanCompany = options.companyName.trim() || COMPANY_LEGAL_IDENTITY.brandName;
+  const sampleOrderId = options.sampleOrderId?.trim() || 'PRECOM-UMKM-202612-1042';
+  const sampleChannel = options.sampleChannelLabel?.trim() || 'QRIS / Virtual Account BCA';
+
+  let y = drawReportHeader(
+    doc,
+    'Dokumen Flow Transaksi & Checkout Midtrans',
+    `Onboarding Merchant — ${COMPANY_LEGAL_IDENTITY.companyLegalName}`,
+    [
+      `Platform: ${COMPANY_LEGAL_IDENTITY.brandName}`,
+      `Mode Uji: Pra-Komersial`,
+      `Order Referensi: ${sampleOrderId}`,
+    ],
+  );
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.5);
+  doc.setTextColor(...BRAND_SLATE);
+  doc.text('1. Identitas Merchant, Produk & Tautan Legalitas', margin, y);
+  y += 3;
+
+  autoTable(doc, {
+    startY: y,
+    margin: { left: margin, right: margin },
+    head: [['Parameter Onboarding', 'Keterangan Resmi']],
+    body: [
+      ['Nama Badan Usaha Merchant', COMPANY_LEGAL_IDENTITY.companyLegalName],
+      ['Penanggung Jawab / Direktur', `${COMPANY_LEGAL_IDENTITY.directorName} (${COMPANY_LEGAL_IDENTITY.email})`],
+      ['Nama Aplikasi / Layanan SaaS', `${COMPANY_LEGAL_IDENTITY.brandName} — Akuntansi SAK, FIFO, Pajak Coretax & V-Equity`],
+      ['URL Aplikasi Live', cleanUrl],
+      ['Tautan Kebijakan & Legalitas', `${cleanUrl}/syarat-ketentuan · ${cleanUrl}/kebijakan-refund · ${cleanUrl}/kebijakan-privasi`],
+      ['Produk & Harga Langganan', `Paket Pro per Entitas Usaha — ${formatIDR(150_000)} / 30 hari (Sekali bayar tanpa auto-debit)`],
+      ['Kanal Pembayaran Midtrans Snap', 'QRIS, Virtual Account (BCA / Mandiri / BNI / BRI), GoPay & Kartu Kredit/Debit'],
+    ],
+    theme: 'grid',
+    styles: {
+      font: 'helvetica',
+      fontSize: 8.2,
+      cellPadding: 2.3,
+      lineColor: BORDER_COLOR,
+      lineWidth: 0.2,
+      textColor: BRAND_SLATE,
+      valign: 'middle',
+    },
+    headStyles: { fillColor: BRAND_SLATE, textColor: [255, 255, 255], fontStyle: 'bold' },
+    alternateRowStyles: { fillColor: SURFACE_ALT },
+    columnStyles: {
+      0: { cellWidth: 56, fontStyle: 'bold' },
+      1: { cellWidth: contentWidth - 56 },
+    },
+  });
+
+  y = (doc.lastAutoTable?.finalY ?? y) + 7;
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.5);
+  doc.setTextColor(...BRAND_SLATE);
+  doc.text('2. Ringkasan Alur Transaksi Step-by-Step (Pemesanan s.d. Pembayaran Lunas)', margin, y);
+  y += 3;
+
+  autoTable(doc, {
+    startY: y,
+    margin: { left: margin, right: margin },
+    head: [['Tahap', 'Aktor & Layar', 'Ringkasan Proses & Hasil']],
+    body: MIDTRANS_PRE_COMMERCIAL_STEPS.map((st) => [
+      `Tahap ${st.stepNumber}`,
+      `${st.actor}\n(${st.screenName})`,
+      `${st.summary}\nOutput: ${st.expectedOutcome}`,
+    ]),
+    theme: 'grid',
+    styles: {
+      font: 'helvetica',
+      fontSize: 8,
+      cellPadding: 2.3,
+      lineColor: BORDER_COLOR,
+      lineWidth: 0.2,
+      textColor: BRAND_SLATE,
+      valign: 'top',
+    },
+    headStyles: { fillColor: BRAND_SKY, textColor: [255, 255, 255], fontStyle: 'bold' },
+    alternateRowStyles: { fillColor: SURFACE_ALT },
+    columnStyles: {
+      0: { cellWidth: 20, fontStyle: 'bold', halign: 'center' },
+      1: { cellWidth: 50 },
+      2: { cellWidth: contentWidth - 70 },
+    },
+  });
+
+  // Render 4 visual step-by-step screenshot pages (2 steps per page for crisp legibility)
+  MIDTRANS_PRE_COMMERCIAL_STEPS.forEach((step, idx) => {
+    if (idx % 2 === 0) {
+      doc.addPage();
+      y = 16;
+    } else {
+      y += 8;
+    }
+
+    doc.setFillColor(...BRAND_SLATE);
+    doc.roundedRect(margin, y, contentWidth, 7.5, 1, 1, 'F');
+    doc.setTextColor(255, 255, 255);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9);
+    doc.text(step.title, margin + 3.5, y + 5.1);
+    y += 9.5;
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8);
+    doc.setTextColor(...BRAND_SLATE);
+    const descLines = doc.splitTextToSize(
+      `Aktor: ${step.actor}   |   Layar: ${step.screenName}\n${step.summary}`,
+      contentWidth,
+    ) as string[];
+    doc.text(descLines, margin, y);
+    y += descLines.length * 3.8 + 2.5;
+
+    const frameW = contentWidth;
+    const frameH = 88;
+    const uploaded = options.screenshots?.[step.stepNumber];
+
+    if (uploaded?.dataUrl) {
+      doc.setFillColor(248, 250, 252);
+      doc.setDrawColor(...BORDER_COLOR);
+      doc.setLineWidth(0.35);
+      doc.roundedRect(margin, y, frameW, frameH, 1.5, 1.5, 'FD');
+
+      const pad = 2;
+      const maxImgW = frameW - pad * 2;
+      const maxImgH = frameH - pad * 2;
+      const aspect =
+        uploaded.width > 0 && uploaded.height > 0 ? uploaded.width / uploaded.height : 16 / 9;
+      let drawW = maxImgW;
+      let drawH = drawW / aspect;
+      if (drawH > maxImgH) {
+        drawH = maxImgH;
+        drawW = drawH * aspect;
+      }
+      const imgX = margin + (frameW - drawW) / 2;
+      const imgY = y + (frameH - drawH) / 2;
+      doc.addImage(uploaded.dataUrl, uploaded.format, imgX, imgY, drawW, drawH);
+    } else {
+      drawVectorStepMockup(doc, step.stepNumber, margin, y, frameW, frameH, {
+        appUrl: cleanUrl,
+        companyName: cleanCompany,
+        orderId: sampleOrderId,
+        channelLabel: sampleChannel,
+      });
+    }
+
+    y += frameH + 3.5;
+    doc.setFont('helvetica', 'italic');
+    doc.setFontSize(7.5);
+    doc.setTextColor(...SUCCESS_TEXT);
+    const outLines = doc.splitTextToSize(`Hasil yang Diharapkan: ${step.expectedOutcome}`, contentWidth) as string[];
+    doc.text(outLines, margin, y);
+    y += outLines.length * 3.4;
+
+    if (y > pageHeight - 24 && idx % 2 === 0 && idx < MIDTRANS_PRE_COMMERCIAL_STEPS.length - 1) {
+      // Ensure comfortable margin before footer
+      y = pageHeight - 24;
+    }
+  });
+
+  drawPageFooters(
+    doc,
+    `${COMPANY_LEGAL_IDENTITY.companyLegalName} · Dokumen Flow Transaksi Midtrans (${COMPANY_LEGAL_IDENTITY.brandName})`,
+  );
+
+  const fileName = `Flow_Transaksi_Midtrans_${safeSlug(COMPANY_LEGAL_IDENTITY.brandName)}.pdf`;
   triggerPdfDownload(doc, fileName);
   return fileName;
 }

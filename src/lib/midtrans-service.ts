@@ -12,25 +12,58 @@ export interface MidtransClientConfig {
   clientKey: string;
   isProduction: boolean;
   configured: boolean;
+  preCommercialMode: boolean;
+  configIssue: string | null;
   snapJsUrl: string;
 }
 
 export function getMidtransEnv() {
+  const preCommercialMode = process.env.MIDTRANS_PRE_COMMERCIAL === 'true';
   const serverKey = (process.env.MIDTRANS_SERVER_KEY ?? '').trim();
   const clientKey = (process.env.MIDTRANS_CLIENT_KEY ?? '').trim();
   const isProduction = process.env.MIDTRANS_IS_PRODUCTION === 'true';
-  return { serverKey, clientKey, isProduction };
+  return { preCommercialMode, serverKey, clientKey, isProduction };
 }
 
 export function getMidtransClientConfig(): MidtransClientConfig {
-  const { serverKey, clientKey, isProduction } = getMidtransEnv();
+  const { preCommercialMode, serverKey, clientKey, isProduction } = getMidtransEnv();
+
+  if (preCommercialMode) {
+    return {
+      priceIdr: PRO_MONTHLY_PRICE_IDR,
+      durationDays: PRO_EXTENSION_DAYS,
+      trialDays: TRIAL_DAYS,
+      clientKey: '',
+      isProduction: false,
+      configured: false,
+      preCommercialMode: true,
+      configIssue: null,
+      snapJsUrl: 'https://app.sandbox.midtrans.com/snap/snap.js',
+    };
+  }
+
+  let isValid = false;
+  let configIssue: string | null = null;
+
+  try {
+    validateMidtransConfig();
+    isValid = Boolean(serverKey && clientKey);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    configIssue = msg.startsWith('MIDTRANS_NOT_CONFIGURED:')
+      ? msg.slice('MIDTRANS_NOT_CONFIGURED:'.length)
+      : msg;
+  }
+
   return {
     priceIdr: PRO_MONTHLY_PRICE_IDR,
     durationDays: PRO_EXTENSION_DAYS,
     trialDays: TRIAL_DAYS,
-    clientKey,
+    clientKey: isValid ? clientKey : '',
     isProduction,
-    configured: Boolean(serverKey && clientKey),
+    configured: isValid,
+    preCommercialMode: false,
+    configIssue,
     snapJsUrl: isProduction
       ? 'https://app.midtrans.com/snap/snap.js'
       : 'https://app.sandbox.midtrans.com/snap/snap.js',
@@ -49,27 +82,39 @@ export function validateMidtransConfig(): {
   const { serverKey, clientKey, isProduction } = getMidtransEnv();
   if (!serverKey || !clientKey) {
     throw new Error(
-      'MIDTRANS_NOT_CONFIGURED:Kredensial Midtrans (MIDTRANS_SERVER_KEY dan MIDTRANS_CLIENT_KEY) belum dikonfigurasi pada environment server.',
+      isProduction
+        ? 'MIDTRANS_NOT_CONFIGURED:Kredensial Midtrans Production (MIDTRANS_SERVER_KEY dan MIDTRANS_CLIENT_KEY) belum diisi di Secrets server.'
+        : 'MIDTRANS_NOT_CONFIGURED:Mode Sandbox aktif, tetapi MIDTRANS_SERVER_KEY (SB-Mid-server-...) dan MIDTRANS_CLIENT_KEY (SB-Mid-client-...) belum diisi pada Secrets server.',
     );
   }
   if (clientKey.startsWith('Mid-server-') || clientKey.startsWith('SB-Mid-server-')) {
     throw new Error(
-      'MIDTRANS_NOT_CONFIGURED:MIDTRANS_CLIENT_KEY berisi Server Key (berawalan Mid-server-). Ganti dengan Client Key (SB-Mid-client-... untuk Sandbox atau Mid-client-... untuk Production).',
+      'MIDTRANS_NOT_CONFIGURED:MIDTRANS_CLIENT_KEY berisi Server Key. Ganti dengan Client Key Sandbox (berawalan SB-Mid-client-...).',
     );
   }
   if (serverKey.startsWith('Mid-client-') || serverKey.startsWith('SB-Mid-client-')) {
     throw new Error(
-      'MIDTRANS_NOT_CONFIGURED:MIDTRANS_SERVER_KEY berisi Client Key. Ganti dengan Server Key (SB-Mid-server-... untuk Sandbox atau Mid-server-... untuk Production).',
+      'MIDTRANS_NOT_CONFIGURED:MIDTRANS_SERVER_KEY berisi Client Key. Ganti dengan Server Key Sandbox (berawalan SB-Mid-server-...).',
     );
   }
   if (!isProduction && (serverKey.startsWith('Mid-') || clientKey.startsWith('Mid-'))) {
     throw new Error(
-      'MIDTRANS_NOT_CONFIGURED:Mode Sandbox aktif (MIDTRANS_IS_PRODUCTION=false), tetapi kunci yang diisi berformat Production (tanpa awalan SB-). Gunakan kunci Sandbox (SB-Mid-...) atau set MIDTRANS_IS_PRODUCTION=true.',
+      'MIDTRANS_NOT_CONFIGURED:Mode Sandbox aktif (MIDTRANS_IS_PRODUCTION=false), tetapi kunci yang diisi berformat Production (tanpa awalan SB-). Gunakan Client & Server Key Sandbox (SB-Mid-...) dari dashboard Midtrans Sandbox.',
+    );
+  }
+  if (!isProduction && (!serverKey.startsWith('SB-Mid-server-') || !clientKey.startsWith('SB-Mid-client-'))) {
+    throw new Error(
+      'MIDTRANS_NOT_CONFIGURED:Format kunci Midtrans Sandbox tidak valid. Pastikan MIDTRANS_SERVER_KEY diawali SB-Mid-server- dan MIDTRANS_CLIENT_KEY diawali SB-Mid-client-.',
     );
   }
   if (isProduction && (serverKey.startsWith('SB-') || clientKey.startsWith('SB-'))) {
     throw new Error(
       'MIDTRANS_NOT_CONFIGURED:Mode Production aktif (MIDTRANS_IS_PRODUCTION=true), tetapi kunci yang diisi masih kunci Sandbox (SB-Mid-...).',
+    );
+  }
+  if (isProduction && (!serverKey.startsWith('Mid-server-') || !clientKey.startsWith('Mid-client-'))) {
+    throw new Error(
+      'MIDTRANS_NOT_CONFIGURED:Format kunci Midtrans Production tidak valid. Pastikan MIDTRANS_SERVER_KEY diawali Mid-server- dan MIDTRANS_CLIENT_KEY diawali Mid-client-.',
     );
   }
   return { serverKey, clientKey, isProduction };

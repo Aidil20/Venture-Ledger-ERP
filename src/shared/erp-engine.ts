@@ -2729,3 +2729,131 @@ export function createDemoWorkspace(): DemoWorkspaceState {
     stockMovements,
   };
 }
+
+export function mergePaginatedById<T extends { id: string }>(
+  existing: T[],
+  incoming: T[],
+): T[] {
+  if (incoming.length === 0) return existing;
+  const seen = new Set(existing.map((item) => item.id));
+  const merged = [...existing];
+  for (const item of incoming) {
+    if (!seen.has(item.id)) {
+      seen.add(item.id);
+      merged.push(item);
+    }
+  }
+  return merged;
+}
+
+export type MidtransPreCommercialChannel = 'QRIS' | 'BCA_VA' | 'MANDIRI_VA' | 'GOPAY' | 'CREDIT_CARD';
+
+export interface PreCommercialMidtransStepMeta {
+  stepNumber: 1 | 2 | 3 | 4;
+  title: string;
+  actor: string;
+  screenName: string;
+  summary: string;
+  expectedOutcome: string;
+}
+
+export const MIDTRANS_PRE_COMMERCIAL_STEPS: PreCommercialMidtransStepMeta[] = [
+  {
+    stepNumber: 1,
+    title: 'Tahap 1 — Pemesanan Paket Pro & Review Tagihan',
+    actor: 'Pengguna / Pimpinan Entitas UMKM',
+    screenName: 'Modal Aktivasi Paket Pro (Profil & Entitas UMKM)',
+    summary:
+      'Pengguna meninjau status langganan entitas aktif, memilih aktivasi/perpanjangan Paket Pro Rp150.000 / 30 hari (sekali bayar tanpa auto-debit), serta menyetujui Syarat & Ketentuan dan Kebijakan Pengembalian Dana.',
+    expectedOutcome:
+      'Sistem menerbitkan Order ID unik (mis. PRECOM-/PRO-...) dan membuka antarmuka checkout Midtrans Snap.',
+  },
+  {
+    stepNumber: 2,
+    title: 'Tahap 2 — Pemilihan Metode Pembayaran di Midtrans Snap',
+    actor: 'Pengguna melalui Midtrans Snap UI',
+    screenName: 'Jendela Pembayaran Midtrans Snap (Pilih Kanal)',
+    summary:
+      'Pengguna memilih metode pembayaran yang tersedia pada Midtrans Snap: QRIS, Virtual Account BCA, Virtual Account Mandiri, GoPay, atau Kartu Kredit/Debit.',
+    expectedOutcome:
+      'Midtrans mengembalikan rincian kode pembayaran (QRIS dinamis atau nomor Virtual Account) beserta batas waktu transaksi.',
+  },
+  {
+    stepNumber: 3,
+    title: 'Tahap 3 — Instruksi & Penyelesaian Pembayaran',
+    actor: 'Pengguna melalui Mobile Banking / e-Wallet',
+    screenName: 'Halaman Kode Bayar / QRIS / Nomor Virtual Account',
+    summary:
+      'Pengguna memindai QRIS atau mentransfer nominal tepat Rp150.000 ke nomor Virtual Account tujuan sebelum kedaluwarsa, lalu menekan verifikasi atau menunggu callback.',
+    expectedOutcome:
+      'Gateway mencatat pembayaran masuk dan memperbarui status transaksi menjadi Settlement / Paid.',
+  },
+  {
+    stepNumber: 4,
+    title: 'Tahap 4 — Konfirmasi Lunas (Settlement) & Aktivasi Paket Pro',
+    actor: 'Sistem VentureLedger ERP',
+    screenName: 'Tanda Terima Lunas & Status Aktif +30 Hari',
+    summary:
+      'Setelah menerima status settlement tervalidasi (atau konfirmasi uji Pra-Komersial), sistem memperpanjang masa aktif entitas +30 hari dan membuka seluruh fitur pembukuan, SAK, Coretax XML, dan V-Equity.',
+    expectedOutcome:
+      'Status entitas berubah menjadi Paket Pro Aktif dengan nomor referensi Order ID tersimpan.',
+  },
+];
+
+export interface PreCommercialMidtransOrder {
+  orderId: string;
+  companyId: string;
+  companyName: string;
+  customerEmail: string;
+  customerName: string;
+  itemName: string;
+  grossAmount: number;
+  createdAtIso: string;
+  vaNumberByChannel: Record<MidtransPreCommercialChannel, string>;
+}
+
+export function buildMidtransOrderId(params: {
+  companyId: string;
+  isProduction?: boolean;
+  now?: Date;
+}): string {
+  const now = params.now ?? new Date();
+  const stamp = now.getTime().toString().slice(-8);
+  const rand = Math.floor(1000 + Math.random() * 9000);
+  const slug = params.companyId.replace(/[^a-zA-Z0-9]/g, '').slice(-6).toUpperCase() || 'UMKM';
+  const prefix = params.isProduction ? 'VLD-PRO' : 'VLD-SBX';
+  return `${prefix}-${slug}-${stamp}-${rand}`;
+}
+
+export function buildPreCommercialMidtransOrder(params: {
+  companyId: string;
+  companyName: string;
+  customerEmail: string;
+  customerName: string;
+  grossAmount?: number;
+  now?: Date;
+}): PreCommercialMidtransOrder {
+  const now = params.now ?? new Date();
+  const stamp = now.getTime().toString().slice(-8);
+  const rand = Math.floor(1000 + Math.random() * 9000);
+  const slug = params.companyId.replace(/[^a-zA-Z0-9]/g, '').slice(-6).toUpperCase() || 'UMKM';
+  const orderId = `PRECOM-${slug}-${stamp}-${rand}`;
+  return {
+    orderId,
+    companyId: params.companyId,
+    companyName: params.companyName.trim() || 'Entitas Usaha VentureLedger',
+    customerEmail: params.customerEmail.trim() || 'merchant@ventuream.id',
+    customerName: params.customerName.trim() || 'Pengguna VentureLedger ERP',
+    itemName: 'VentureLedger ERP Paket Pro (30 Hari)',
+    grossAmount: Math.max(1_000, Math.round(params.grossAmount ?? 150_000)),
+    createdAtIso: now.toISOString(),
+    vaNumberByChannel: {
+      QRIS: `QRIS-MT-${stamp}${rand}`,
+      BCA_VA: `39010851${stamp.slice(-6)}`,
+      MANDIRI_VA: `70012000${stamp.slice(-8)}`,
+      GOPAY: `GOPAY-${stamp}${rand}`,
+      CREDIT_CARD: `4811-11XX-XXXX-1114`,
+    },
+  };
+}
+

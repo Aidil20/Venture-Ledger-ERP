@@ -5,6 +5,7 @@ import { Sidebar } from './components/Sidebar';
 import { LandingGate } from './components/LandingGate';
 import { CompanySetupModal } from './components/CompanySetupModal';
 import { ProPaywallModal } from './components/ProPaywallModal';
+import { MidtransFlowDocModal } from './components/MidtransFlowDocModal';
 import { SubscriptionBanner } from './components/SubscriptionBanner';
 import { LegalDocumentPage } from './components/LegalDocumentPage';
 import { getLegalRouteFromPath } from './lib/legal-navigation';
@@ -163,6 +164,7 @@ const WorkspaceShell: React.FC = () => {
       />
 
       <ProPaywallModal />
+      <MidtransFlowDocModal />
 
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
     </div>

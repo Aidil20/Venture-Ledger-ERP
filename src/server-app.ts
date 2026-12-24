@@ -18,10 +18,15 @@ import {
   updateCompanySettings,
   updateInventoryItem,
 } from './db/erp-service.ts';
-import { buildCoretaxCsv, buildStockMutationCsv } from './shared/erp-engine.ts';
+import { buildCoretaxCsv, buildMidtransOrderId, buildPreCommercialMidtransOrder, buildStockMutationCsv } from './shared/erp-engine.ts';
 import type { AccountingStandard, StockMovementDirection, TaxRegime } from './shared/erp-types.ts';
+import { PRO_MONTHLY_PRICE_IDR, computeExtendedExpiresAt } from './shared/subscription.ts';
 import {
+  createMidtransSnapTransaction,
+  fetchMidtransTransactionStatus,
   getMidtransClientConfig,
+  isMidtransPaymentSuccess,
+  validateMidtransConfig,
   verifyMidtransSignature,
 } from './lib/midtrans-service.ts';
 
@@ -35,6 +40,11 @@ app.use((_req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   next();
+});
+
+// Keep internal developer documentation private from HTTP clients
+app.use('/docs', (_req, res) => {
+  res.status(404).json({ error: 'Not Found' });
 });
 
 const dateRegex = /^\d{4}-\d{2}-\d{2}$/;
@@ -243,29 +253,137 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true, service: 'VentureLedger ERP API' });
 });
 
-// ---- Billing & Midtrans Pro Subscription API (Starter Tier: no Admin Firestore write access) ----
-const STARTER_TIER_BILLING_MSG =
-  'Pembayaran & aktivasi otomatis Paket Pro via server dinonaktifkan sementara pada proyek Firebase Starter Tier. Upgrade proyek ke Google Cloud ber-billing saat peluncuran komersial untuk mengaktifkan penulisan webhook Midtrans ke Firestore.';
-
+// ---- Billing & Midtrans Pro Subscription API (Sandbox / Pra-Komersial: Stateless, Zero adminDb) ----
 app.get('/api/v1/billing/config', (_req, res) => {
+  const cfg = getMidtransClientConfig();
   res.json({
-    ...getMidtransClientConfig(),
+    ...cfg,
     starterTierMode: true,
+    preCommercialMode: cfg.preCommercialMode,
   });
 });
 
-app.post('/api/v1/billing/create-transaction', requireAuth, (_req: AuthRequest, res) => {
-  res.status(503).json({
-    code: 'STARTER_TIER_BILLING_DISABLED',
-    error: STARTER_TIER_BILLING_MSG,
-  });
+app.post('/api/v1/billing/create-transaction', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const body = z
+      .object({
+        companyId: z.string().min(1).max(128),
+        companyName: z.string().max(180).optional(),
+      })
+      .parse(req.body);
+
+    const cfg = getMidtransClientConfig();
+    const companyName = (body.companyName || 'Entitas VentureLedger ERP').trim();
+    const customerEmail = req.user?.email || 'merchant@ventuream.id';
+    const customerName = req.user?.name || 'Pengguna VentureLedger';
+
+    if (!cfg.preCommercialMode) {
+      validateMidtransConfig();
+      const orderId = buildMidtransOrderId({
+        companyId: body.companyId,
+        isProduction: cfg.isProduction,
+      });
+      const snap = await createMidtransSnapTransaction({
+        orderId,
+        companyId: body.companyId,
+        companyName,
+        uid: req.user!.uid,
+        customerEmail,
+        customerName,
+      });
+      res.json({
+        mode: cfg.isProduction ? 'MIDTRANS_PRODUCTION' : 'MIDTRANS_SANDBOX',
+        orderId,
+        snapToken: snap.token,
+        redirectUrl: snap.redirectUrl,
+        clientKey: cfg.clientKey,
+        snapJsUrl: cfg.snapJsUrl,
+        amount: PRO_MONTHLY_PRICE_IDR,
+        companyName,
+        customerEmail,
+        customerName,
+      });
+      return;
+    }
+
+    const order = buildPreCommercialMidtransOrder({
+      companyId: body.companyId,
+      companyName,
+      customerEmail,
+      customerName,
+      grossAmount: PRO_MONTHLY_PRICE_IDR,
+    });
+
+    res.json({
+      mode: 'PRE_COMMERCIAL_SIMULATION',
+      orderId: order.orderId,
+      amount: order.grossAmount,
+      companyName: order.companyName,
+      customerEmail: order.customerEmail,
+      customerName: order.customerName,
+      createdAtIso: order.createdAtIso,
+      vaNumberByChannel: order.vaNumberByChannel,
+    });
+  } catch (error) {
+    handleRouteError(res, error, 'Gagal membuat transaksi checkout Midtrans.');
+  }
 });
 
-app.post('/api/v1/billing/verify-transaction', requireAuth, (_req: AuthRequest, res) => {
-  res.status(503).json({
-    code: 'STARTER_TIER_BILLING_DISABLED',
-    error: STARTER_TIER_BILLING_MSG,
-  });
+app.post('/api/v1/billing/verify-transaction', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const body = z
+      .object({
+        orderId: z.string().min(4).max(128),
+        simulatedMethod: z.string().max(64).optional(),
+        currentExpiresAtIso: z.string().max(64).optional(),
+      })
+      .parse(req.body);
+
+    const cfg = getMidtransClientConfig();
+    if (!cfg.preCommercialMode) {
+      validateMidtransConfig();
+      const status = await fetchMidtransTransactionStatus(body.orderId);
+      const parsedAmount = Math.round(Number(status.grossAmount));
+      if (!Number.isFinite(parsedAmount) || parsedAmount !== PRO_MONTHLY_PRICE_IDR) {
+        throw new Error(
+          'AMOUNT_MISMATCH:Nominal transaksi Midtrans tidak sesuai dengan tarif Paket Pro.',
+        );
+      }
+      const paid = isMidtransPaymentSuccess(status.transactionStatus, status.fraudStatus);
+      res.json({
+        processed: paid,
+        alreadyPaid: false,
+        preCommercialSimulated: false,
+        transactionStatus: status.transactionStatus,
+        subscription: paid
+          ? {
+              plan: 'PRO' as const,
+              status: 'ACTIVE' as const,
+              expiresAt: computeExtendedExpiresAt(body.currentExpiresAtIso).toISOString(),
+              lastOrderId: body.orderId,
+            }
+          : null,
+      });
+      return;
+    }
+
+    const nextExpiry = computeExtendedExpiresAt(body.currentExpiresAtIso);
+    res.json({
+      processed: true,
+      alreadyPaid: false,
+      preCommercialSimulated: true,
+      transactionStatus: 'settlement',
+      paymentMethod: body.simulatedMethod || 'QRIS / Virtual Account (Pra-Komersial)',
+      subscription: {
+        plan: 'PRO' as const,
+        status: 'ACTIVE' as const,
+        expiresAt: nextExpiry.toISOString(),
+        lastOrderId: body.orderId,
+      },
+    });
+  } catch (error) {
+    handleRouteError(res, error, 'Gagal memverifikasi status pembayaran Midtrans.');
+  }
 });
 
 app.post('/api/v1/billing/midtrans-webhook', (req, res) => {
@@ -293,9 +411,14 @@ app.post('/api/v1/billing/midtrans-webhook', (req, res) => {
       return;
     }
 
-    res.status(503).json({
-      code: 'STARTER_TIER_BILLING_DISABLED',
-      error: STARTER_TIER_BILLING_MSG,
+    const cfg = getMidtransClientConfig();
+    res.json({
+      ok: true,
+      preCommercialMode: cfg.preCommercialMode,
+      environment: cfg.isProduction ? 'PRODUCTION' : 'SANDBOX',
+      orderId: notification.order_id,
+      transactionStatus: notification.transaction_status,
+      note: 'Webhook Midtrans terverifikasi secara kriptografis.',
     });
   } catch (error) {
     handleRouteError(res, error, 'Gagal memproses notifikasi webhook Midtrans.');
