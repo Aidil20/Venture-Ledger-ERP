@@ -836,13 +836,21 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           currentExpiresAtIso: activeCompany.subscription?.expiresAt,
         }),
       });
-      const json = (await res.json()) as {
+      const rawVerify = await res.text();
+      let json: {
         processed?: boolean;
         alreadyPaid?: boolean;
         preCommercialSimulated?: boolean;
         subscription?: CompanyProfile['subscription'] | null;
         error?: string;
-      };
+      } = {};
+      try {
+        json = rawVerify ? (JSON.parse(rawVerify) as typeof json) : {};
+      } catch {
+        throw new Error(
+          `Server API mengembalikan respons tidak valid (HTTP ${res.status}). Pastikan endpoint /api dan Environment Variables server aktif.`,
+        );
+      }
       if (!res.ok) {
         throw new Error(json.error || 'Gagal memverifikasi pembayaran Midtrans.');
       }
@@ -902,7 +910,8 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         companyName: activeCompany.name,
       }),
     });
-    const data = (await res.json()) as {
+    const rawCreate = await res.text();
+    let data: {
       mode?: 'MIDTRANS_SANDBOX' | 'MIDTRANS_PRODUCTION' | 'PRE_COMMERCIAL_SIMULATION';
       orderId?: string;
       snapToken?: string;
@@ -915,7 +924,14 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       createdAtIso?: string;
       vaNumberByChannel?: PreCommercialMidtransOrder['vaNumberByChannel'];
       error?: string;
-    };
+    } = {};
+    try {
+      data = rawCreate ? (JSON.parse(rawCreate) as typeof data) : {};
+    } catch {
+      throw new Error(
+        `Server API mengembalikan respons tidak valid (HTTP ${res.status}). Pastikan fungsi /api di server hosting (Vercel / AI Studio) berjalan normal.`,
+      );
+    }
     if (!res.ok || !data.orderId) {
       throw new Error(data.error || 'Gagal membuat transaksi Midtrans.');
     }

@@ -93,6 +93,7 @@ export const ProPaywallModal: React.FC = () => {
   const [serverKeyValid, setServerKeyValid] = useState(false);
   const [clientKeyValid, setClientKeyValid] = useState(false);
   const [clientKeyKind, setClientKeyKind] = useState<string>('EMPTY');
+  const [configFetchError, setConfigFetchError] = useState<string | null>(null);
   const [lastPaidOrderId, setLastPaidOrderId] = useState<string | null>(null);
 
   useEffect(() => {
@@ -104,36 +105,47 @@ export const ProPaywallModal: React.FC = () => {
       setPendingOrderId(null);
       setLastPaidOrderId(null);
       setSettledTimestamp('');
+      setConfigFetchError(null);
       return;
     }
     let cancelled = false;
+    setConfigFetchError(null);
     void fetch('/api/v1/billing/config')
-      .then((r) => (r.ok ? r.json() : null))
-      .then(
-        (
-          cfg: {
-            configured?: boolean;
-            isProduction?: boolean;
-            preCommercialMode?: boolean;
-            configIssue?: string | null;
-            serverKeyValid?: boolean;
-            clientKeyValid?: boolean;
-            clientKeyKind?: string;
-          } | null,
-        ) => {
-          if (!cancelled && cfg) {
-            setPreCommercialMode(cfg.preCommercialMode === true);
-            setMidtransConfigured(Boolean(cfg.configured));
-            setMidtransIsProduction(Boolean(cfg.isProduction));
-            setMidtransConfigIssue(cfg.configIssue ?? null);
-            setServerKeyValid(Boolean(cfg.serverKeyValid));
-            setClientKeyValid(Boolean(cfg.clientKeyValid));
-            setClientKeyKind(cfg.clientKeyKind ?? 'EMPTY');
-          }
-        },
-      )
-      .catch(() => {
-        // ignore config check errors
+      .then(async (r) => {
+        const raw = await r.text();
+        if (!r.ok) {
+          throw new Error(`Endpoint API /api/v1/billing/config gagal (HTTP ${r.status}).`);
+        }
+        return JSON.parse(raw) as {
+          configured?: boolean;
+          isProduction?: boolean;
+          preCommercialMode?: boolean;
+          configIssue?: string | null;
+          serverKeyValid?: boolean;
+          clientKeyValid?: boolean;
+          clientKeyKind?: string;
+        };
+      })
+      .then((cfg) => {
+        if (!cancelled && cfg) {
+          setPreCommercialMode(cfg.preCommercialMode === true);
+          setMidtransConfigured(Boolean(cfg.configured));
+          setMidtransIsProduction(Boolean(cfg.isProduction));
+          setMidtransConfigIssue(cfg.configIssue ?? null);
+          setServerKeyValid(Boolean(cfg.serverKeyValid));
+          setClientKeyValid(Boolean(cfg.clientKeyValid));
+          setClientKeyKind(cfg.clientKeyKind ?? 'EMPTY');
+          setConfigFetchError(null);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setConfigFetchError(
+            err instanceof Error
+              ? err.message
+              : 'Gagal menghubungi endpoint server (/api/v1/billing/config).',
+          );
+        }
       });
     return () => {
       cancelled = true;
@@ -143,7 +155,8 @@ export const ProPaywallModal: React.FC = () => {
   if (!paywallOpen || !activeCompany) return null;
 
   const isSandboxLiveReady = mode === 'auth' && !preCommercialMode && midtransConfigured;
-  const isSandboxAwaitingKeys = mode === 'auth' && !preCommercialMode && !midtransConfigured;
+  const isSandboxAwaitingKeys =
+    mode === 'auth' && !preCommercialMode && !midtransConfigured && !configFetchError;
   const isSimulatorActive = preCommercialMode || mode !== 'auth';
   const isRenewal = subscription.isProActive;
   const activeChannelMeta =
@@ -425,6 +438,17 @@ export const ProPaywallModal: React.FC = () => {
                   {midtransIsProduction
                     ? 'Transaksi diproses langsung melalui Midtrans Snap Production.'
                     : 'Checkout terhubung langsung ke Midtrans Sandbox Snap menggunakan Client Key & Server Key Sandbox (SB-Mid-...) tanpa transaksi uang riil.'}
+                </div>
+              )}
+
+              {mode === 'auth' && configFetchError && (
+                <div className="p-3.5 rounded-lg bg-red-50 border border-red-300 text-xs text-red-900 leading-relaxed space-y-1">
+                  <p>
+                    <strong>API Server Billing Tidak Merespons:</strong> {configFetchError}
+                  </p>
+                  <p className="text-[11px] text-red-800">
+                    Jika Anda mengakses deployment Vercel, pastikan kode terbaru telah dideploy ulang dan Environment Variables Midtrans sudah tersimpan di pengaturan proyek Vercel.
+                  </p>
                 </div>
               )}
 

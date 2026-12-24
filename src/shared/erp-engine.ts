@@ -47,7 +47,7 @@ import type {
   StockMovementRecord,
   TaxRegime,
   TaxWorksheetRow,
-} from './erp-types.ts';
+} from './erp-types.js';
 
 /** Round half-up to 2 decimals, mirroring Python Decimal(..., ROUND_HALF_UP). */
 export function round2(value: number): number {

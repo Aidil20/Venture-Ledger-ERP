@@ -1,4 +1,4 @@
-import type { CompanySubscription, SubscriptionStatus } from './erp-types.ts';
+import type { CompanySubscription, SubscriptionStatus } from './erp-types.js';
 
 export const PRO_MONTHLY_PRICE_IDR = 150_000;
 export const PRO_EXTENSION_DAYS = 30;

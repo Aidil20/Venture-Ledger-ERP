@@ -1,9 +1,9 @@
-import crypto from 'crypto';
+import crypto from 'node:crypto';
 import {
   PRO_EXTENSION_DAYS,
   PRO_MONTHLY_PRICE_IDR,
   TRIAL_DAYS,
-} from '../shared/subscription.ts';
+} from '../shared/subscription.js';
 
 export type MidtransKeyKind =
   | 'SANDBOX_SERVER'

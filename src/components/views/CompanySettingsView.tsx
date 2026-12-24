@@ -85,39 +85,52 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
     clientKeyKind: string;
   } | null>(null);
 
+  const [billingFetchError, setBillingFetchError] = useState<string | null>(null);
+
   useEffect(() => {
     let cancelled = false;
     void fetch('/api/v1/billing/config')
-      .then((r) => (r.ok ? r.json() : null))
-      .then(
-        (
-          cfg: {
-            configured?: boolean;
-            isProduction?: boolean;
-            preCommercialMode?: boolean;
-            configIssue?: string | null;
-            clientKey?: string;
-            serverKeyValid?: boolean;
-            clientKeyValid?: boolean;
-            clientKeyKind?: string;
-          } | null,
-        ) => {
-          if (!cancelled && cfg) {
-            const ck = (cfg.clientKey ?? '').trim();
-            setBillingCfg({
-              configured: Boolean(cfg.configured),
-              isProduction: Boolean(cfg.isProduction),
-              preCommercialMode: cfg.preCommercialMode === true,
-              configIssue: cfg.configIssue ?? null,
-              clientKeyPrefix: ck ? `${ck.slice(0, 14)}••••${ck.slice(-4)}` : '',
-              serverKeyValid: Boolean(cfg.serverKeyValid),
-              clientKeyValid: Boolean(cfg.clientKeyValid),
-              clientKeyKind: cfg.clientKeyKind ?? 'EMPTY',
-            });
-          }
-        },
-      )
-      .catch(() => undefined);
+      .then(async (r) => {
+        const raw = await r.text();
+        if (!r.ok) {
+          throw new Error(`Endpoint /api/v1/billing/config mengembalikan HTTP ${r.status}.`);
+        }
+        return JSON.parse(raw) as {
+          configured?: boolean;
+          isProduction?: boolean;
+          preCommercialMode?: boolean;
+          configIssue?: string | null;
+          clientKey?: string;
+          serverKeyValid?: boolean;
+          clientKeyValid?: boolean;
+          clientKeyKind?: string;
+        };
+      })
+      .then((cfg) => {
+        if (!cancelled && cfg) {
+          const ck = (cfg.clientKey ?? '').trim();
+          setBillingCfg({
+            configured: Boolean(cfg.configured),
+            isProduction: Boolean(cfg.isProduction),
+            preCommercialMode: cfg.preCommercialMode === true,
+            configIssue: cfg.configIssue ?? null,
+            clientKeyPrefix: ck ? `${ck.slice(0, 14)}••••${ck.slice(-4)}` : '',
+            serverKeyValid: Boolean(cfg.serverKeyValid),
+            clientKeyValid: Boolean(cfg.clientKeyValid),
+            clientKeyKind: cfg.clientKeyKind ?? 'EMPTY',
+          });
+          setBillingFetchError(null);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setBillingFetchError(
+            err instanceof Error
+              ? err.message
+              : 'Endpoint /api/v1/billing/config gagal dijangkau.',
+          );
+        }
+      });
     return () => {
       cancelled = true;
     };
@@ -247,6 +260,11 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
             </span>
           </div>
           <div className="p-6 space-y-4">
+            {billingFetchError && (
+              <div className="p-3.5 rounded-md bg-red-50 border border-red-200 text-xs text-red-900 leading-relaxed">
+                <strong>Gangguan API Server Billing:</strong> {billingFetchError} Pastikan fungsi serverless <code className="font-mono">/api</code> dan Environment Variables hosting sudah aktif.
+              </div>
+            )}
             {billingCfg && !billingCfg.preCommercialMode && billingCfg.configIssue && (
               <div className="p-3.5 rounded-md bg-amber-50 border border-amber-200 text-xs text-amber-950 leading-relaxed space-y-2">
                 <div>

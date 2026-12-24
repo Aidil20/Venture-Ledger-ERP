@@ -955,3 +955,149 @@ test('getMidtransClientConfig defaults to Sandbox mode, validates SB-Mid-* keys 
   }
 });
 
+test('verifyFirebaseIdTokenWithCerts verifies RS256 signature and enforces Firebase claims', async () => {
+  const crypto = await import('node:crypto');
+  const { verifyFirebaseIdTokenWithCerts } = await import('../lib/firebase-jwt.js');
+
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+
+  const signJwt = (header: object, payload: object) => {
+    const h = Buffer.from(JSON.stringify(header)).toString('base64url');
+    const p = Buffer.from(JSON.stringify(payload)).toString('base64url');
+    const sig = crypto.createSign('RSA-SHA256').update(`${h}.${p}`).sign(privateKey).toString('base64url');
+    return `${h}.${p}.${sig}`;
+  };
+
+  const nowSec = 1_800_000_000;
+  const projectId = 'utopian-scarab-t4flp';
+  const certs = { 'kid-1': publicKey };
+
+  const validToken = signJwt(
+    { alg: 'RS256', kid: 'kid-1' },
+    {
+      aud: projectId,
+      iss: `https://securetoken.google.com/${projectId}`,
+      sub: 'user-uid-123',
+      email: 'director@ventuream.id',
+      name: 'Direktur PT',
+      iat: nowSec - 60,
+      auth_time: nowSec - 60,
+      exp: nowSec + 3600,
+    },
+  );
+
+  const verified = verifyFirebaseIdTokenWithCerts(validToken, certs, projectId, nowSec);
+  assert.equal(verified.uid, 'user-uid-123');
+  assert.equal(verified.email, 'director@ventuream.id');
+
+  // Expired token rejected
+  const expiredToken = signJwt(
+    { alg: 'RS256', kid: 'kid-1' },
+    {
+      aud: projectId,
+      iss: `https://securetoken.google.com/${projectId}`,
+      sub: 'user-uid-123',
+      iat: nowSec - 4000,
+      exp: nowSec - 10,
+    },
+  );
+  assert.throws(() => verifyFirebaseIdTokenWithCerts(expiredToken, certs, projectId, nowSec), /kedaluwarsa/);
+
+  // Wrong audience rejected
+  const wrongAudToken = signJwt(
+    { alg: 'RS256', kid: 'kid-1' },
+    {
+      aud: 'other-project',
+      iss: `https://securetoken.google.com/${projectId}`,
+      sub: 'user-uid-123',
+      iat: nowSec - 10,
+      exp: nowSec + 3600,
+    },
+  );
+  assert.throws(() => verifyFirebaseIdTokenWithCerts(wrongAudToken, certs, projectId, nowSec), /Audience/);
+});
+
+test('Vercel serverless api/index handler serves JSON for billing config, auth gates, and webhook verification', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { default: vercelHandler } = await import('../../api/index.js');
+
+  const invokeHandler = async (opts: {
+    method: string;
+    url: string;
+    headers?: Record<string, string>;
+    body?: unknown;
+  }) => {
+    const req = new EventEmitter() as unknown as import('node:http').IncomingMessage & { body?: unknown };
+    req.method = opts.method;
+    req.url = opts.url;
+    req.headers = opts.headers ?? {};
+    if (opts.body !== undefined) {
+      req.body = opts.body;
+    }
+
+    let statusCode = 200;
+    const responseHeaders: Record<string, string> = {};
+    let rawBody = '';
+
+    const mockRes = {
+      headersSent: false,
+      set statusCode(val: number) {
+        statusCode = val;
+      },
+      get statusCode() {
+        return statusCode;
+      },
+      setHeader(name: string, val: string) {
+        responseHeaders[name.toLowerCase()] = String(val);
+      },
+      end(chunk?: string | Buffer) {
+        mockRes.headersSent = true;
+        if (chunk) rawBody += chunk.toString();
+      },
+    };
+    const res = mockRes as unknown as import('node:http').ServerResponse;
+
+    await vercelHandler(req, res);
+    return {
+      statusCode,
+      headers: responseHeaders,
+      json: rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : null,
+    };
+  };
+
+  const health = await invokeHandler({ method: 'GET', url: '/api/health' });
+  assert.equal(health.statusCode, 200);
+  assert.equal(health.json?.ok, true);
+  assert.equal(health.json?.runtime, 'vercel-serverless');
+
+  const cfg = await invokeHandler({ method: 'GET', url: '/api/v1/billing/config' });
+  assert.equal(cfg.statusCode, 200);
+  assert.equal(typeof cfg.json?.serverKeyValid, 'boolean');
+  assert.equal(typeof cfg.json?.clientKeyValid, 'boolean');
+
+  const unauthCreate = await invokeHandler({
+    method: 'POST',
+    url: '/api/v1/billing/create-transaction',
+    body: { companyId: 'co-1' },
+  });
+  assert.equal(unauthCreate.statusCode, 401);
+
+  const badWebhook = await invokeHandler({
+    method: 'POST',
+    url: '/api/v1/billing/midtrans-webhook',
+    body: {
+      order_id: 'VLD-SBX-1234',
+      status_code: '200',
+      gross_amount: '150000.00',
+      signature_key: '0'.repeat(64),
+      transaction_status: 'settlement',
+    },
+  });
+  assert.equal(badWebhook.statusCode, 403);
+});
+
+
