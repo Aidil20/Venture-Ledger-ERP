@@ -24,6 +24,7 @@ import type {
   DailyStockMutationRow,
   EntityType,
   EquityDistributionResult,
+  EquityRatioMode,
   FifoConsumptionResult,
   FinancialRatiosSummary,
   FinancialReportLine,
@@ -2334,7 +2335,7 @@ export function createDemoWorkspace(): DemoWorkspaceState {
       ownerTaxType: 'WP_OP',
       role: 'Direktur Utama',
       profitSharePercentage: 60,
-      capitalContribution: 300_000_000,
+      capitalContribution: 480_000_000,
     },
     {
       id: 'demo-owner-2',
@@ -2343,7 +2344,7 @@ export function createDemoWorkspace(): DemoWorkspaceState {
       ownerTaxType: 'WP_OP',
       role: 'Komisaris / Investor',
       profitSharePercentage: 40,
-      capitalContribution: 200_000_000,
+      capitalContribution: 320_000_000,
     },
   ];
 
@@ -2431,12 +2432,28 @@ export function createDemoWorkspace(): DemoWorkspaceState {
       entryDate: '2026-01-02',
       referenceType: 'OPENING',
       referenceNo: 'OPN-2026-001',
-      description: 'Setoran modal awal & saldo kas operasional tahun berjalan',
+      description: 'Setoran modal awal & aset operasional — Rendra Pratama',
+      capitalOwnerId: 'demo-owner-1',
+      capitalOwnerName: 'Rendra Pratama',
       lines: [
-        { id: 'dl-1', accountCode: '1102', accountName: 'Bank Operasional', debit: 380_000_000, credit: 0 },
-        { id: 'dl-2', accountCode: '1101', accountName: 'Kas Operasional', debit: 40_000_000, credit: 0 },
+        { id: 'dl-1', accountCode: '1102', accountName: 'Bank Operasional', debit: 400_000_000, credit: 0 },
         { id: 'dl-3', accountCode: '1601', accountName: 'Aset Tetap (Peralatan & Kendaraan)', debit: 80_000_000, credit: 0 },
-        { id: 'dl-4', accountCode: '3101', accountName: 'Modal Disetor Pemegang Saham', debit: 0, credit: 500_000_000 },
+        { id: 'dl-4', accountCode: '3101', accountName: 'Modal Disetor Pemegang Saham', debit: 0, credit: 480_000_000 },
+      ],
+    },
+    {
+      id: 'demo-jrn-1b',
+      companyId,
+      entryDate: '2026-01-02',
+      referenceType: 'OPENING',
+      referenceNo: 'OPN-2026-002',
+      description: 'Setoran modal awal kas & bank — Nadia Kartika',
+      capitalOwnerId: 'demo-owner-2',
+      capitalOwnerName: 'Nadia Kartika',
+      lines: [
+        { id: 'dl-1b', accountCode: '1102', accountName: 'Bank Operasional', debit: 280_000_000, credit: 0 },
+        { id: 'dl-2', accountCode: '1101', accountName: 'Kas Operasional', debit: 40_000_000, credit: 0 },
+        { id: 'dl-4b', accountCode: '3101', accountName: 'Modal Disetor Pemegang Saham', debit: 0, credit: 320_000_000 },
       ],
     },
     {
@@ -2447,8 +2464,8 @@ export function createDemoWorkspace(): DemoWorkspaceState {
       referenceNo: 'PO-2026-001',
       description: 'Pembelian batch awal Kopi Arabika Gayo, Robusta & Kemasan',
       lines: [
-        { id: 'dl-5', accountCode: '1301', accountName: 'Persediaan Barang Dagang (FIFO)', debit: 275_400_000, credit: 0 },
-        { id: 'dl-6', accountCode: '1102', accountName: 'Bank Operasional', debit: 0, credit: 205_400_000 },
+        { id: 'dl-5', accountCode: '1301', accountName: 'Persediaan Barang Dagang (FIFO)', debit: 435_480_000, credit: 0 },
+        { id: 'dl-6', accountCode: '1102', accountName: 'Bank Operasional', debit: 0, credit: 365_480_000 },
         { id: 'dl-7', accountCode: '2101', accountName: 'Utang Usaha', debit: 0, credit: 70_000_000 },
       ],
     },
@@ -2474,8 +2491,8 @@ export function createDemoWorkspace(): DemoWorkspaceState {
       referenceNo: 'PO-2026-014',
       description: 'Restok layer ke-2 Kopi Arabika Gayo 900 Kg @ Rp 92.000',
       lines: [
-        { id: 'dl-12', accountCode: '1301', accountName: 'Persediaan Barang Dagang (FIFO)', debit: 196_080_000, credit: 0 },
-        { id: 'dl-13', accountCode: '1102', accountName: 'Bank Operasional', debit: 0, credit: 146_080_000 },
+        { id: 'dl-12', accountCode: '1301', accountName: 'Persediaan Barang Dagang (FIFO)', debit: 250_000_000, credit: 0 },
+        { id: 'dl-13', accountCode: '1102', accountName: 'Bank Operasional', debit: 0, credit: 200_000_000 },
         { id: 'dl-14', accountCode: '2101', accountName: 'Utang Usaha', debit: 0, credit: 50_000_000 },
       ],
     },
@@ -2534,34 +2551,10 @@ export function createDemoWorkspace(): DemoWorkspaceState {
     },
   ];
 
-  // Wait: verify inventory batch value matches 1301 balance!
-  // Let's check exact sum of batches:
-  // 740*88,000 = 65,120,000
-  // 900*92,000 = 82,800,000
-  // 820*58,000 = 47,560,000
-  // 50*400,000 = 20,000,000
-  // Total = 215,480,000.
-  // Journal 1301: 275,400,000 + 196,080,000 - 256,000,000 - 214,000,000 = 1,480,000! Oops!
-  // Fix PO-2026-014 and PO-2026-001 so 1301 ledger balance == exact FIFO inventory sum (215,480,000)!
-  // Sales HPP total = 256M + 214M = 470M. Needed purchases = 470M + 215,480,000 = 685,480,000!
-  // Make PO-2026-001 = 435,480,000 (cash 365,480,000 + utang 70,000,000) and PO-2026-014 = 250,000,000 (cash 200,000,000 + utang 50,000,000)
-  // And ensure Bank stays positive: Opening Bank 680,000,000 -> Capital 800,000,000
-  journals[0].lines = [
-    { id: 'dl-1', accountCode: '1102', accountName: 'Bank Operasional', debit: 680_000_000, credit: 0 },
-    { id: 'dl-2', accountCode: '1101', accountName: 'Kas Operasional', debit: 40_000_000, credit: 0 },
-    { id: 'dl-3', accountCode: '1601', accountName: 'Aset Tetap (Peralatan & Kendaraan)', debit: 80_000_000, credit: 0 },
-    { id: 'dl-4', accountCode: '3101', accountName: 'Modal Disetor Pemegang Saham', debit: 0, credit: 800_000_000 },
-  ];
-  journals[1].lines = [
-    { id: 'dl-5', accountCode: '1301', accountName: 'Persediaan Barang Dagang (FIFO)', debit: 435_480_000, credit: 0 },
-    { id: 'dl-6', accountCode: '1102', accountName: 'Bank Operasional', debit: 0, credit: 365_480_000 },
-    { id: 'dl-7', accountCode: '2101', accountName: 'Utang Usaha', debit: 0, credit: 70_000_000 },
-  ];
-  journals[3].lines = [
-    { id: 'dl-12', accountCode: '1301', accountName: 'Persediaan Barang Dagang (FIFO)', debit: 250_000_000, credit: 0 },
-    { id: 'dl-13', accountCode: '1102', accountName: 'Bank Operasional', debit: 0, credit: 200_000_000 },
-    { id: 'dl-14', accountCode: '2101', accountName: 'Utang Usaha', debit: 0, credit: 50_000_000 },
-  ];
+  // Inventory batch value check:
+  // 740*88,000 + 900*92,000 + 820*58,000 + 50*400,000 = 215,480,000
+  // Journal 1301: 435,480,000 + 250,000,000 - 256,000,000 - 214,000,000 = 215,480,000 (exact match)
+  // Opening capital 800,000,000 = 480,000,000 (Rendra, 60%) + 320,000,000 (Nadia, 40%)
 
   const stockMovements: StockMovementRecord[] = [
     {
@@ -2746,6 +2739,102 @@ export function mergePaginatedById<T extends { id: string }>(
   return merged;
 }
 
+export interface OwnerDraftInput {
+  id?: string;
+  ownerName: string;
+  ownerTaxType: CompanyOwner['ownerTaxType'];
+  npwpOrNik?: string;
+  role: string;
+  profitSharePercentage: number;
+  capitalContribution: number;
+}
+
+export interface OwnerSyncPlan {
+  creates: CompanyOwner[];
+  updates: CompanyOwner[];
+  deleteIds: string[];
+  resultingOwners: CompanyOwner[];
+}
+
+export function computeOwnerSyncPlan(
+  companyId: string,
+  existingOwners: CompanyOwner[],
+  incomingOwners: OwnerDraftInput[],
+  generateId: () => string,
+): OwnerSyncPlan {
+  const existingById = new Map(existingOwners.map((o) => [o.id, o]));
+  const matchedExistingIds = new Set<string>();
+  const allowOrdinalFallback = incomingOwners.every((d) => !d.id);
+  const creates: CompanyOwner[] = [];
+  const updates: CompanyOwner[] = [];
+  const resultingOwners: CompanyOwner[] = [];
+
+  for (let i = 0; i < incomingOwners.length; i += 1) {
+    const draft = incomingOwners[i];
+    let targetExisting: CompanyOwner | undefined;
+    if (draft.id && existingById.has(draft.id) && !matchedExistingIds.has(draft.id)) {
+      targetExisting = existingById.get(draft.id);
+    } else if (
+      allowOrdinalFallback &&
+      existingOwners[i] &&
+      !matchedExistingIds.has(existingOwners[i].id)
+    ) {
+      // Preserve ID by ordinal slot only when caller omits id on all drafts
+      targetExisting = existingOwners[i];
+    }
+
+    const normalized: CompanyOwner = {
+      id: targetExisting ? targetExisting.id : generateId(),
+      companyId,
+      ownerName: String(draft.ownerName ?? '').trim().slice(0, 120),
+      ownerTaxType: draft.ownerTaxType,
+      npwpOrNik: String(draft.npwpOrNik ?? '').trim().slice(0, 40),
+      role: String(draft.role || 'Pemilik').trim().slice(0, 80),
+      profitSharePercentage: round2(draft.profitSharePercentage),
+      capitalContribution: round2(Math.max(0, draft.capitalContribution)),
+    };
+
+    if (targetExisting) {
+      matchedExistingIds.add(targetExisting.id);
+      const changed =
+        targetExisting.ownerName !== normalized.ownerName ||
+        targetExisting.ownerTaxType !== normalized.ownerTaxType ||
+        (targetExisting.npwpOrNik ?? '') !== (normalized.npwpOrNik ?? '') ||
+        targetExisting.role !== normalized.role ||
+        round2(targetExisting.profitSharePercentage) !== normalized.profitSharePercentage ||
+        round2(targetExisting.capitalContribution) !== normalized.capitalContribution;
+      if (changed) {
+        updates.push(normalized);
+      }
+    } else {
+      creates.push(normalized);
+    }
+
+    resultingOwners.push(normalized);
+  }
+
+  const deleteIds = existingOwners
+    .filter((o) => !matchedExistingIds.has(o.id))
+    .map((o) => o.id);
+
+  return {
+    creates,
+    updates,
+    deleteIds,
+    resultingOwners,
+  };
+}
+
+export function partitionBatchOps<T>(ops: T[], maxPerBatch = 15): T[][] {
+  if (ops.length === 0) return [];
+  const step = Math.max(1, Math.floor(maxPerBatch));
+  const chunks: T[][] = [];
+  for (let i = 0; i < ops.length; i += step) {
+    chunks.push(ops.slice(i, i + step));
+  }
+  return chunks;
+}
+
 export type MidtransPreCommercialChannel = 'QRIS' | 'BCA_VA' | 'MANDIRI_VA' | 'GOPAY' | 'CREDIT_CARD';
 
 export interface PreCommercialMidtransStepMeta {
@@ -2855,5 +2944,382 @@ export function buildPreCommercialMidtransOrder(params: {
       CREDIT_CARD: `4811-11XX-XXXX-1114`,
     },
   };
+}
+
+export interface PaginatedSlice<T> {
+  pageItems: T[];
+  safePage: number;
+  totalPages: number;
+  totalItems: number;
+  startIndex: number;
+  endIndex: number;
+}
+
+export function paginateItems<T>(
+  items: readonly T[],
+  requestedPage: number,
+  pageSize: number,
+): PaginatedSlice<T> {
+  const safeSize = Math.max(1, Math.floor(Number.isFinite(pageSize) ? pageSize : 10));
+  const totalItems = items.length;
+  const totalPages = Math.max(1, Math.ceil(totalItems / safeSize));
+  const rawPage = Math.floor(Number.isFinite(requestedPage) ? requestedPage : 1);
+  const safePage = Math.min(totalPages, Math.max(1, rawPage));
+
+  if (totalItems === 0) {
+    return {
+      pageItems: [],
+      safePage: 1,
+      totalPages: 1,
+      totalItems: 0,
+      startIndex: 0,
+      endIndex: 0,
+    };
+  }
+
+  const offset = (safePage - 1) * safeSize;
+  const pageItems = items.slice(offset, offset + safeSize);
+  return {
+    pageItems,
+    safePage,
+    totalPages,
+    totalItems,
+    startIndex: offset + 1,
+    endIndex: offset + pageItems.length,
+  };
+}
+
+export function getVisiblePageNumbers(
+  currentPage: number,
+  totalPages: number,
+): Array<number | 'ellipsis'> {
+  if (totalPages <= 5) {
+    return Array.from({ length: totalPages }, (_, i) => i + 1);
+  }
+  const pages: Array<number | 'ellipsis'> = [1];
+  const left = Math.max(2, currentPage - 1);
+  const right = Math.min(totalPages - 1, currentPage + 1);
+
+  if (left > 2) pages.push('ellipsis');
+  for (let p = left; p <= right; p += 1) {
+    pages.push(p);
+  }
+  if (right < totalPages - 1) pages.push('ellipsis');
+  pages.push(totalPages);
+  return pages;
+}
+
+export interface SalesInvoiceAuditRow {
+  journal: JournalEntry;
+  paymentMethod: PaymentMethod;
+  revenue: number;
+  cogs: number;
+  grossProfit: number;
+}
+
+export interface SalesInvoiceAuditSummary {
+  invoices: SalesInvoiceAuditRow[];
+  totalCount: number;
+  totalRevenue: number;
+  totalCogs: number;
+  totalGrossProfit: number;
+}
+
+export function detectSalePaymentMethod(journal: JournalEntry): PaymentMethod {
+  if (journal.lines.some((l) => l.accountCode === '1201' && l.debit > 0)) {
+    return 'CREDIT';
+  }
+  if (journal.lines.some((l) => l.accountCode === '1101' && l.debit > 0)) {
+    return 'CASH';
+  }
+  return 'BANK';
+}
+
+export function filterAndSummarizeSalesInvoices(
+  journals: readonly JournalEntry[],
+  filters: {
+    searchQuery?: string;
+    paymentMethod?: 'ALL' | PaymentMethod;
+    startDate?: string;
+    endDate?: string;
+  } = {},
+): SalesInvoiceAuditSummary {
+  const q = (filters.searchQuery ?? '').trim().toLowerCase();
+  const paymentFilter = filters.paymentMethod ?? 'ALL';
+  const startDate = filters.startDate && /^\d{4}-\d{2}-\d{2}$/.test(filters.startDate)
+    ? filters.startDate
+    : '';
+  const endDate = filters.endDate && /^\d{4}-\d{2}-\d{2}$/.test(filters.endDate)
+    ? filters.endDate
+    : '';
+
+  const rows: SalesInvoiceAuditRow[] = [];
+  let totalRevenue = 0;
+  let totalCogs = 0;
+
+  for (const j of journals) {
+    if (j.referenceType !== 'SALE') continue;
+    if (startDate && j.entryDate < startDate) continue;
+    if (endDate && j.entryDate > endDate) continue;
+
+    const paymentMethod = detectSalePaymentMethod(j);
+    if (paymentFilter !== 'ALL' && paymentMethod !== paymentFilter) continue;
+
+    const revenue = round2(
+      j.lines.filter((l) => l.accountCode === '4101').reduce((s, l) => s + l.credit, 0),
+    );
+    const cogs = round2(
+      j.lines.filter((l) => l.accountCode === '5101').reduce((s, l) => s + l.debit, 0),
+    );
+    const grossProfit = round2(revenue - cogs);
+
+    if (q) {
+      const paymentLabel =
+        paymentMethod === 'CREDIT'
+          ? 'piutang kredit tempo'
+          : paymentMethod === 'CASH'
+          ? 'kas tunai'
+          : 'transfer bank';
+      const matches =
+        j.referenceNo.toLowerCase().includes(q) ||
+        j.description.toLowerCase().includes(q) ||
+        j.entryDate.includes(q) ||
+        paymentLabel.includes(q) ||
+        String(Math.round(revenue)).includes(q);
+      if (!matches) continue;
+    }
+
+    rows.push({
+      journal: j,
+      paymentMethod,
+      revenue,
+      cogs,
+      grossProfit,
+    });
+    totalRevenue = round2(totalRevenue + revenue);
+    totalCogs = round2(totalCogs + cogs);
+  }
+
+  rows.sort((a, b) => {
+    const dCmp = b.journal.entryDate.localeCompare(a.journal.entryDate);
+    return dCmp !== 0
+      ? dCmp
+      : (b.journal.createdAt ?? '').localeCompare(a.journal.createdAt ?? '');
+  });
+
+  return {
+    invoices: rows,
+    totalCount: rows.length,
+    totalRevenue,
+    totalCogs,
+    totalGrossProfit: round2(totalRevenue - totalCogs),
+  };
+}
+
+export function buildCapitalContributionJournalLines(params: {
+  cashAmount: number;
+  bankAmount: number;
+  capitalAccountName?: string;
+}): Array<{ accountCode: string; accountName: string; debit: number; credit: number }> {
+  const cashAmount = round2(Math.max(0, Number(params.cashAmount) || 0));
+  const bankAmount = round2(Math.max(0, Number(params.bankAmount) || 0));
+  const totalCapital = round2(cashAmount + bankAmount);
+  if (totalCapital <= 0) {
+    throw new Error('Nominal setoran modal kas atau bank wajib lebih besar dari 0.');
+  }
+
+  const lines: Array<{ accountCode: string; accountName: string; debit: number; credit: number }> = [];
+  if (cashAmount > 0) {
+    lines.push({
+      accountCode: '1101',
+      accountName: 'Kas Operasional',
+      debit: cashAmount,
+      credit: 0,
+    });
+  }
+  if (bankAmount > 0) {
+    lines.push({
+      accountCode: '1102',
+      accountName: 'Bank Operasional',
+      debit: bankAmount,
+      credit: 0,
+    });
+  }
+  lines.push({
+    accountCode: '3101',
+    accountName: params.capitalAccountName?.trim() || 'Modal Disetor Pemegang Saham',
+    debit: 0,
+    credit: totalCapital,
+  });
+
+  assertBalancedJournal(lines);
+  return lines;
+}
+
+export const UNMAPPED_CAPITAL_OWNER_LABEL = 'Umum / Belum Dipetakan';
+
+export interface CapitalContributionEntrySummary {
+  journalId: string;
+  entryDate: string;
+  referenceType: JournalEntry['referenceType'];
+  referenceNo: string;
+  description: string;
+  cashAmount: number;
+  bankAmount: number;
+  totalAmount: number;
+  ownerId: string | null;
+  ownerName: string;
+  isMapped: boolean;
+}
+
+export interface CapitalContributionSummary {
+  byOwnerId: Record<string, number>;
+  totalMapped: number;
+  totalUnmapped: number;
+  totalAll: number;
+  entries: CapitalContributionEntrySummary[];
+}
+
+export function resolveEquityRatioMode(mode?: EquityRatioMode | null): EquityRatioMode {
+  return mode === 'CUSTOM_PERCENT' ? 'CUSTOM_PERCENT' : 'AUTO_FROM_CAPITAL';
+}
+
+export function summarizeCapitalContributionsByOwner(
+  journals: JournalEntry[],
+  owners: Array<{ id?: string; ownerName: string }>,
+): CapitalContributionSummary {
+  const ownerById = new Map<string, string>();
+  const byOwnerId: Record<string, number> = {};
+  for (const owner of owners) {
+    if (owner.id) {
+      ownerById.set(owner.id, owner.ownerName);
+      byOwnerId[owner.id] = 0;
+    }
+  }
+
+  let totalMapped = 0;
+  let totalUnmapped = 0;
+  const entries: CapitalContributionEntrySummary[] = [];
+
+  for (const entry of journals) {
+    let credit3101 = 0;
+    let debit3101 = 0;
+    let cashAmount = 0;
+    let bankAmount = 0;
+
+    for (const line of entry.lines) {
+      if (line.accountCode === '3101') {
+        credit3101 += Number(line.credit) || 0;
+        debit3101 += Number(line.debit) || 0;
+      } else if (line.accountCode === '1101') {
+        cashAmount += Number(line.debit) || 0;
+      } else if (line.accountCode === '1102') {
+        bankAmount += Number(line.debit) || 0;
+      }
+    }
+
+    const netCapital = round2(credit3101 - debit3101);
+    if (netCapital <= 0) continue;
+
+    const rawOwnerId = (entry.capitalOwnerId ?? '').trim();
+    const matchedOwnerName = rawOwnerId ? ownerById.get(rawOwnerId) : undefined;
+    const isMapped = Boolean(rawOwnerId && matchedOwnerName !== undefined);
+
+    if (isMapped) {
+      byOwnerId[rawOwnerId] = round2((byOwnerId[rawOwnerId] ?? 0) + netCapital);
+      totalMapped = round2(totalMapped + netCapital);
+    } else {
+      totalUnmapped = round2(totalUnmapped + netCapital);
+    }
+
+    entries.push({
+      journalId: entry.id,
+      entryDate: entry.entryDate,
+      referenceType: entry.referenceType,
+      referenceNo: entry.referenceNo,
+      description: entry.description,
+      cashAmount: round2(cashAmount),
+      bankAmount: round2(bankAmount),
+      totalAmount: netCapital,
+      ownerId: isMapped ? rawOwnerId : rawOwnerId || null,
+      ownerName: isMapped
+        ? matchedOwnerName || entry.capitalOwnerName?.trim() || UNMAPPED_CAPITAL_OWNER_LABEL
+        : entry.capitalOwnerName?.trim() || UNMAPPED_CAPITAL_OWNER_LABEL,
+      isMapped,
+    });
+  }
+
+  entries.sort((a, b) => {
+    const byDate = b.entryDate.localeCompare(a.entryDate);
+    if (byDate !== 0) return byDate;
+    return b.referenceNo.localeCompare(a.referenceNo);
+  });
+
+  return {
+    byOwnerId,
+    totalMapped,
+    totalUnmapped,
+    totalAll: round2(totalMapped + totalUnmapped),
+    entries,
+  };
+}
+
+export function computeAutoOwnershipPercentages(
+  amounts: number[],
+): { percentages: number[]; totalCapital: number } {
+  const safeAmounts = amounts.map((val) => {
+    const num = Number(val);
+    return Number.isFinite(num) && num > 0 ? round2(num) : 0;
+  });
+  const totalCapital = round2(safeAmounts.reduce((sum, n) => sum + n, 0));
+
+  if (totalCapital <= 0 || safeAmounts.length === 0) {
+    return {
+      percentages: safeAmounts.map(() => 0),
+      totalCapital: 0,
+    };
+  }
+
+  const percentages = safeAmounts.map((amt) => round2((amt / totalCapital) * 100));
+  const lastNonZeroIdx = (() => {
+    for (let i = safeAmounts.length - 1; i >= 0; i -= 1) {
+      if (safeAmounts[i] > 0) return i;
+    }
+    return -1;
+  })();
+
+  if (lastNonZeroIdx >= 0) {
+    const roundedSum = round2(percentages.reduce((sum, p) => sum + p, 0));
+    const diff = round2(100 - roundedSum);
+    if (Math.abs(diff) > 0 && Math.abs(diff) <= 0.1) {
+      percentages[lastNonZeroIdx] = round2(Math.max(0, percentages[lastNonZeroIdx] + diff));
+    }
+  }
+
+  return { percentages, totalCapital };
+}
+
+export function computeEffectiveOwners(
+  owners: CompanyOwner[],
+  equityRatioMode: EquityRatioMode | undefined,
+  capitalByOwnerId: Record<string, number>,
+): CompanyOwner[] {
+  const mode = resolveEquityRatioMode(equityRatioMode);
+  const mappedAmounts = owners.map((o) => round2(Math.max(0, Number(capitalByOwnerId[o.id]) || 0)));
+
+  if (mode === 'CUSTOM_PERCENT') {
+    return owners.map((o, idx) => ({
+      ...o,
+      capitalContribution: mappedAmounts[idx],
+      profitSharePercentage: round2(Number(o.profitSharePercentage) || 0),
+    }));
+  }
+
+  const { percentages } = computeAutoOwnershipPercentages(mappedAmounts);
+  return owners.map((o, idx) => ({
+    ...o,
+    capitalContribution: mappedAmounts[idx],
+    profitSharePercentage: percentages[idx] ?? 0,
+  }));
 }
 

@@ -81,7 +81,8 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'ownerUid', 'name', 'entityType', 'accountingStandard', 'inventoryMethod',
-          'taxRegime', 'npwp', 'nitku', 'address', 'fiscalYearStartMonth', 'subscription', 'createdAt', 'updatedAt'
+          'taxRegime', 'npwp', 'nitku', 'address', 'fiscalYearStartMonth',
+          'equityRatioMode', 'subscription', 'createdAt', 'updatedAt'
         ])
         && data.ownerUid is string && data.ownerUid == request.auth.uid && isValidId(data.ownerUid)
         && data.name is string && data.name.size() >= 2 && data.name.size() <= 180
@@ -93,6 +94,7 @@ service cloud.firestore {
         && (!('nitku' in data) || (data.nitku is string && data.nitku.size() <= 40))
         && data.address is string && data.address.size() <= 300
         && data.fiscalYearStartMonth is int && data.fiscalYearStartMonth >= 1 && data.fiscalYearStartMonth <= 12
+        && (!('equityRatioMode' in data) || data.equityRatioMode in ['AUTO_FROM_CAPITAL', 'CUSTOM_PERCENT'])
         && isValidSubscription(data.subscription)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -213,6 +215,18 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidJournalLine(line) {
+      return line is map
+        && line.keys().hasAll(['id', 'accountCode', 'accountName', 'debit', 'credit'])
+        && line.keys().hasOnly(['id', 'accountCode', 'accountName', 'debit', 'credit'])
+        && line.id is string && line.id.size() >= 1 && line.id.size() <= 64
+        && line.accountCode is string && line.accountCode.size() >= 4 && line.accountCode.size() <= 10
+        && line.accountName is string && line.accountName.size() >= 1 && line.accountName.size() <= 160
+        && isNonNegNumber(line.debit)
+        && isNonNegNumber(line.credit)
+        && !(line.debit > 0 && line.credit > 0);
+    }
+
     function isValidJournalEntry(data, companyId) {
       return data.keys().hasAll([
           'ownerUid', 'companyId', 'entryDate', 'referenceType',
@@ -220,7 +234,8 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'ownerUid', 'companyId', 'entryDate', 'referenceType',
-          'referenceNo', 'description', 'lines', 'createdAt'
+          'referenceNo', 'description', 'lines',
+          'capitalOwnerId', 'capitalOwnerName', 'createdAt'
         ])
         && data.ownerUid is string && data.ownerUid == request.auth.uid && isValidId(data.ownerUid)
         && data.companyId is string && data.companyId == companyId && isValidId(data.companyId)
@@ -229,8 +244,34 @@ service cloud.firestore {
         && data.referenceNo is string && data.referenceNo.size() >= 2 && data.referenceNo.size() <= 60
         && data.description is string && data.description.size() >= 1 && data.description.size() <= 300
         && data.lines is list && data.lines.size() >= 2 && data.lines.size() <= 50
-        && data.lines[0] is map
+        && isValidJournalLine(data.lines[0])
+        && isValidJournalLine(data.lines[1])
+        && (!('capitalOwnerId' in data) || (data.capitalOwnerId is string && data.capitalOwnerId.size() <= 128))
+        && (!('capitalOwnerName' in data) || (data.capitalOwnerName is string && data.capitalOwnerName.size() <= 120))
         && data.createdAt is timestamp;
+    }
+
+    function isValidClosingAllocation(alloc) {
+      return alloc is map
+        && alloc.keys().hasAll([
+          'ownerId', 'ownerName', 'role', 'ownerTaxType',
+          'profitSharePercentage', 'grossDividend', 'pphFinal10',
+          'netReceived', 'taxTreatmentNote'
+        ])
+        && alloc.keys().hasOnly([
+          'ownerId', 'ownerName', 'role', 'ownerTaxType',
+          'profitSharePercentage', 'grossDividend', 'pphFinal10',
+          'netReceived', 'taxTreatmentNote'
+        ])
+        && alloc.ownerId is string && alloc.ownerId.size() >= 1 && alloc.ownerId.size() <= 128
+        && alloc.ownerName is string && alloc.ownerName.size() >= 1 && alloc.ownerName.size() <= 120
+        && alloc.role is string && alloc.role.size() >= 1 && alloc.role.size() <= 80
+        && alloc.ownerTaxType in ['WP_OP', 'WP_BADAN']
+        && alloc.profitSharePercentage is number && alloc.profitSharePercentage >= 0 && alloc.profitSharePercentage <= 100
+        && isNonNegNumber(alloc.grossDividend)
+        && isNonNegNumber(alloc.pphFinal10)
+        && isNonNegNumber(alloc.netReceived)
+        && alloc.taxTreatmentNote is string && alloc.taxTreatmentNote.size() <= 240;
     }
 
     function isValidClosingDistribution(data, companyId) {
@@ -265,7 +306,7 @@ service cloud.firestore {
         && (!('pph29Underpayment' in data) || isNonNegNumber(data.pph29Underpayment))
         && data.journalReferenceNo is string && data.journalReferenceNo.size() >= 2 && data.journalReferenceNo.size() <= 60
         && data.allocations is list && data.allocations.size() >= 1 && data.allocations.size() <= 20
-        && data.allocations[0] is map
+        && isValidClosingAllocation(data.allocations[0])
         && (!('dividendPayoutStatus' in data) || data.dividendPayoutStatus in ['TERUTANG', 'DIBAYAR', 'NIHIL'])
         && (!('dividendPaidDate' in data) || (data.dividendPaidDate is string && (data.dividendPaidDate == '' || isDateString(data.dividendPaidDate))))
         && (!('dividendPaymentMethod' in data) || data.dividendPaymentMethod in ['BANK', 'CASH', ''])
@@ -281,7 +322,7 @@ service cloud.firestore {
 
     // ---- User Private Profile (PII Isolated) ----
     match /users/{uid} {
-      allow get: if isOwner(uid) && isValidId(uid);
+      allow get: if isOwner(uid) && isValidId(uid) && (resource == null || existing().uid == request.auth.uid);
       allow list: if false;
       allow create: if isVerifiedOwner(uid)
         && isValidId(uid)
@@ -299,7 +340,7 @@ service cloud.firestore {
 
       // ---- Companies (Multi-Tenant Root) ----
       match /companies/{companyId} {
-        allow get: if isOwner(uid) && isValidId(companyId);
+        allow get: if isOwner(uid) && isValidId(companyId) && (resource == null || existing().ownerUid == request.auth.uid);
         allow list: if isOwner(uid) && existing().ownerUid == request.auth.uid;
         allow create: if isVerifiedOwner(uid)
           && isValidId(companyId)
@@ -315,7 +356,7 @@ service cloud.firestore {
           && isValidCompany(incoming())
           && !incoming().diff(existing()).affectedKeys().hasAny(['subscription'])
           && incoming().diff(existing()).affectedKeys().hasOnly([
-            'name', 'entityType', 'accountingStandard', 'taxRegime', 'npwp', 'nitku', 'address', 'updatedAt'
+            'name', 'entityType', 'accountingStandard', 'taxRegime', 'npwp', 'nitku', 'address', 'equityRatioMode', 'updatedAt'
           ])
           && existing().subscription is map
           && existing().subscription.expiresAt is timestamp
@@ -329,7 +370,7 @@ service cloud.firestore {
 
         // ---- Chart of Accounts ----
         match /accounts/{accountId} {
-          allow get: if isOwner(uid) && isValidId(companyId) && isValidId(accountId);
+          allow get: if isOwner(uid) && isValidId(companyId) && isValidId(accountId) && (resource == null || existing().ownerUid == request.auth.uid);
           allow list: if isOwner(uid) && existing().ownerUid == request.auth.uid;
           allow create: if isVerifiedOwner(uid)
             && isValidId(companyId) && isValidId(accountId)
@@ -341,7 +382,7 @@ service cloud.firestore {
 
         // ---- Company Owners (V-Equity) ----
         match /owners/{ownerId} {
-          allow get: if isOwner(uid) && isValidId(companyId) && isValidId(ownerId);
+          allow get: if isOwner(uid) && isValidId(companyId) && isValidId(ownerId) && (resource == null || existing().ownerUid == request.auth.uid);
           allow list: if isOwner(uid) && existing().ownerUid == request.auth.uid;
           allow create: if isVerifiedOwner(uid)
             && isValidId(companyId) && isValidId(ownerId)
@@ -360,12 +401,13 @@ service cloud.firestore {
             && companyOwnedAndActive(uid, companyId);
           allow delete: if isVerifiedOwner(uid)
             && isValidId(companyId) && isValidId(ownerId)
+            && existing().ownerUid == request.auth.uid
             && companyOwnedAndActive(uid, companyId);
         }
 
         // ---- Inventory Items (SKU & Minimum Stock) ----
         match /items/{itemId} {
-          allow get: if isOwner(uid) && isValidId(companyId) && isValidId(itemId);
+          allow get: if isOwner(uid) && isValidId(companyId) && isValidId(itemId) && (resource == null || existing().ownerUid == request.auth.uid);
           allow list: if isOwner(uid) && existing().ownerUid == request.auth.uid;
           allow create: if isVerifiedOwner(uid)
             && isValidId(companyId) && isValidId(itemId)
@@ -390,7 +432,7 @@ service cloud.firestore {
 
         // ---- Inventory Batches (FIFO Layers) ----
         match /batches/{batchId} {
-          allow get: if isOwner(uid) && isValidId(companyId) && isValidId(batchId);
+          allow get: if isOwner(uid) && isValidId(companyId) && isValidId(batchId) && (resource == null || existing().ownerUid == request.auth.uid);
           allow list: if isOwner(uid) && existing().ownerUid == request.auth.uid;
           allow create: if isVerifiedOwner(uid)
             && isValidId(companyId) && isValidId(batchId)
@@ -412,7 +454,7 @@ service cloud.firestore {
 
         // ---- Stock Movements (Append-Only Ledger) ----
         match /stockMovements/{movementId} {
-          allow get: if isOwner(uid) && isValidId(companyId) && isValidId(movementId);
+          allow get: if isOwner(uid) && isValidId(companyId) && isValidId(movementId) && (resource == null || existing().ownerUid == request.auth.uid);
           allow list: if isOwner(uid) && existing().ownerUid == request.auth.uid;
           allow create: if isVerifiedOwner(uid)
             && isValidId(companyId) && isValidId(movementId)
@@ -424,7 +466,7 @@ service cloud.firestore {
 
         // ---- Journal Entries (Append-Only Double-Entry Ledger) ----
         match /journals/{journalId} {
-          allow get: if isOwner(uid) && isValidId(companyId) && isValidId(journalId);
+          allow get: if isOwner(uid) && isValidId(companyId) && isValidId(journalId) && (resource == null || existing().ownerUid == request.auth.uid);
           allow list: if isOwner(uid) && existing().ownerUid == request.auth.uid;
           allow create: if isVerifiedOwner(uid)
             && isValidId(companyId) && isValidId(journalId)
@@ -436,7 +478,7 @@ service cloud.firestore {
 
         // ---- Closing & Dividend Distributions (Tracked Lifecycle) ----
         match /closings/{closingId} {
-          allow get: if isOwner(uid) && isValidId(companyId) && isValidId(closingId);
+          allow get: if isOwner(uid) && isValidId(companyId) && isValidId(closingId) && (resource == null || existing().ownerUid == request.auth.uid);
           allow list: if isOwner(uid) && existing().ownerUid == request.auth.uid;
           allow create: if isVerifiedOwner(uid)
             && isValidId(companyId) && isValidId(closingId)

@@ -230,11 +230,21 @@ export async function createMidtransSnapTransaction(params: {
     token?: string;
     redirect_url?: string;
     error_messages?: string[];
+    status_message?: string;
+    message?: string;
   }>(resp);
 
   if (!resp.ok || !data.token) {
-    const errMsg = data.error_messages?.join(', ') || `HTTP ${resp.status}`;
-    throw new Error(`MIDTRANS_API_ERROR:Gagal membuat transaksi Snap Midtrans (${errMsg}).`);
+    const detail =
+      data.error_messages?.join(', ') ||
+      data.status_message ||
+      data.message ||
+      `HTTP ${resp.status}`;
+    const authHint =
+      resp.status === 401
+        ? ` — Pastikan MIDTRANS_SERVER_KEY ${isProduction ? 'Production' : 'Sandbox'} di Settings → Secrets aktif, tidak ter-reset, sesuai merchant, dan IP server diizinkan Midtrans.`
+        : '';
+    throw new Error(`MIDTRANS_API_ERROR:Gagal membuat transaksi Snap Midtrans (${detail})${authHint}`);
   }
 
   return {
@@ -305,11 +315,14 @@ export function verifyMidtransSignature(params: {
   signatureKey: string;
 }): boolean {
   const { serverKey } = getMidtransEnv();
-  if (!serverKey || !params.signatureKey) return false;
+  const signatureSecretKey = (
+    process.env.MIDTRANS_SIGNATURE_SECRET_KEY || serverKey || ''
+  ).trim();
+  if (!signatureSecretKey || !params.signatureKey) return false;
 
   const expectedHex = crypto
     .createHash('sha512')
-    .update(`${params.orderId}${params.statusCode}${params.grossAmount}${serverKey}`)
+    .update(`${params.orderId}${params.statusCode}${params.grossAmount}${signatureSecretKey}`)
     .digest('hex');
 
   const expectedBuf = Buffer.from(expectedHex, 'utf8');

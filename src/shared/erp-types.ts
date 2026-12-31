@@ -24,6 +24,7 @@ export interface CoaTemplateItem {
 
 export type SubscriptionPlan = 'PRO';
 export type SubscriptionStatus = 'TRIAL' | 'ACTIVE' | 'EXPIRED';
+export type EquityRatioMode = 'AUTO_FROM_CAPITAL' | 'CUSTOM_PERCENT';
 
 export interface CompanySubscription {
   plan: SubscriptionPlan;
@@ -43,6 +44,7 @@ export interface CompanyProfile {
   nitku?: string;
   address: string;
   fiscalYearStartMonth: number;
+  equityRatioMode?: EquityRatioMode;
   subscription?: CompanySubscription;
   createdAt?: string;
 }
@@ -106,6 +108,8 @@ export interface JournalEntry {
   referenceNo: string;
   description: string;
   lines: JournalLine[];
+  capitalOwnerId?: string;
+  capitalOwnerName?: string;
   createdAt?: string;
 }
 

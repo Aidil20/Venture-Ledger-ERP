@@ -1,10 +1,13 @@
 import {
   Timestamp,
   type DocumentData,
+  type Query,
+  type QueryConstraint,
   type QueryDocumentSnapshot,
   type WriteBatch,
   collection,
   doc,
+  documentId,
   getDoc,
   getDocs,
   limit,
@@ -22,7 +25,9 @@ import { db } from './firebase';
 import { OperationType, handleFirestoreError } from './firestore-errors';
 import { buildTrialExpiryDate } from '../shared/subscription';
 import {
+  type OwnerDraftInput,
   assertBalancedJournal,
+  buildCapitalContributionJournalLines,
   buildClosingDividendPayoutJournalLines,
   buildClosingTaxSettlementJournalLines,
   buildCoaTemplate,
@@ -31,9 +36,12 @@ import {
   buildStockInJournalLines,
   buildStockOutJournalLines,
   computeFifoConsumption,
+  computeOwnerSyncPlan,
   computeVEquityDistribution,
   getSettlementAccount,
   normalizeClosingRecord,
+  partitionBatchOps,
+  resolveEquityRatioMode,
   round2,
 } from '../shared/erp-engine';
 import type {
@@ -45,6 +53,7 @@ import type {
   CompanyProfile,
   CompanySubscription,
   EntityType,
+  EquityRatioMode,
   InventoryBatch,
   InventoryItem,
   JournalEntry,
@@ -101,29 +110,89 @@ function companyBasePath(uid: string, companyId: string): string {
 // companyOwnedAndActive performs only 1 getAfter() lookup per child document, so 15 ops/batch stays safely under 20.
 const MAX_SUBCOLLECTION_OPS_PER_BATCH = 15;
 
-export const JOURNALS_PAGE_SIZE = 150;
-export const MOVEMENTS_PAGE_SIZE = 100;
+export const ACCOUNTS_PAGE_SIZE = 100;
+export const OWNERS_PAGE_SIZE = 30;
+export const ITEMS_PAGE_SIZE = 100;
+export const BATCHES_PAGE_SIZE = 100;
+export const JOURNALS_PAGE_SIZE = 20;
+export const MOVEMENTS_PAGE_SIZE = 20;
+export const CLOSINGS_PAGE_SIZE = 20;
 export type FirestoreCursor = QueryDocumentSnapshot<DocumentData> | null;
+
+function sliceCursorPage(
+  docs: QueryDocumentSnapshot<DocumentData>[],
+  pageSize: number,
+): {
+  pageDocs: QueryDocumentSnapshot<DocumentData>[];
+  nextCursor: FirestoreCursor;
+  hasMore: boolean;
+} {
+  const hasMore = docs.length > pageSize;
+  const pageDocs = hasMore ? docs.slice(0, pageSize) : docs;
+  return {
+    pageDocs,
+    nextCursor: pageDocs.length > 0 ? pageDocs[pageDocs.length - 1] : null,
+    hasMore,
+  };
+}
+
+let warnedMissingCompositeIndex = false;
+
+function isMissingIndexError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message.toLowerCase() : String(err ?? '').toLowerCase();
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code ?? '').toLowerCase()
+      : '';
+  return code === 'failed-precondition' || msg.includes('requires an index');
+}
+
+async function getDocsWithTieBreakerFallback(
+  buildQuery: (withDocIdTieBreaker: boolean) => Query<DocumentData>,
+) {
+  try {
+    return await getDocs(buildQuery(true));
+  } catch (err) {
+    if (isMissingIndexError(err)) {
+      if (!warnedMissingCompositeIndex) {
+        warnedMissingCompositeIndex = true;
+        console.warn(
+          'Composite index with __name__ tie-breaker is not yet deployed; falling back to base orderBy query.',
+          err,
+        );
+      }
+      return await getDocs(buildQuery(false));
+    }
+    throw err;
+  }
+}
 
 async function commitSubcollectionChunks(
   ops: Array<(wb: WriteBatch) => void>,
   initialBatch?: WriteBatch,
 ): Promise<void> {
+  if (ops.length === 0) {
+    if (initialBatch) {
+      await initialBatch.commit();
+    }
+    return;
+  }
+
+  const chunks = partitionBatchOps(ops, MAX_SUBCOLLECTION_OPS_PER_BATCH);
   if (initialBatch) {
-    const firstSlice = ops.slice(0, MAX_SUBCOLLECTION_OPS_PER_BATCH);
-    for (const op of firstSlice) op(initialBatch);
+    for (const op of chunks[0]) op(initialBatch);
     await initialBatch.commit();
-    for (let i = MAX_SUBCOLLECTION_OPS_PER_BATCH; i < ops.length; i += MAX_SUBCOLLECTION_OPS_PER_BATCH) {
+    for (let i = 1; i < chunks.length; i += 1) {
       const wb = writeBatch(db);
-      for (const op of ops.slice(i, i + MAX_SUBCOLLECTION_OPS_PER_BATCH)) op(wb);
+      for (const op of chunks[i]) op(wb);
       await wb.commit();
     }
     return;
   }
 
-  for (let i = 0; i < ops.length; i += MAX_SUBCOLLECTION_OPS_PER_BATCH) {
+  for (const chunk of chunks) {
     const wb = writeBatch(db);
-    for (const op of ops.slice(i, i + MAX_SUBCOLLECTION_OPS_PER_BATCH)) op(wb);
+    for (const op of chunk) op(wb);
     await wb.commit();
   }
 }
@@ -176,6 +245,7 @@ export async function fsListCompanies(uid: string): Promise<CompanyProfile[]> {
         nitku: String(data.nitku ?? ''),
         address: String(data.address ?? ''),
         fiscalYearStartMonth: Number(data.fiscalYearStartMonth ?? 1),
+        equityRatioMode: resolveEquityRatioMode(data.equityRatioMode as EquityRatioMode | undefined),
         subscription: parseCompanySubscription(data.subscription),
         createdAt: data.createdAt?.toDate ? data.createdAt.toDate().toISOString() : undefined,
       };
@@ -183,6 +253,73 @@ export async function fsListCompanies(uid: string): Promise<CompanyProfile[]> {
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
+}
+
+function mapAccountDoc(
+  companyId: string,
+  d: QueryDocumentSnapshot<DocumentData>,
+): ChartOfAccount {
+  const r = d.data();
+  return {
+    id: d.id,
+    companyId,
+    code: String(r.code ?? ''),
+    name: String(r.name ?? ''),
+    category: r.category as ChartOfAccount['category'],
+    normalBalance: r.normalBalance as ChartOfAccount['normalBalance'],
+    fiscalRuleCode: String(r.fiscalRuleCode ?? 'NON_TAX_BS'),
+  };
+}
+
+function mapOwnerDoc(
+  companyId: string,
+  d: QueryDocumentSnapshot<DocumentData>,
+): CompanyOwner {
+  const r = d.data();
+  return {
+    id: d.id,
+    companyId,
+    ownerName: String(r.ownerName ?? ''),
+    ownerTaxType: r.ownerTaxType as OwnerTaxType,
+    npwpOrNik: String(r.npwpOrNik ?? ''),
+    role: String(r.role ?? ''),
+    profitSharePercentage: Number(r.profitSharePercentage ?? 0),
+    capitalContribution: Number(r.capitalContribution ?? 0),
+  };
+}
+
+function mapItemDoc(
+  companyId: string,
+  d: QueryDocumentSnapshot<DocumentData>,
+): InventoryItem {
+  const r = d.data();
+  return {
+    id: d.id,
+    companyId,
+    sku: String(r.sku ?? ''),
+    name: String(r.name ?? ''),
+    unit: String(r.unit ?? 'Pcs'),
+    defaultSellingPrice: Number(r.defaultSellingPrice ?? 0),
+    reorderPoint: Number(r.reorderPoint ?? 0),
+  };
+}
+
+function mapBatchDoc(
+  companyId: string,
+  d: QueryDocumentSnapshot<DocumentData>,
+): InventoryBatch {
+  const r = d.data();
+  return {
+    id: d.id,
+    companyId,
+    itemId: String(r.itemId ?? ''),
+    batchCode: String(r.batchCode ?? ''),
+    receivedDate: String(r.receivedDate ?? ''),
+    qtyReceived: Number(r.qtyReceived ?? 0),
+    qtyRemaining: Number(r.qtyRemaining ?? 0),
+    unitCost: Number(r.unitCost ?? 0),
+    referenceNo: String(r.referenceNo ?? ''),
+  };
 }
 
 function mapStockMovementDoc(
@@ -224,8 +361,55 @@ function mapJournalDoc(
     referenceNo: String(r.referenceNo ?? ''),
     description: String(r.description ?? ''),
     lines: Array.isArray(r.lines) ? (r.lines as JournalLine[]) : [],
+    capitalOwnerId: typeof r.capitalOwnerId === 'string' && r.capitalOwnerId.trim() ? r.capitalOwnerId.trim() : undefined,
+    capitalOwnerName: typeof r.capitalOwnerName === 'string' && r.capitalOwnerName.trim() ? r.capitalOwnerName.trim() : undefined,
     createdAt: r.createdAt?.toDate ? r.createdAt.toDate().toISOString() : undefined,
   };
+}
+
+function mapClosingDoc(
+  companyId: string,
+  d: QueryDocumentSnapshot<DocumentData>,
+): ClosingHistoryRecord {
+  const r = d.data();
+  const baseRecord: ClosingHistoryRecord = {
+    id: d.id,
+    companyId,
+    fiscalYear: Number(r.fiscalYear ?? 2026),
+    closingDate: String(r.closingDate ?? ''),
+    netProfitAfterTax: Number(r.netProfitAfterTax ?? 0),
+    retainedEarningsPct: Number(r.retainedEarningsPct ?? 0),
+    retainedEarningsAmount: Number(r.retainedEarningsAmount ?? 0),
+    distributableProfit: Number(r.distributableProfit ?? 0),
+    reinvestDividendInId: Boolean(r.reinvestDividendInId),
+    totalPphWithheld: Number(r.totalPphWithheld ?? 0),
+    totalNetDistributed:
+      typeof r.totalNetDistributed === 'number' ? Number(r.totalNetDistributed) : undefined,
+    corporateTaxPayable:
+      typeof r.corporateTaxPayable === 'number' ? Number(r.corporateTaxPayable) : undefined,
+    pph29Underpayment:
+      typeof r.pph29Underpayment === 'number' ? Number(r.pph29Underpayment) : undefined,
+    journalReferenceNo: String(r.journalReferenceNo ?? ''),
+    allocations: Array.isArray(r.allocations) ? r.allocations : [],
+    dividendPayoutStatus: r.dividendPayoutStatus as ClosingHistoryRecord['dividendPayoutStatus'],
+    dividendPaidDate: r.dividendPaidDate ? String(r.dividendPaidDate) : '',
+    dividendPaymentMethod: r.dividendPaymentMethod
+      ? (String(r.dividendPaymentMethod) as ClosingSettlementMethod)
+      : '',
+    dividendSettlementRefNo: r.dividendSettlementRefNo
+      ? String(r.dividendSettlementRefNo)
+      : '',
+    taxPaymentStatus: r.taxPaymentStatus as ClosingHistoryRecord['taxPaymentStatus'],
+    taxPaidDate: r.taxPaidDate ? String(r.taxPaidDate) : '',
+    taxPaymentMethod: r.taxPaymentMethod
+      ? (String(r.taxPaymentMethod) as ClosingSettlementMethod)
+      : '',
+    taxNtpn: r.taxNtpn ? String(r.taxNtpn) : '',
+    taxSettlementRefNo: r.taxSettlementRefNo ? String(r.taxSettlementRefNo) : '',
+    createdAt: r.createdAt?.toDate ? r.createdAt.toDate().toISOString() : undefined,
+    updatedAt: r.updatedAt?.toDate ? r.updatedAt.toDate().toISOString() : undefined,
+  };
+  return normalizeClosingRecord(baseRecord);
 }
 
 export async function fsLoadCompanyWorkspace(
@@ -239,61 +423,47 @@ export async function fsLoadCompanyWorkspace(
       ? Promise.resolve(null)
       : getDoc(doc(db, base));
 
-    const [coSnap, accSnap, ownSnap, itemSnap, batchSnap, movSnap, jrnSnap, clsSnap] =
-      await Promise.all([
-        companyPromise,
-        getDocs(
-          query(
-            collection(db, `${base}/accounts`),
-            where('ownerUid', '==', uid),
-            orderBy('code', 'asc'),
-            limit(100),
-          ),
-        ),
-        getDocs(query(collection(db, `${base}/owners`), where('ownerUid', '==', uid), limit(30))),
-        getDocs(
-          query(
-            collection(db, `${base}/items`),
-            where('ownerUid', '==', uid),
-            orderBy('sku', 'asc'),
-            limit(200),
-          ),
-        ),
-        getDocs(
-          query(
-            collection(db, `${base}/batches`),
-            where('ownerUid', '==', uid),
-            where('qtyRemaining', '>', 0),
-            orderBy('qtyRemaining', 'asc'),
-            orderBy('receivedDate', 'asc'),
-            limit(250),
-          ),
-        ),
-        getDocs(
-          query(
-            collection(db, `${base}/stockMovements`),
-            where('ownerUid', '==', uid),
-            orderBy('movementDate', 'desc'),
-            limit(MOVEMENTS_PAGE_SIZE),
-          ),
-        ),
-        getDocs(
-          query(
-            collection(db, `${base}/journals`),
-            where('ownerUid', '==', uid),
-            orderBy('entryDate', 'desc'),
-            limit(JOURNALS_PAGE_SIZE),
-          ),
-        ),
-        getDocs(
-          query(
-            collection(db, `${base}/closings`),
-            where('ownerUid', '==', uid),
-            orderBy('fiscalYear', 'desc'),
-            limit(50),
-          ),
-        ),
-      ]);
+    const [coSnap, accSnap, itemSnap, batchSnap, jrnSnap] = await Promise.all([
+      companyPromise,
+      getDocsWithTieBreakerFallback((withDocId) => {
+        const constraints: QueryConstraint[] = [
+          where('ownerUid', '==', uid),
+          orderBy('code', 'asc'),
+        ];
+        if (withDocId) constraints.push(orderBy(documentId(), 'asc'));
+        constraints.push(limit(ACCOUNTS_PAGE_SIZE));
+        return query(collection(db, `${base}/accounts`), ...constraints);
+      }),
+      getDocsWithTieBreakerFallback((withDocId) => {
+        const constraints: QueryConstraint[] = [
+          where('ownerUid', '==', uid),
+          orderBy('sku', 'asc'),
+        ];
+        if (withDocId) constraints.push(orderBy(documentId(), 'asc'));
+        constraints.push(limit(ITEMS_PAGE_SIZE + 1));
+        return query(collection(db, `${base}/items`), ...constraints);
+      }),
+      getDocsWithTieBreakerFallback((withDocId) => {
+        const constraints: QueryConstraint[] = [
+          where('ownerUid', '==', uid),
+          where('qtyRemaining', '>', 0),
+          orderBy('qtyRemaining', 'asc'),
+          orderBy('receivedDate', 'asc'),
+        ];
+        if (withDocId) constraints.push(orderBy(documentId(), 'asc'));
+        constraints.push(limit(BATCHES_PAGE_SIZE + 1));
+        return query(collection(db, `${base}/batches`), ...constraints);
+      }),
+      getDocsWithTieBreakerFallback((withDocId) => {
+        const constraints: QueryConstraint[] = [
+          where('ownerUid', '==', uid),
+          orderBy('entryDate', 'desc'),
+        ];
+        if (withDocId) constraints.push(orderBy(documentId(), 'desc'));
+        constraints.push(limit(JOURNALS_PAGE_SIZE + 1));
+        return query(collection(db, `${base}/journals`), ...constraints);
+      }),
+    ]);
 
     let company: CompanyProfile;
     if (options?.existingCompany) {
@@ -319,153 +489,128 @@ export async function fsLoadCompanyWorkspace(
       };
     }
 
+    const itemsPage = sliceCursorPage(itemSnap.docs, ITEMS_PAGE_SIZE);
+    const batchesPage = sliceCursorPage(batchSnap.docs, BATCHES_PAGE_SIZE);
+    const journalsPage = sliceCursorPage(jrnSnap.docs, JOURNALS_PAGE_SIZE);
+
     const accounts: ChartOfAccount[] = accSnap.docs
-      .map((d) => {
-        const r = d.data();
-        return {
-          id: d.id,
-          companyId,
-          code: String(r.code ?? ''),
-          name: String(r.name ?? ''),
-          category: r.category as ChartOfAccount['category'],
-          normalBalance: r.normalBalance as ChartOfAccount['normalBalance'],
-          fiscalRuleCode: String(r.fiscalRuleCode ?? 'NON_TAX_BS'),
-        };
-      })
+      .map((d) => mapAccountDoc(companyId, d))
       .sort((a, b) => a.code.localeCompare(b.code));
 
-    const owners: CompanyOwner[] = ownSnap.docs.map((d) => {
-      const r = d.data();
-      return {
-        id: d.id,
-        companyId,
-        ownerName: String(r.ownerName ?? ''),
-        ownerTaxType: r.ownerTaxType as OwnerTaxType,
-        npwpOrNik: String(r.npwpOrNik ?? ''),
-        role: String(r.role ?? ''),
-        profitSharePercentage: Number(r.profitSharePercentage ?? 0),
-        capitalContribution: Number(r.capitalContribution ?? 0),
-      };
-    });
-
-    const items: InventoryItem[] = itemSnap.docs
-      .map((d) => {
-        const r = d.data();
-        return {
-          id: d.id,
-          companyId,
-          sku: String(r.sku ?? ''),
-          name: String(r.name ?? ''),
-          unit: String(r.unit ?? 'Pcs'),
-          defaultSellingPrice: Number(r.defaultSellingPrice ?? 0),
-          reorderPoint: Number(r.reorderPoint ?? 0),
-        };
-      })
+    const items: InventoryItem[] = itemsPage.pageDocs
+      .map((d) => mapItemDoc(companyId, d))
       .sort((a, b) => a.sku.localeCompare(b.sku));
 
-    const batches: InventoryBatch[] = batchSnap.docs
-      .map((d) => {
-        const r = d.data();
-        return {
-          id: d.id,
-          companyId,
-          itemId: String(r.itemId ?? ''),
-          batchCode: String(r.batchCode ?? ''),
-          receivedDate: String(r.receivedDate ?? ''),
-          qtyReceived: Number(r.qtyReceived ?? 0),
-          qtyRemaining: Number(r.qtyRemaining ?? 0),
-          unitCost: Number(r.unitCost ?? 0),
-          referenceNo: String(r.referenceNo ?? ''),
-        };
-      })
+    const batches: InventoryBatch[] = batchesPage.pageDocs
+      .map((d) => mapBatchDoc(companyId, d))
       .sort((a, b) => {
         const cmp = a.receivedDate.localeCompare(b.receivedDate);
         return cmp !== 0 ? cmp : a.batchCode.localeCompare(b.batchCode);
       });
 
-    const stockMovements: StockMovementRecord[] = movSnap.docs
-      .map((d) => mapStockMovementDoc(companyId, d))
-      .sort((a, b) => {
-        const dCmp = b.movementDate.localeCompare(a.movementDate);
-        return dCmp !== 0 ? dCmp : (b.createdAt ?? '').localeCompare(a.createdAt ?? '');
-      });
-
-    const journals: JournalEntry[] = jrnSnap.docs
+    const journals: JournalEntry[] = journalsPage.pageDocs
       .map((d) => mapJournalDoc(companyId, d))
       .sort((a, b) => {
         const dCmp = b.entryDate.localeCompare(a.entryDate);
         return dCmp !== 0 ? dCmp : (b.createdAt ?? '').localeCompare(a.createdAt ?? '');
       });
 
-    const closingHistory: ClosingHistoryRecord[] = clsSnap.docs
-      .map((d) => {
-        const r = d.data();
-        const baseRecord: ClosingHistoryRecord = {
-          id: d.id,
-          companyId,
-          fiscalYear: Number(r.fiscalYear ?? 2026),
-          closingDate: String(r.closingDate ?? ''),
-          netProfitAfterTax: Number(r.netProfitAfterTax ?? 0),
-          retainedEarningsPct: Number(r.retainedEarningsPct ?? 0),
-          retainedEarningsAmount: Number(r.retainedEarningsAmount ?? 0),
-          distributableProfit: Number(r.distributableProfit ?? 0),
-          reinvestDividendInId: Boolean(r.reinvestDividendInId),
-          totalPphWithheld: Number(r.totalPphWithheld ?? 0),
-          totalNetDistributed:
-            typeof r.totalNetDistributed === 'number' ? Number(r.totalNetDistributed) : undefined,
-          corporateTaxPayable:
-            typeof r.corporateTaxPayable === 'number' ? Number(r.corporateTaxPayable) : undefined,
-          pph29Underpayment:
-            typeof r.pph29Underpayment === 'number' ? Number(r.pph29Underpayment) : undefined,
-          journalReferenceNo: String(r.journalReferenceNo ?? ''),
-          allocations: Array.isArray(r.allocations) ? r.allocations : [],
-          dividendPayoutStatus: r.dividendPayoutStatus as ClosingHistoryRecord['dividendPayoutStatus'],
-          dividendPaidDate: r.dividendPaidDate ? String(r.dividendPaidDate) : '',
-          dividendPaymentMethod: r.dividendPaymentMethod
-            ? (String(r.dividendPaymentMethod) as ClosingSettlementMethod)
-            : '',
-          dividendSettlementRefNo: r.dividendSettlementRefNo
-            ? String(r.dividendSettlementRefNo)
-            : '',
-          taxPaymentStatus: r.taxPaymentStatus as ClosingHistoryRecord['taxPaymentStatus'],
-          taxPaidDate: r.taxPaidDate ? String(r.taxPaidDate) : '',
-          taxPaymentMethod: r.taxPaymentMethod
-            ? (String(r.taxPaymentMethod) as ClosingSettlementMethod)
-            : '',
-          taxNtpn: r.taxNtpn ? String(r.taxNtpn) : '',
-          taxSettlementRefNo: r.taxSettlementRefNo ? String(r.taxSettlementRefNo) : '',
-          createdAt: r.createdAt?.toDate ? r.createdAt.toDate().toISOString() : undefined,
-          updatedAt: r.updatedAt?.toDate ? r.updatedAt.toDate().toISOString() : undefined,
-        };
-        return normalizeClosingRecord(baseRecord);
-      })
-      .sort((a, b) => {
-        const yr = b.fiscalYear - a.fiscalYear;
-        if (yr !== 0) return yr;
-        return (b.createdAt ?? '').localeCompare(a.createdAt ?? '');
-      });
-
-    const journalsCursor: FirestoreCursor =
-      jrnSnap.docs.length > 0 ? jrnSnap.docs[jrnSnap.docs.length - 1] : null;
-    const stockMovementsCursor: FirestoreCursor =
-      movSnap.docs.length > 0 ? movSnap.docs[movSnap.docs.length - 1] : null;
-
     return {
       company,
       accounts,
-      owners,
       items,
       batches,
-      stockMovements,
       journals,
-      closingHistory,
-      journalsCursor,
-      hasMoreJournals: jrnSnap.docs.length === JOURNALS_PAGE_SIZE,
-      stockMovementsCursor,
-      hasMoreStockMovements: movSnap.docs.length === MOVEMENTS_PAGE_SIZE,
+      itemsCursor: itemsPage.nextCursor,
+      hasMoreItems: itemsPage.hasMore,
+      batchesCursor: batchesPage.nextCursor,
+      hasMoreBatches: batchesPage.hasMore,
+      journalsCursor: journalsPage.nextCursor,
+      hasMoreJournals: journalsPage.hasMore,
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, base);
+  }
+}
+
+export async function fsLoadOwners(
+  uid: string,
+  companyId: string,
+): Promise<CompanyOwner[]> {
+  const path = `${companyBasePath(uid, companyId)}/owners`;
+  try {
+    const snap = await getDocs(
+      query(collection(db, path), where('ownerUid', '==', uid), limit(OWNERS_PAGE_SIZE)),
+    );
+    return snap.docs.map((d) => mapOwnerDoc(companyId, d));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function fsLoadMoreItems(
+  uid: string,
+  companyId: string,
+  cursor: NonNullable<FirestoreCursor>,
+  pageSize = ITEMS_PAGE_SIZE,
+): Promise<{
+  items: InventoryItem[];
+  nextCursor: FirestoreCursor;
+  hasMore: boolean;
+}> {
+  const path = `${companyBasePath(uid, companyId)}/items`;
+  try {
+    const snap = await getDocsWithTieBreakerFallback((withDocId) => {
+      const constraints: QueryConstraint[] = [
+        where('ownerUid', '==', uid),
+        orderBy('sku', 'asc'),
+      ];
+      if (withDocId) constraints.push(orderBy(documentId(), 'asc'));
+      constraints.push(startAfter(cursor), limit(pageSize + 1));
+      return query(collection(db, path), ...constraints);
+    });
+    const page = sliceCursorPage(snap.docs, pageSize);
+    return {
+      items: page.pageDocs.map((d) => mapItemDoc(companyId, d)),
+      nextCursor: page.nextCursor,
+      hasMore: page.hasMore,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function fsLoadMoreBatches(
+  uid: string,
+  companyId: string,
+  cursor: NonNullable<FirestoreCursor>,
+  pageSize = BATCHES_PAGE_SIZE,
+): Promise<{
+  items: InventoryBatch[];
+  nextCursor: FirestoreCursor;
+  hasMore: boolean;
+}> {
+  const path = `${companyBasePath(uid, companyId)}/batches`;
+  try {
+    const snap = await getDocsWithTieBreakerFallback((withDocId) => {
+      const constraints: QueryConstraint[] = [
+        where('ownerUid', '==', uid),
+        where('qtyRemaining', '>', 0),
+        orderBy('qtyRemaining', 'asc'),
+        orderBy('receivedDate', 'asc'),
+      ];
+      if (withDocId) constraints.push(orderBy(documentId(), 'asc'));
+      constraints.push(startAfter(cursor), limit(pageSize + 1));
+      return query(collection(db, path), ...constraints);
+    });
+    const page = sliceCursorPage(snap.docs, pageSize);
+    return {
+      items: page.pageDocs.map((d) => mapBatchDoc(companyId, d)),
+      nextCursor: page.nextCursor,
+      hasMore: page.hasMore,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
   }
 }
 
@@ -481,19 +626,116 @@ export async function fsLoadMoreJournals(
 }> {
   const path = `${companyBasePath(uid, companyId)}/journals`;
   try {
-    const snap = await getDocs(
-      query(
-        collection(db, path),
+    const snap = await getDocsWithTieBreakerFallback((withDocId) => {
+      const constraints: QueryConstraint[] = [
         where('ownerUid', '==', uid),
         orderBy('entryDate', 'desc'),
-        startAfter(cursor),
-        limit(pageSize),
-      ),
-    );
+      ];
+      if (withDocId) constraints.push(orderBy(documentId(), 'desc'));
+      constraints.push(startAfter(cursor), limit(pageSize + 1));
+      return query(collection(db, path), ...constraints);
+    });
+    const page = sliceCursorPage(snap.docs, pageSize);
     return {
-      items: snap.docs.map((d) => mapJournalDoc(companyId, d)),
-      nextCursor: snap.docs.length > 0 ? snap.docs[snap.docs.length - 1] : null,
-      hasMore: snap.docs.length === pageSize,
+      items: page.pageDocs.map((d) => mapJournalDoc(companyId, d)),
+      nextCursor: page.nextCursor,
+      hasMore: page.hasMore,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function fsQueryJournalsPage(
+  uid: string,
+  companyId: string,
+  options: {
+    referenceType?: JournalEntry['referenceType'] | 'ALL';
+    startDate?: string;
+    endDate?: string;
+    cursor?: FirestoreCursor;
+    pageSize?: number;
+  } = {},
+): Promise<{
+  items: JournalEntry[];
+  nextCursor: FirestoreCursor;
+  hasMore: boolean;
+}> {
+  const path = `${companyBasePath(uid, companyId)}/journals`;
+  const pageSize = Math.max(1, Math.min(50, options.pageSize ?? JOURNALS_PAGE_SIZE));
+  const refType = options.referenceType && options.referenceType !== 'ALL' ? options.referenceType : null;
+  const startDate =
+    options.startDate && /^\d{4}-\d{2}-\d{2}$/.test(options.startDate) ? options.startDate : null;
+  const endDate =
+    options.endDate && /^\d{4}-\d{2}-\d{2}$/.test(options.endDate) ? options.endDate : null;
+  try {
+    const snap = await getDocsWithTieBreakerFallback((withDocId) => {
+      const constraints: QueryConstraint[] = [where('ownerUid', '==', uid)];
+      if (refType) {
+        constraints.push(where('referenceType', '==', refType));
+      }
+      if (startDate) {
+        constraints.push(where('entryDate', '>=', startDate));
+      }
+      if (endDate) {
+        constraints.push(where('entryDate', '<=', endDate));
+      }
+      constraints.push(orderBy('entryDate', 'desc'));
+      if (withDocId) constraints.push(orderBy(documentId(), 'desc'));
+      if (options.cursor) constraints.push(startAfter(options.cursor));
+      constraints.push(limit(pageSize + 1));
+      return query(collection(db, path), ...constraints);
+    });
+    const page = sliceCursorPage(snap.docs, pageSize);
+    const items = page.pageDocs
+      .map((d) => mapJournalDoc(companyId, d))
+      .sort((a, b) => {
+        const dCmp = b.entryDate.localeCompare(a.entryDate);
+        return dCmp !== 0 ? dCmp : (b.createdAt ?? '').localeCompare(a.createdAt ?? '');
+      });
+    return {
+      items,
+      nextCursor: page.nextCursor,
+      hasMore: page.hasMore,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function fsLoadStockMovements(
+  uid: string,
+  companyId: string,
+  cursor: FirestoreCursor = null,
+  pageSize = MOVEMENTS_PAGE_SIZE,
+): Promise<{
+  items: StockMovementRecord[];
+  nextCursor: FirestoreCursor;
+  hasMore: boolean;
+}> {
+  const path = `${companyBasePath(uid, companyId)}/stockMovements`;
+  try {
+    const snap = await getDocsWithTieBreakerFallback((withDocId) => {
+      const constraints: QueryConstraint[] = [
+        where('ownerUid', '==', uid),
+        orderBy('movementDate', 'desc'),
+      ];
+      if (withDocId) constraints.push(orderBy(documentId(), 'desc'));
+      if (cursor) constraints.push(startAfter(cursor));
+      constraints.push(limit(pageSize + 1));
+      return query(collection(db, path), ...constraints);
+    });
+    const page = sliceCursorPage(snap.docs, pageSize);
+    const items = page.pageDocs
+      .map((d) => mapStockMovementDoc(companyId, d))
+      .sort((a, b) => {
+        const dCmp = b.movementDate.localeCompare(a.movementDate);
+        return dCmp !== 0 ? dCmp : (b.createdAt ?? '').localeCompare(a.createdAt ?? '');
+      });
+    return {
+      items,
+      nextCursor: page.nextCursor,
+      hasMore: page.hasMore,
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
@@ -510,21 +752,114 @@ export async function fsLoadMoreStockMovements(
   nextCursor: FirestoreCursor;
   hasMore: boolean;
 }> {
+  return fsLoadStockMovements(uid, companyId, cursor, pageSize);
+}
+
+export async function fsQueryStockMovementsPage(
+  uid: string,
+  companyId: string,
+  options: {
+    itemId?: string;
+    direction?: 'ALL' | StockMovementDirection;
+    startDate?: string;
+    endDate?: string;
+    cursor?: FirestoreCursor;
+    pageSize?: number;
+  } = {},
+): Promise<{
+  items: StockMovementRecord[];
+  nextCursor: FirestoreCursor;
+  hasMore: boolean;
+}> {
   const path = `${companyBasePath(uid, companyId)}/stockMovements`;
+  const pageSize = Math.max(1, Math.min(50, options.pageSize ?? MOVEMENTS_PAGE_SIZE));
+  const itemFilter = options.itemId && options.itemId !== 'ALL' ? options.itemId : null;
+  const dirFilter = options.direction && options.direction !== 'ALL' ? options.direction : null;
+  const startDate = options.startDate && /^\d{4}-\d{2}-\d{2}$/.test(options.startDate) ? options.startDate : null;
+  const endDate = options.endDate && /^\d{4}-\d{2}-\d{2}$/.test(options.endDate) ? options.endDate : null;
+
+  const runQuery = async (includeDirInQuery: boolean) =>
+    getDocsWithTieBreakerFallback((withDocId) => {
+      const constraints: QueryConstraint[] = [where('ownerUid', '==', uid)];
+      if (itemFilter) constraints.push(where('itemId', '==', itemFilter));
+      if (includeDirInQuery && dirFilter) constraints.push(where('direction', '==', dirFilter));
+      if (startDate) constraints.push(where('movementDate', '>=', startDate));
+      if (endDate) constraints.push(where('movementDate', '<=', endDate));
+      constraints.push(orderBy('movementDate', 'desc'));
+      if (withDocId) constraints.push(orderBy(documentId(), 'desc'));
+      if (options.cursor) constraints.push(startAfter(options.cursor));
+      constraints.push(limit(pageSize + 1));
+      return query(collection(db, path), ...constraints);
+    });
+
   try {
-    const snap = await getDocs(
-      query(
-        collection(db, path),
-        where('ownerUid', '==', uid),
-        orderBy('movementDate', 'desc'),
-        startAfter(cursor),
-        limit(pageSize),
-      ),
-    );
+    let snap;
+    let filteredInMemoryDir = false;
+    try {
+      snap = await runQuery(true);
+    } catch (err) {
+      if (itemFilter && dirFilter && isMissingIndexError(err)) {
+        filteredInMemoryDir = true;
+        snap = await runQuery(false);
+      } else {
+        throw err;
+      }
+    }
+
+    const page = sliceCursorPage(snap.docs, pageSize);
+    let items = page.pageDocs
+      .map((d) => mapStockMovementDoc(companyId, d))
+      .sort((a, b) => {
+        const dCmp = b.movementDate.localeCompare(a.movementDate);
+        return dCmp !== 0 ? dCmp : (b.createdAt ?? '').localeCompare(a.createdAt ?? '');
+      });
+    if (filteredInMemoryDir && dirFilter) {
+      items = items.filter((m) => m.direction === dirFilter);
+    }
     return {
-      items: snap.docs.map((d) => mapStockMovementDoc(companyId, d)),
-      nextCursor: snap.docs.length > 0 ? snap.docs[snap.docs.length - 1] : null,
-      hasMore: snap.docs.length === pageSize,
+      items,
+      nextCursor: page.nextCursor,
+      hasMore: page.hasMore,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function fsLoadClosings(
+  uid: string,
+  companyId: string,
+  cursor: FirestoreCursor = null,
+  pageSize = CLOSINGS_PAGE_SIZE,
+): Promise<{
+  items: ClosingHistoryRecord[];
+  nextCursor: FirestoreCursor;
+  hasMore: boolean;
+}> {
+  const path = `${companyBasePath(uid, companyId)}/closings`;
+  try {
+    const snap = await getDocsWithTieBreakerFallback((withDocId) => {
+      const constraints: QueryConstraint[] = [
+        where('ownerUid', '==', uid),
+        orderBy('fiscalYear', 'desc'),
+      ];
+      if (withDocId) constraints.push(orderBy(documentId(), 'desc'));
+      if (cursor) constraints.push(startAfter(cursor));
+      constraints.push(limit(pageSize + 1));
+      return query(collection(db, path), ...constraints);
+    });
+    const page = sliceCursorPage(snap.docs, pageSize);
+    const items = page.pageDocs
+      .map((d) => mapClosingDoc(companyId, d))
+      .sort((a, b) => {
+        const yr = b.fiscalYear - a.fiscalYear;
+        if (yr !== 0) return yr;
+        return (b.createdAt ?? '').localeCompare(a.createdAt ?? '');
+      });
+    return {
+      items,
+      nextCursor: page.nextCursor,
+      hasMore: page.hasMore,
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
@@ -703,7 +1038,7 @@ export async function fsSetupCompany(
 export async function fsUpdateCompany(
   uid: string,
   companyId: string,
-  patch: Partial<Pick<CompanyProfile, 'name' | 'entityType' | 'accountingStandard' | 'taxRegime' | 'npwp' | 'nitku' | 'address'>>,
+  patch: Partial<Pick<CompanyProfile, 'name' | 'entityType' | 'accountingStandard' | 'taxRegime' | 'npwp' | 'nitku' | 'address' | 'equityRatioMode'>>,
 ): Promise<void> {
   const path = companyBasePath(uid, companyId);
   const updateData: Record<string, unknown> = { updatedAt: serverTimestamp() };
@@ -714,6 +1049,9 @@ export async function fsUpdateCompany(
   if (patch.npwp !== undefined) updateData.npwp = clampStr(patch.npwp, 40);
   if (patch.nitku !== undefined) updateData.nitku = clampStr(patch.nitku, 40);
   if (patch.address !== undefined) updateData.address = clampStr(patch.address, 300);
+  if (patch.equityRatioMode !== undefined) {
+    updateData.equityRatioMode = resolveEquityRatioMode(patch.equityRatioMode);
+  }
 
   try {
     await updateDoc(doc(db, path), updateData);
@@ -726,48 +1064,60 @@ export async function fsReplaceOwners(
   uid: string,
   companyId: string,
   existingOwners: CompanyOwner[],
-  newOwners: Omit<CompanyOwner, 'id' | 'companyId'>[],
+  newOwners: OwnerDraftInput[],
+  options?: { skipPctValidation?: boolean },
 ): Promise<CompanyOwner[]> {
+  if (newOwners.length === 0) {
+    throw new Error('Minimal wajib terdapat 1 pemilik / sekutu.');
+  }
   const totalPct = round2(newOwners.reduce((s, o) => s + o.profitSharePercentage, 0));
-  if (newOwners.length === 0 || Math.abs(totalPct - 100) > 0.05) {
+  if (!options?.skipPctValidation && Math.abs(totalPct - 100) > 0.05) {
     throw new Error(`Total persentase bagi hasil wajib 100% (saat ini ${totalPct}%).`);
   }
   const base = `${companyBasePath(uid, companyId)}/owners`;
+  const plan = computeOwnerSyncPlan(companyId, existingOwners, newOwners, () => makeId('own'));
   const ops: Array<(wb: WriteBatch) => void> = [];
-  for (const old of existingOwners) {
-    ops.push((wb) => wb.delete(doc(db, `${base}/${old.id}`)));
-  }
-  const createdOwners: CompanyOwner[] = [];
-  for (const o of newOwners) {
-    const ownId = makeId('own');
-    const cleanOwner: CompanyOwner = {
-      id: ownId,
-      companyId,
-      ownerName: clampStr(o.ownerName, 120),
-      ownerTaxType: o.ownerTaxType,
-      npwpOrNik: clampStr(o.npwpOrNik, 40),
-      role: clampStr(o.role || 'Pemilik', 80),
-      profitSharePercentage: round2(o.profitSharePercentage),
-      capitalContribution: round2(Math.max(0, o.capitalContribution)),
-    };
-    createdOwners.push(cleanOwner);
+
+  for (const upd of plan.updates) {
     ops.push((wb) =>
-      wb.set(doc(db, `${base}/${ownId}`), {
+      wb.update(doc(db, `${base}/${upd.id}`), {
+        ownerName: upd.ownerName,
+        ownerTaxType: upd.ownerTaxType,
+        npwpOrNik: upd.npwpOrNik ?? '',
+        role: upd.role,
+        profitSharePercentage: upd.profitSharePercentage,
+        capitalContribution: upd.capitalContribution,
+      }),
+    );
+  }
+
+  for (const crt of plan.creates) {
+    ops.push((wb) =>
+      wb.set(doc(db, `${base}/${crt.id}`), {
         ownerUid: uid,
         companyId,
-        ownerName: cleanOwner.ownerName,
-        ownerTaxType: cleanOwner.ownerTaxType,
-        npwpOrNik: cleanOwner.npwpOrNik,
-        role: cleanOwner.role,
-        profitSharePercentage: cleanOwner.profitSharePercentage,
-        capitalContribution: cleanOwner.capitalContribution,
+        ownerName: crt.ownerName,
+        ownerTaxType: crt.ownerTaxType,
+        npwpOrNik: crt.npwpOrNik ?? '',
+        role: crt.role,
+        profitSharePercentage: crt.profitSharePercentage,
+        capitalContribution: crt.capitalContribution,
         createdAt: serverTimestamp(),
       }),
     );
   }
+
+  for (const delId of plan.deleteIds) {
+    ops.push((wb) => wb.delete(doc(db, `${base}/${delId}`)));
+  }
+
+  if (ops.length === 0) {
+    return plan.resultingOwners;
+  }
+
   try {
     await commitSubcollectionChunks(ops);
-    return createdOwners;
+    return plan.resultingOwners;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, base);
   }
@@ -997,7 +1347,6 @@ export async function fsRecordSale(
   const invoiceNo = clampStr(payload.invoiceNo, 60);
   const workingBatches = batches.map((b) => ({ ...b }));
   const journalId = makeId('jrn');
-  const wb = writeBatch(db);
   const nowIso = new Date().toISOString();
 
   let totalRev = 0;
@@ -1005,6 +1354,8 @@ export async function fsRecordSale(
   const names: string[] = [];
   const batchUpdates = new Map<string, number>();
   const newMovements: StockMovementRecord[] = [];
+  const batchOps: Array<(wb: WriteBatch) => void> = [];
+  const ledgerOps: Array<(wb: WriteBatch) => void> = [];
 
   for (const reqItem of payload.items) {
     const item = items.find((i) => i.sku.toUpperCase() === reqItem.sku.toUpperCase());
@@ -1016,7 +1367,6 @@ export async function fsRecordSale(
       const target = workingBatches.find((b) => b.id === upd.id);
       if (target) target.qtyRemaining = upd.qtyRemaining;
       batchUpdates.set(upd.id, upd.qtyRemaining);
-      wb.update(doc(db, `${base}/batches/${upd.id}`), { qtyRemaining: upd.qtyRemaining });
     }
     totalRev += round2(reqItem.qty * reqItem.unitPrice);
     totalCogs += fifo.totalCogs;
@@ -1043,43 +1393,53 @@ export async function fsRecordSale(
       createdAt: nowIso,
     };
     newMovements.push(movRecord);
-    wb.set(doc(db, `${base}/stockMovements/${movId}`), {
-      ownerUid: uid,
-      companyId,
-      itemId: movRecord.itemId,
-      sku: movRecord.sku,
-      itemName: movRecord.itemName,
-      unit: movRecord.unit,
-      movementDate: movRecord.movementDate,
-      direction: movRecord.direction,
-      reason: movRecord.reason,
-      referenceNo: movRecord.referenceNo,
-      qty: movRecord.qty,
-      unitCost: movRecord.unitCost,
-      totalValue: movRecord.totalValue,
-      balanceAfter: movRecord.balanceAfter,
-      notes: movRecord.notes,
-      journalEntryId: journalId,
-      createdAt: serverTimestamp(),
-    });
+    ledgerOps.push((wb) =>
+      wb.set(doc(db, `${base}/stockMovements/${movId}`), {
+        ownerUid: uid,
+        companyId,
+        itemId: movRecord.itemId,
+        sku: movRecord.sku,
+        itemName: movRecord.itemName,
+        unit: movRecord.unit,
+        movementDate: movRecord.movementDate,
+        direction: movRecord.direction,
+        reason: movRecord.reason,
+        referenceNo: movRecord.referenceNo,
+        qty: movRecord.qty,
+        unitCost: movRecord.unitCost,
+        totalValue: movRecord.totalValue,
+        balanceAfter: movRecord.balanceAfter,
+        notes: movRecord.notes,
+        journalEntryId: journalId,
+        createdAt: serverTimestamp(),
+      }),
+    );
+  }
+
+  for (const [batchId, qtyRemaining] of batchUpdates.entries()) {
+    batchOps.push((wb) =>
+      wb.update(doc(db, `${base}/batches/${batchId}`), { qtyRemaining }),
+    );
   }
 
   const rawLines = buildSaleJournalLines(totalRev, totalCogs, payload.paymentMethod);
   const jrnLines: JournalLine[] = rawLines.map((l, idx) => ({ id: `l-${idx}`, ...l }));
   const jrnDesc = clampStr(payload.description || `Penjualan stok ${names.join(', ')}`, 300);
-  wb.set(doc(db, `${base}/journals/${journalId}`), {
-    ownerUid: uid,
-    companyId,
-    entryDate,
-    referenceType: 'SALE',
-    referenceNo: invoiceNo,
-    description: jrnDesc,
-    lines: jrnLines,
-    createdAt: serverTimestamp(),
-  });
+  ledgerOps.push((wb) =>
+    wb.set(doc(db, `${base}/journals/${journalId}`), {
+      ownerUid: uid,
+      companyId,
+      entryDate,
+      referenceType: 'SALE',
+      referenceNo: invoiceNo,
+      description: jrnDesc,
+      lines: jrnLines,
+      createdAt: serverTimestamp(),
+    }),
+  );
 
   try {
-    await wb.commit();
+    await commitSubcollectionChunks([...batchOps, ...ledgerOps]);
     return {
       totalCogs: round2(totalCogs),
       updatedBatches: Array.from(batchUpdates.entries()).map(([id, qtyRemaining]) => ({
@@ -1136,7 +1496,7 @@ export async function fsRecordStockMovement(
   const beforeQty = round2(
     batches.filter((b) => b.itemId === item.id).reduce((s, b) => s + b.qtyRemaining, 0),
   );
-  const wb = writeBatch(db);
+  const ops: Array<(wb: WriteBatch) => void> = [];
   const nowIso = new Date().toISOString();
   let unitCost = round2(payload.unitCost ?? 0);
   let totalValue = 0;
@@ -1164,18 +1524,20 @@ export async function fsRecordStockMovement(
       unitCost,
       referenceNo: refNo,
     };
-    wb.set(doc(db, `${base}/batches/${batchId}`), {
-      ownerUid: uid,
-      companyId,
-      itemId: item.id,
-      batchCode,
-      receivedDate: movementDate,
-      qtyReceived: qtyRounded,
-      qtyRemaining: qtyRounded,
-      unitCost,
-      referenceNo: refNo,
-      createdAt: serverTimestamp(),
-    });
+    ops.push((wb) =>
+      wb.set(doc(db, `${base}/batches/${batchId}`), {
+        ownerUid: uid,
+        companyId,
+        itemId: item.id,
+        batchCode,
+        receivedDate: movementDate,
+        qtyReceived: qtyRounded,
+        qtyRemaining: qtyRounded,
+        unitCost,
+        referenceNo: refNo,
+        createdAt: serverTimestamp(),
+      }),
+    );
     balanceAfter = round2(beforeQty + payload.qty);
 
     if (shouldPost) {
@@ -1197,23 +1559,27 @@ export async function fsRecordStockMovement(
         lines: jrnLines,
         createdAt: nowIso,
       };
-      wb.set(doc(db, `${base}/journals/${journalEntryId}`), {
-        ownerUid: uid,
-        companyId,
-        entryDate: movementDate,
-        referenceType: refType,
-        referenceNo: refNo,
-        description: desc,
-        lines: jrnLines,
-        createdAt: serverTimestamp(),
-      });
+      ops.push((wb) =>
+        wb.set(doc(db, `${base}/journals/${journalEntryId}`), {
+          ownerUid: uid,
+          companyId,
+          entryDate: movementDate,
+          referenceType: refType,
+          referenceNo: refNo,
+          description: desc,
+          lines: jrnLines,
+          createdAt: serverTimestamp(),
+        }),
+      );
     }
   } else {
     const itemBatches = batches.filter((b) => b.itemId === item.id);
     const fifo = computeFifoConsumption(itemBatches, payload.qty);
     updatedBatches = fifo.updatedBatches.map((u) => ({ id: u.id, qtyRemaining: u.qtyRemaining }));
     for (const upd of fifo.updatedBatches) {
-      wb.update(doc(db, `${base}/batches/${upd.id}`), { qtyRemaining: upd.qtyRemaining });
+      ops.push((wb) =>
+        wb.update(doc(db, `${base}/batches/${upd.id}`), { qtyRemaining: upd.qtyRemaining }),
+      );
     }
     totalValue = round2(fifo.totalCogs);
     unitCost = payload.qty > 0 ? round2(totalValue / payload.qty) : 0;
@@ -1237,16 +1603,18 @@ export async function fsRecordStockMovement(
         lines: jrnLines,
         createdAt: nowIso,
       };
-      wb.set(doc(db, `${base}/journals/${journalEntryId}`), {
-        ownerUid: uid,
-        companyId,
-        entryDate: movementDate,
-        referenceType: 'MANUAL',
-        referenceNo: refNo,
-        description: desc,
-        lines: jrnLines,
-        createdAt: serverTimestamp(),
-      });
+      ops.push((wb) =>
+        wb.set(doc(db, `${base}/journals/${journalEntryId}`), {
+          ownerUid: uid,
+          companyId,
+          entryDate: movementDate,
+          referenceType: 'MANUAL',
+          referenceNo: refNo,
+          description: desc,
+          lines: jrnLines,
+          createdAt: serverTimestamp(),
+        }),
+      );
     }
   }
 
@@ -1271,28 +1639,30 @@ export async function fsRecordStockMovement(
     createdAt: nowIso,
   };
 
-  wb.set(doc(db, `${base}/stockMovements/${movId}`), {
-    ownerUid: uid,
-    companyId,
-    itemId: newMovement.itemId,
-    sku: newMovement.sku,
-    itemName: newMovement.itemName,
-    unit: newMovement.unit,
-    movementDate: newMovement.movementDate,
-    direction: newMovement.direction,
-    reason: newMovement.reason,
-    referenceNo: newMovement.referenceNo,
-    qty: newMovement.qty,
-    unitCost: newMovement.unitCost,
-    totalValue: newMovement.totalValue,
-    balanceAfter: newMovement.balanceAfter,
-    notes: newMovement.notes,
-    journalEntryId,
-    createdAt: serverTimestamp(),
-  });
+  ops.push((wb) =>
+    wb.set(doc(db, `${base}/stockMovements/${movId}`), {
+      ownerUid: uid,
+      companyId,
+      itemId: newMovement.itemId,
+      sku: newMovement.sku,
+      itemName: newMovement.itemName,
+      unit: newMovement.unit,
+      movementDate: newMovement.movementDate,
+      direction: newMovement.direction,
+      reason: newMovement.reason,
+      referenceNo: newMovement.referenceNo,
+      qty: newMovement.qty,
+      unitCost: newMovement.unitCost,
+      totalValue: newMovement.totalValue,
+      balanceAfter: newMovement.balanceAfter,
+      notes: newMovement.notes,
+      journalEntryId,
+      createdAt: serverTimestamp(),
+    }),
+  );
 
   try {
-    await wb.commit();
+    await commitSubcollectionChunks(ops);
     return { newBatch, updatedBatches, newJournal, newMovement };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, base);
@@ -1356,6 +1726,75 @@ export async function fsRecordExpense(
       referenceNo,
       description,
       lines: jrnLines,
+      createdAt: new Date().toISOString(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function fsRecordCapitalContribution(
+  uid: string,
+  companyId: string,
+  accounts: ChartOfAccount[],
+  payload: {
+    entryDate: string;
+    referenceNo: string;
+    referenceType: 'OPENING' | 'MANUAL';
+    cashAmount: number;
+    bankAmount: number;
+    description: string;
+    ownerId?: string;
+    ownerName?: string;
+  },
+): Promise<JournalEntry> {
+  const capitalAccountName =
+    accounts.find((a) => a.code === '3101')?.name ?? 'Modal Disetor Pemegang Saham';
+  const rawLines = buildCapitalContributionJournalLines({
+    cashAmount: payload.cashAmount,
+    bankAmount: payload.bankAmount,
+    capitalAccountName,
+  });
+
+  const journalId = makeId('jrn');
+  const path = `${companyBasePath(uid, companyId)}/journals/${journalId}`;
+  const entryDate = safeDateStr(payload.entryDate);
+  const referenceType = payload.referenceType;
+  const referenceNo = clampStr(payload.referenceNo, 60);
+  const description = clampStr(payload.description, 300);
+  const jrnLines: JournalLine[] = rawLines.map((l, idx) => ({ id: `l-${idx}`, ...l }));
+  const capitalOwnerId = payload.ownerId ? clampStr(payload.ownerId, 128) : undefined;
+  const capitalOwnerName = payload.ownerName ? clampStr(payload.ownerName, 120) : undefined;
+
+  const docData: Record<string, unknown> = {
+    ownerUid: uid,
+    companyId,
+    entryDate,
+    referenceType,
+    referenceNo,
+    description,
+    lines: jrnLines,
+    createdAt: serverTimestamp(),
+  };
+  if (capitalOwnerId) {
+    docData.capitalOwnerId = capitalOwnerId;
+  }
+  if (capitalOwnerName) {
+    docData.capitalOwnerName = capitalOwnerName;
+  }
+
+  try {
+    await setDoc(doc(db, path), docData);
+    return {
+      id: journalId,
+      companyId,
+      entryDate,
+      referenceType,
+      referenceNo,
+      description,
+      lines: jrnLines,
+      capitalOwnerId,
+      capitalOwnerName,
       createdAt: new Date().toISOString(),
     };
   } catch (error) {

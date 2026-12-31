@@ -447,9 +447,17 @@ export const VEquityView: React.FC = () => {
   const {
     activeCompany,
     owners,
+    effectiveOwners,
+    equityRatioMode,
+    capitalSummary,
+    loadingOwners,
     fiscalReconciliation,
     fiscalYear,
     closingHistory,
+    loadingClosings,
+    hasMoreClosings,
+    loadingMoreClosings,
+    loadMoreClosings,
     submitProfitClosing,
     settleClosingDividend,
     settleClosingTax,
@@ -491,13 +499,13 @@ export const VEquityView: React.FC = () => {
         netProfitAfterTax: fiscalReconciliation.netProfitAfterTaxForDividend,
         retainedEarningsPct: retainedPct,
         reinvestDividendInId: reinvestInId,
-        owners,
+        owners: effectiveOwners,
       });
       return { data, error: null };
     } catch (err) {
       return { data: null, error: err instanceof Error ? err.message : 'Gagal menghitung distribusi.' };
     }
-  }, [activeCompany, fiscalReconciliation, fiscalYear, retainedPct, reinvestInId, owners]);
+  }, [activeCompany, fiscalReconciliation, fiscalYear, retainedPct, reinvestInId, effectiveOwners]);
 
   const normalizedHistory = useMemo(
     () => closingHistory.map((r) => normalizeClosingRecord(r)),
@@ -634,6 +642,12 @@ export const VEquityView: React.FC = () => {
             <p className="text-xs text-slate-300 mt-0.5">
               Bentuk Entitas: {activeCompany?.entityType.replace('_', ' ')} · Tahun Pajak {fiscalYear}
             </p>
+            <p className="text-[11px] text-sky-300 mt-1">
+              Sumber rasio kepemilikan:{' '}
+              {equityRatioMode === 'AUTO_FROM_CAPITAL'
+                ? 'Otomatis dari modal disetor (Rp)'
+                : 'Rasio bagi hasil kustom (%)'}
+            </p>
           </div>
           {fiscalReconciliation && (
             <div className="text-right text-xs">
@@ -696,8 +710,21 @@ export const VEquityView: React.FC = () => {
           )}
         </div>
 
-        {distribution.error ? (
-          <div className="p-6 text-xs text-red-700 bg-red-50">{distribution.error}</div>
+        {loadingOwners && owners.length === 0 ? (
+          <div className="p-6 text-xs text-slate-500">
+            Memuat komposisi pemilik &amp; porsi bagi hasil...
+          </div>
+        ) : distribution.error ? (
+          <div className="p-6 text-xs text-amber-900 bg-amber-50 border-t border-amber-200 space-y-1">
+            <div className="font-semibold">{distribution.error}</div>
+            {equityRatioMode === 'AUTO_FROM_CAPITAL' && capitalSummary.totalMapped <= 0 && (
+              <p className="text-amber-800">
+                Mode hitung otomatis aktif, namun belum ada setoran modal (3101) yang dipetakan ke
+                pemilik. Silakan catat setoran modal per pemilik atau ubah ke rasio bagi hasil kustom
+                di menu <strong>Profil &amp; Entitas UMKM</strong>.
+              </p>
+            )}
+          </div>
         ) : (
           distribution.data && (
             <>
@@ -842,7 +869,7 @@ export const VEquityView: React.FC = () => {
                     const previewXml = buildCoretaxDividendEbupotXml({
                       company: activeCompany,
                       record: draftRecord,
-                      owners,
+                      owners: effectiveOwners,
                     }).xml;
                     return (
                       <>
@@ -1155,7 +1182,11 @@ export const VEquityView: React.FC = () => {
           </form>
         )}
 
-        {filteredHistory.length === 0 ? (
+        {loadingClosings && normalizedHistory.length === 0 ? (
+          <div className="px-6 py-10 text-center text-xs text-slate-500">
+            Memuat riwayat tutup buku &amp; status pencairan dividen...
+          </div>
+        ) : filteredHistory.length === 0 ? (
           <div className="px-6 py-10 text-center text-xs text-slate-500">
             {normalizedHistory.length === 0
               ? 'Belum ada riwayat tutup buku. Klik "Konfirmasi Tutup Buku & Posting Jurnal Dividen" di atas untuk menghasilkan bukti pembagian dividen, bukti pajak, dan mulai melacak status pencairan.'
@@ -1412,6 +1443,20 @@ export const VEquityView: React.FC = () => {
                 })}
               </tbody>
             </table>
+          </div>
+        )}
+        {hasMoreClosings && (
+          <div className="px-6 py-3 border-t border-slate-200 bg-slate-50 flex justify-center no-print">
+            <button
+              type="button"
+              disabled={loadingMoreClosings}
+              onClick={() => void loadMoreClosings()}
+              className="px-4 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-md disabled:opacity-50"
+            >
+              {loadingMoreClosings
+                ? 'Memuat riwayat tutup buku...'
+                : 'Muat Lebih Banyak Riwayat Tutup Buku'}
+            </button>
           </div>
         )}
       </section>

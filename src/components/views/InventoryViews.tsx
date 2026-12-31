@@ -1,18 +1,35 @@
-import React, { useMemo, useState } from 'react';
-import { FileDown, Plus, Trash2 } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { FileDown, Plus, RotateCcw, Search, Trash2, X } from 'lucide-react';
 import { useErp } from '../../context/ErpContext';
+import type { FirestoreCursor } from '../../lib/firestore-service';
 import { downloadSalesInvoicePdf } from '../../lib/pdf-export';
 import {
   buildSaleJournalLines,
   computeFifoConsumption,
+  filterAndSummarizeSalesInvoices,
   formatIDR,
+  mergePaginatedById,
+  paginateItems,
   round2,
 } from '../../shared/erp-engine';
 import type { JournalEntry, PaymentMethod } from '../../shared/erp-types';
+import { PaginationBar } from '../PaginationBar';
 
 export const SalesView: React.FC = () => {
-  const { activeCompany, items, batches, stockMovements, journals, submitSale, guardProAction, notify } =
-    useErp();
+  const {
+    mode,
+    activeCompany,
+    items,
+    batches,
+    stockMovements,
+    ensureStockMovementsLoaded,
+    journals,
+    hasMoreJournals,
+    queryJournalsPage,
+    submitSale,
+    guardProAction,
+    notify,
+  } = useErp();
   const [invoiceNo, setInvoiceNo] = useState(
     () => `INV-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${Date.now().toString().slice(-3)}`,
   );
@@ -27,6 +44,112 @@ export const SalesView: React.FC = () => {
     },
   ]);
   const [submitting, setSubmitting] = useState(false);
+
+  // Sales Invoice Audit search, filter & pagination state
+  const [auditSearch, setAuditSearch] = useState('');
+  const [auditPayment, setAuditPayment] = useState<'ALL' | PaymentMethod>('ALL');
+  const [auditStartDate, setAuditStartDate] = useState('');
+  const [auditEndDate, setAuditEndDate] = useState('');
+  const [auditPage, setAuditPage] = useState(1);
+  const [auditPageSize, setAuditPageSize] = useState(10);
+
+  // Dedicated Firestore cursor-paginated SALE ledger when archive is partially loaded
+  const [serverSalesJournals, setServerSalesJournals] = useState<JournalEntry[]>([]);
+  const [serverSalesHasMore, setServerSalesHasMore] = useState(false);
+  const [loadingServerSales, setLoadingServerSales] = useState(false);
+  const salesCursorRef = useRef<FirestoreCursor>(null);
+  const salesFilterKeyRef = useRef<string>('');
+
+  const useServerSalesPagination = mode === 'auth' && hasMoreJournals;
+  const latestJournalId = journals[0]?.id ?? '';
+  const serverSalesKey = useServerSalesPagination
+    ? `${activeCompany?.id ?? ''}:${auditStartDate}:${auditEndDate}:${auditPageSize}:${latestJournalId}`
+    : '';
+
+  useEffect(() => {
+    if (!useServerSalesPagination || !serverSalesKey) {
+      salesFilterKeyRef.current = '';
+      salesCursorRef.current = null;
+      setServerSalesJournals([]);
+      setServerSalesHasMore(false);
+      return;
+    }
+
+    let cancelled = false;
+    salesFilterKeyRef.current = serverSalesKey;
+    salesCursorRef.current = null;
+    setServerSalesJournals([]);
+    setLoadingServerSales(true);
+
+    void queryJournalsPage({
+      referenceType: 'SALE',
+      startDate: auditStartDate || undefined,
+      endDate: auditEndDate || undefined,
+      cursor: null,
+      pageSize: Math.max(20, auditPageSize),
+    })
+      .then((res) => {
+        if (cancelled || salesFilterKeyRef.current !== serverSalesKey) return;
+        setServerSalesJournals(res.items);
+        salesCursorRef.current = res.nextCursor;
+        setServerSalesHasMore(res.hasMore);
+      })
+      .finally(() => {
+        if (!cancelled && salesFilterKeyRef.current === serverSalesKey) {
+          setLoadingServerSales(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    useServerSalesPagination,
+    serverSalesKey,
+    auditStartDate,
+    auditEndDate,
+    auditPageSize,
+    queryJournalsPage,
+  ]);
+
+  const loadNextSalesServerPage = useCallback(
+    async (advancePage = true) => {
+      if (!useServerSalesPagination || !salesCursorRef.current || loadingServerSales) {
+        return;
+      }
+      const keySnapshot = serverSalesKey;
+      setLoadingServerSales(true);
+      try {
+        const res = await queryJournalsPage({
+          referenceType: 'SALE',
+          startDate: auditStartDate || undefined,
+          endDate: auditEndDate || undefined,
+          cursor: salesCursorRef.current,
+          pageSize: Math.max(20, auditPageSize),
+        });
+        if (salesFilterKeyRef.current !== keySnapshot) return;
+        setServerSalesJournals((prev) => mergePaginatedById(prev, res.items));
+        salesCursorRef.current = res.nextCursor;
+        setServerSalesHasMore(res.hasMore);
+        if (advancePage) {
+          setAuditPage((p) => p + 1);
+        }
+      } finally {
+        if (salesFilterKeyRef.current === keySnapshot) {
+          setLoadingServerSales(false);
+        }
+      }
+    },
+    [
+      useServerSalesPagination,
+      loadingServerSales,
+      serverSalesKey,
+      queryJournalsPage,
+      auditStartDate,
+      auditEndDate,
+      auditPageSize,
+    ],
+  );
 
   const preview = useMemo(() => {
     try {
@@ -118,7 +241,7 @@ export const SalesView: React.FC = () => {
     }
   };
 
-  const handleRedownloadInvoice = (j: JournalEntry) => {
+  const handleRedownloadInvoice = async (j: JournalEntry) => {
     if (!activeCompany) return;
     if (!guardProAction('Unduh Invoice Penjualan (PDF)')) return;
     const rev = j.lines.filter((l) => l.accountCode === '4101').reduce((s, l) => s + l.credit, 0);
@@ -127,7 +250,9 @@ export const SalesView: React.FC = () => {
       : j.lines.some((l) => l.accountCode === '1101' && l.debit > 0)
       ? 'CASH'
       : 'BANK';
-    const matchedMovs = stockMovements.filter(
+    const movs =
+      stockMovements.length > 0 ? stockMovements : await ensureStockMovementsLoaded();
+    const matchedMovs = movs.filter(
       (m) => m.direction === 'OUT' && m.reason === 'SALE' && (m.journalEntryId === j.id || m.referenceNo === j.referenceNo),
     );
     const invoiceLines =
@@ -171,7 +296,41 @@ export const SalesView: React.FC = () => {
     }
   };
 
-  const salesJournals = journals.filter((j) => j.referenceType === 'SALE');
+  const sourceSalesJournals = useMemo(() => {
+    if (!useServerSalesPagination) return journals;
+    const localSales = journals.filter((j) => j.referenceType === 'SALE');
+    return mergePaginatedById(localSales, serverSalesJournals);
+  }, [useServerSalesPagination, journals, serverSalesJournals]);
+
+  const auditSummary = useMemo(
+    () =>
+      filterAndSummarizeSalesInvoices(sourceSalesJournals, {
+        searchQuery: auditSearch,
+        paymentMethod: auditPayment,
+        startDate: auditStartDate,
+        endDate: auditEndDate,
+      }),
+    [sourceSalesJournals, auditSearch, auditPayment, auditStartDate, auditEndDate],
+  );
+
+  const paginatedInvoices = useMemo(
+    () => paginateItems(auditSummary.invoices, auditPage, auditPageSize),
+    [auditSummary.invoices, auditPage, auditPageSize],
+  );
+
+  const hasActiveAuditFilter =
+    Boolean(auditSearch.trim()) ||
+    auditPayment !== 'ALL' ||
+    Boolean(auditStartDate) ||
+    Boolean(auditEndDate);
+
+  const resetAuditFilters = () => {
+    setAuditSearch('');
+    setAuditPayment('ALL');
+    setAuditStartDate('');
+    setAuditEndDate('');
+    setAuditPage(1);
+  };
 
   return (
     <div className="space-y-6">
@@ -382,58 +541,252 @@ export const SalesView: React.FC = () => {
       </section>
 
       <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-        <div className="px-6 py-4 border-b border-slate-200">
-          <h3 className="text-sm font-semibold text-slate-900">Riwayat Faktur Penjualan</h3>
+        <div className="px-6 py-4 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900">
+              Riwayat &amp; Audit Faktur Penjualan ({auditSummary.totalCount}
+              {useServerSalesPagination && serverSalesHasMore ? '+' : ''})
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Cari faktur terbit berdasarkan nomor faktur, keterangan pelanggan, metode bayar, atau rentang tanggal untuk keperluan audit.
+            </p>
+          </div>
+
+          {hasActiveAuditFilter && (
+            <button
+              type="button"
+              onClick={resetAuditFilters}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md self-start lg:self-auto whitespace-nowrap"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              Reset Filter
+            </button>
+          )}
         </div>
-        {salesJournals.length === 0 ? (
+
+        {/* Audit Search & Filter Bar */}
+        <div className="px-6 py-3.5 bg-slate-50/70 border-b border-slate-200 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[1.8fr_1.1fr_0.9fr_0.9fr] gap-3 items-end">
+          <div>
+            <label htmlFor="audit-sale-search" className="block text-[11px] font-medium text-slate-600 mb-1">
+              Cari No. Faktur / Pelanggan / Nominal
+            </label>
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                id="audit-sale-search"
+                type="search"
+                aria-label="Cari riwayat faktur penjualan"
+                placeholder="Cari no. faktur, pelanggan, atau nominal..."
+                value={auditSearch}
+                onChange={(e) => {
+                  setAuditSearch(e.target.value);
+                  setAuditPage(1);
+                }}
+                className="w-full pl-8 pr-8 py-1.5 text-xs border border-slate-300 rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-sky-500"
+              />
+              {auditSearch && (
+                <button
+                  type="button"
+                  aria-label="Hapus pencarian faktur"
+                  onClick={() => {
+                    setAuditSearch('');
+                    setAuditPage(1);
+                  }}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 text-slate-400 hover:text-slate-700"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div>
+            <label htmlFor="audit-sale-pay" className="block text-[11px] font-medium text-slate-600 mb-1">
+              Metode Pembayaran
+            </label>
+            <select
+              id="audit-sale-pay"
+              value={auditPayment}
+              onChange={(e) => {
+                setAuditPayment(e.target.value as 'ALL' | PaymentMethod);
+                setAuditPage(1);
+              }}
+              className="w-full px-3 py-1.5 text-xs border border-slate-300 rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-sky-500"
+            >
+              <option value="ALL">Semua Metode</option>
+              <option value="BANK">Transfer Bank (1102)</option>
+              <option value="CASH">Kas Tunai (1101)</option>
+              <option value="CREDIT">Kredit / Piutang (1201)</option>
+            </select>
+          </div>
+
+          <div>
+            <label htmlFor="audit-sale-start" className="block text-[11px] font-medium text-slate-600 mb-1">
+              Dari Tanggal
+            </label>
+            <input
+              id="audit-sale-start"
+              type="date"
+              value={auditStartDate}
+              onChange={(e) => {
+                setAuditStartDate(e.target.value);
+                setAuditPage(1);
+              }}
+              className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-sky-500"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="audit-sale-end" className="block text-[11px] font-medium text-slate-600 mb-1">
+              Sampai Tanggal
+            </label>
+            <input
+              id="audit-sale-end"
+              type="date"
+              value={auditEndDate}
+              onChange={(e) => {
+                setAuditEndDate(e.target.value);
+                setAuditPage(1);
+              }}
+              className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-sky-500"
+            />
+          </div>
+        </div>
+
+        {/* Audit Summary Strip */}
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-px bg-slate-200 border-b border-slate-200">
+          <div className="px-5 py-3 bg-white">
+            <div className="text-[11px] font-medium text-slate-500">Faktur Terfilter</div>
+            <div className="mt-0.5 text-sm font-semibold font-mono tabular-nums text-slate-900">
+              {auditSummary.totalCount} faktur
+            </div>
+          </div>
+          <div className="px-5 py-3 bg-white">
+            <div className="text-[11px] font-medium text-slate-500">Total Penjualan</div>
+            <div className="mt-0.5 text-sm font-semibold font-mono tabular-nums text-slate-900">
+              {formatIDR(auditSummary.totalRevenue)}
+            </div>
+          </div>
+          <div className="px-5 py-3 bg-white">
+            <div className="text-[11px] font-medium text-slate-500">Total HPP FIFO</div>
+            <div className="mt-0.5 text-sm font-semibold font-mono tabular-nums text-slate-700">
+              {formatIDR(auditSummary.totalCogs)}
+            </div>
+          </div>
+          <div className="px-5 py-3 bg-white">
+            <div className="text-[11px] font-medium text-slate-500">Total Laba Kotor</div>
+            <div className="mt-0.5 text-sm font-semibold font-mono tabular-nums text-emerald-700">
+              {formatIDR(auditSummary.totalGrossProfit)}
+            </div>
+          </div>
+        </div>
+
+        {/* Firestore Archive Helper when searching partial server cache */}
+        {useServerSalesPagination && serverSalesHasMore && auditSearch.trim() && (
+          <div className="px-6 py-2.5 bg-sky-50 border-b border-sky-200 flex flex-wrap items-center justify-between gap-2 text-xs text-sky-900">
+            <span>
+              Pencarian memeriksa faktur penjualan yang termuat untuk menghemat kuota Firestore.
+            </span>
+            <button
+              type="button"
+              disabled={loadingServerSales}
+              onClick={() => void loadNextSalesServerPage(false)}
+              className="px-3 py-1 font-semibold bg-white border border-sky-300 text-sky-800 hover:bg-sky-100 rounded-md disabled:opacity-50 whitespace-nowrap"
+            >
+              {loadingServerSales ? 'Memuat faktur...' : 'Muat Faktur Lebih Lama'}
+            </button>
+          </div>
+        )}
+
+        {loadingServerSales && paginatedInvoices.pageItems.length === 0 ? (
           <div className="p-8 text-center text-xs text-slate-500">
-            Belum ada faktur penjualan tercatat.
+            Memuat riwayat faktur penjualan dari Firestore...
+          </div>
+        ) : paginatedInvoices.pageItems.length === 0 ? (
+          <div className="p-8 text-center text-xs text-slate-500">
+            {hasActiveAuditFilter
+              ? 'Tidak ada faktur penjualan yang cocok dengan kriteria pencarian audit.'
+              : 'Belum ada faktur penjualan tercatat.'}
           </div>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-xs">
               <thead>
                 <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 text-left">
-                  <th className="py-2.5 px-4 font-medium">Tanggal</th>
-                  <th className="py-2.5 px-4 font-medium">No. Faktur</th>
-                  <th className="py-2.5 px-4 font-medium">Keterangan</th>
-                  <th className="py-2.5 px-4 font-medium text-right">Penjualan</th>
-                  <th className="py-2.5 px-4 font-medium text-right">HPP FIFO</th>
-                  <th className="py-2.5 px-4 font-medium text-right">Invoice</th>
+                  <th className="py-2.5 px-4 font-medium whitespace-nowrap">Tanggal</th>
+                  <th className="py-2.5 px-4 font-medium whitespace-nowrap">No. Faktur</th>
+                  <th className="py-2.5 px-4 font-medium whitespace-nowrap">Metode</th>
+                  <th className="py-2.5 px-4 font-medium">Keterangan / Pelanggan</th>
+                  <th className="py-2.5 px-4 font-medium text-right whitespace-nowrap">Penjualan</th>
+                  <th className="py-2.5 px-4 font-medium text-right whitespace-nowrap">HPP FIFO</th>
+                  <th className="py-2.5 px-4 font-medium text-right whitespace-nowrap">Laba Kotor</th>
+                  <th className="py-2.5 px-4 font-medium text-right whitespace-nowrap">Invoice</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {salesJournals.map((j) => {
-                  const rev = j.lines.filter((l) => l.accountCode === '4101').reduce((s, l) => s + l.credit, 0);
-                  const hpp = j.lines.filter((l) => l.accountCode === '5101').reduce((s, l) => s + l.debit, 0);
-                  return (
-                    <tr key={j.id} className="hover:bg-slate-50">
-                      <td className="py-2.5 px-4 font-mono tabular-nums text-slate-600 whitespace-nowrap">{j.entryDate}</td>
-                      <td className="py-2.5 px-4 font-mono text-slate-900 whitespace-nowrap">{j.referenceNo}</td>
-                      <td className="py-2.5 px-4 text-slate-700">{j.description}</td>
-                      <td className="py-2.5 px-4 font-mono tabular-nums text-right text-slate-900 whitespace-nowrap">
-                        {formatIDR(rev)}
-                      </td>
-                      <td className="py-2.5 px-4 font-mono tabular-nums text-right text-slate-600 whitespace-nowrap">
-                        {formatIDR(hpp)}
-                      </td>
-                      <td className="py-2.5 px-4 text-right whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => handleRedownloadInvoice(j)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-md"
-                        >
-                          <FileDown className="w-3 h-3" />
-                          PDF
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })}
+                {paginatedInvoices.pageItems.map(({ journal: j, paymentMethod: pay, revenue: rev, cogs: hpp, grossProfit }) => (
+                  <tr key={j.id} className="hover:bg-slate-50">
+                    <td className="py-2.5 px-4 font-mono tabular-nums text-slate-600 whitespace-nowrap">{j.entryDate}</td>
+                    <td className="py-2.5 px-4 font-mono font-medium text-slate-900 whitespace-nowrap">{j.referenceNo}</td>
+                    <td className="py-2.5 px-4 whitespace-nowrap">
+                      <span
+                        className={`font-medium ${
+                          pay === 'CREDIT'
+                            ? 'text-amber-700'
+                            : pay === 'CASH'
+                            ? 'text-emerald-700'
+                            : 'text-sky-700'
+                        }`}
+                      >
+                        {pay === 'CREDIT' ? 'Piutang' : pay === 'CASH' ? 'Kas Tunai' : 'Transfer Bank'}
+                      </span>
+                    </td>
+                    <td className="py-2.5 px-4 text-slate-700">{j.description}</td>
+                    <td className="py-2.5 px-4 font-mono tabular-nums text-right font-medium text-slate-900 whitespace-nowrap">
+                      {formatIDR(rev)}
+                    </td>
+                    <td className="py-2.5 px-4 font-mono tabular-nums text-right text-slate-600 whitespace-nowrap">
+                      {formatIDR(hpp)}
+                    </td>
+                    <td className="py-2.5 px-4 font-mono tabular-nums text-right font-medium text-emerald-700 whitespace-nowrap">
+                      {formatIDR(grossProfit)}
+                    </td>
+                    <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => void handleRedownloadInvoice(j)}
+                        aria-label={`Unduh PDF ${j.referenceNo}`}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-md"
+                      >
+                        <FileDown className="w-3 h-3" />
+                        PDF
+                      </button>
+                    </td>
+                  </tr>
+                ))}
               </tbody>
             </table>
           </div>
         )}
+
+        <PaginationBar
+          currentPage={paginatedInvoices.safePage}
+          totalPages={paginatedInvoices.totalPages}
+          totalItems={paginatedInvoices.totalItems}
+          startIndex={paginatedInvoices.startIndex}
+          endIndex={paginatedInvoices.endIndex}
+          pageSize={auditPageSize}
+          pageSizeOptions={[10, 20, 50]}
+          itemLabel="faktur"
+          hasMoreServer={useServerSalesPagination && serverSalesHasMore && !auditSearch.trim()}
+          loadingMore={loadingServerSales}
+          onPageChange={(nextPage) => setAuditPage(nextPage)}
+          onPageSizeChange={(nextSize) => {
+            setAuditPageSize(nextSize);
+            setAuditPage(1);
+          }}
+          onLoadNextFromServer={() => void loadNextSalesServerPage(true)}
+        />
       </section>
     </div>
   );

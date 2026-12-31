@@ -265,7 +265,9 @@ export const CashFlowTrendChart: React.FC<CashFlowTrendChartProps> = ({
         </div>
         <div className="px-4 sm:px-5 py-3.5">
           <div className="text-[11px] font-medium text-slate-500">
-            Saldo Kas Akhir (Awal {formatShortIDR(trend.openingBalance)})
+            {trend.openingBalance !== 0
+              ? `Saldo Kas Akhir (Awal ${formatShortIDR(trend.openingBalance)})`
+              : 'Saldo Kas Akhir'}
           </div>
           <div className="mt-1 text-[13px] sm:text-base font-semibold font-mono tabular-nums text-slate-900 whitespace-nowrap">
             {formatIDR(trend.endingBalance)}
@@ -281,11 +283,19 @@ export const CashFlowTrendChart: React.FC<CashFlowTrendChartProps> = ({
               Belum ada pergerakan arus kas operasional pada tahun buku {fiscalYear}
             </p>
             <p className="mt-1 text-xs text-slate-500">
-              Saldo awal akun terpilih tercatat{' '}
-              <span className="font-mono tabular-nums font-semibold text-slate-700">
-                {formatIDR(trend.openingBalance)}
-              </span>
-              . Catat penjualan, pembelian, atau biaya untuk melihat tren bulanan.
+              {trend.openingBalance === 0 ? (
+                <>
+                  Saldo awal belum diinput. Catat setoran modal pemegang saham / tambahan modal melalui menu Profil &amp; Entitas atau catat transaksi pertama untuk melihat tren bulanan.
+                </>
+              ) : (
+                <>
+                  Saldo awal akun terpilih tercatat{' '}
+                  <span className="font-mono tabular-nums font-semibold text-slate-700">
+                    {formatIDR(trend.openingBalance)}
+                  </span>
+                  . Catat penjualan, pembelian, atau biaya untuk melihat tren bulanan.
+                </>
+              )}
             </p>
             {onRecordFirstTx && (
               <button

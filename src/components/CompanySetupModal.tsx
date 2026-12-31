@@ -32,8 +32,8 @@ export const CompanySetupModal: React.FC<CompanySetupModalProps> = ({
   const [taxRegime, setTaxRegime] = useState<TaxRegime>('UMKM_FINAL_05');
   const [npwp, setNpwp] = useState('');
   const [address, setAddress] = useState('');
-  const [openingCash, setOpeningCash] = useState(25000000);
-  const [openingBank, setOpeningBank] = useState(100000000);
+  const [openingCash, setOpeningCash] = useState<string>('');
+  const [openingBank, setOpeningBank] = useState<string>('');
   const [seedSampleItems, setSeedSampleItems] = useState(true);
   const [owners, setOwners] = useState<OwnerDraft[]>([
     {
@@ -41,14 +41,14 @@ export const CompanySetupModal: React.FC<CompanySetupModalProps> = ({
       ownerTaxType: 'WP_OP',
       role: 'Direktur Utama',
       profitSharePercentage: 60,
-      capitalContribution: 75000000,
+      capitalContribution: 0,
     },
     {
       ownerName: 'Sekutu / Investor',
       ownerTaxType: 'WP_OP',
       role: 'Komisaris',
       profitSharePercentage: 40,
-      capitalContribution: 50000000,
+      capitalContribution: 0,
     },
   ]);
   const [submitting, setSubmitting] = useState(false);
@@ -68,7 +68,7 @@ export const CompanySetupModal: React.FC<CompanySetupModalProps> = ({
           ownerTaxType: 'WP_OP',
           role: 'Pemilik Tunggal',
           profitSharePercentage: 100,
-          capitalContribution: openingCash + openingBank,
+          capitalContribution: (Number(openingCash) || 0) + (Number(openingBank) || 0),
         },
       ]);
     } else if (owners.length === 1) {
@@ -268,31 +268,37 @@ export const CompanySetupModal: React.FC<CompanySetupModalProps> = ({
 
             <div>
               <label htmlFor="setup-cash" className="block text-xs font-medium text-slate-700 mb-1">
-                Saldo Awal Kas (Rp)
+                Saldo Awal Kas (Rp) — Opsional
               </label>
               <input
                 id="setup-cash"
                 type="number"
                 min={0}
+                placeholder="0"
                 value={openingCash}
-                onChange={(e) => setOpeningCash(Number(e.target.value))}
+                onChange={(e) => setOpeningCash(e.target.value)}
                 className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-sky-500"
               />
             </div>
 
             <div>
               <label htmlFor="setup-bank" className="block text-xs font-medium text-slate-700 mb-1">
-                Saldo Awal Bank (Rp)
+                Saldo Awal Bank (Rp) — Opsional
               </label>
               <input
                 id="setup-bank"
                 type="number"
                 min={0}
+                placeholder="0"
                 value={openingBank}
-                onChange={(e) => setOpeningBank(Number(e.target.value))}
+                onChange={(e) => setOpeningBank(e.target.value)}
                 className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-sky-500"
               />
             </div>
+
+            <p className="sm:col-span-2 text-[11px] text-slate-500 leading-relaxed -mt-1">
+              Biarkan kosong jika saldo awal atau setoran modal pemegang saham akan diinput nanti. Jika diisi, sistem otomatis memposting jurnal seimbang (D) Kas/Bank dan (K) Modal Disetor (3101).
+            </p>
           </div>
 
           <div className="pt-2 border-t border-slate-200">

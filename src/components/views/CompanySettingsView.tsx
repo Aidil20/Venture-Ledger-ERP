@@ -1,11 +1,24 @@
 import React, { useEffect, useState } from 'react';
-import { CreditCard, ExternalLink, FileDown, FileText, Mail, Plus, ShieldCheck, Trash2 } from 'lucide-react';
+import { CreditCard, ExternalLink, FileText, Mail, Plus, ShieldCheck, Trash2 } from 'lucide-react';
 import { useErp } from '../../context/ErpContext';
 import { COMPANY_LEGAL_IDENTITY, LEGAL_ROUTE_LINKS } from '../../data/legal-documents';
 import { navigateToPath } from '../../lib/legal-navigation';
 import { PRO_MONTHLY_PRICE_IDR, formatSubscriptionExpiryID } from '../../shared/subscription';
-import { deriveCoretaxNitku22, formatIDR, normalizeCoretaxTin16 } from '../../shared/erp-engine';
-import type { AccountingStandard, EntityType, OwnerTaxType, TaxRegime } from '../../shared/erp-types';
+import {
+  UNMAPPED_CAPITAL_OWNER_LABEL,
+  computeAutoOwnershipPercentages,
+  deriveCoretaxNitku22,
+  formatIDR,
+  normalizeCoretaxTin16,
+  type OwnerDraftInput,
+} from '../../shared/erp-engine';
+import type {
+  AccountingStandard,
+  EntityType,
+  EquityRatioMode,
+  OwnerTaxType,
+  TaxRegime,
+} from '../../shared/erp-types';
 
 interface CompanySettingsViewProps {
   onOpenNewCompany: () => void;
@@ -18,11 +31,16 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
     activeCompany,
     switchCompany,
     owners,
+    effectiveOwners,
+    equityRatioMode,
+    capitalSummary,
+    accounts,
+    loadingOwners,
     updateCompany,
     saveOwners,
+    submitCapitalContribution,
     subscription,
     openPaywall,
-    openMidtransFlowDoc,
     guardProAction,
     notify,
   } = useErp();
@@ -38,8 +56,9 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
   const [npwp, setNpwp] = useState(activeCompany?.npwp ?? '');
   const [nitku, setNitku] = useState(activeCompany?.nitku ?? '');
   const [address, setAddress] = useState(activeCompany?.address ?? '');
-  const [ownerDrafts, setOwnerDrafts] = useState(
+  const [ownerDrafts, setOwnerDrafts] = useState<OwnerDraftInput[]>(
     owners.map((o) => ({
+      id: o.id,
       ownerName: o.ownerName,
       ownerTaxType: o.ownerTaxType,
       npwpOrNik: o.npwpOrNik ?? '',
@@ -48,6 +67,88 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
       capitalContribution: o.capitalContribution,
     })),
   );
+
+  const [capType, setCapType] = useState<'OPENING' | 'MANUAL'>('OPENING');
+  const [capOwnerId, setCapOwnerId] = useState<string>(() => owners[0]?.id ?? '');
+  const [capDate, setCapDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [capRefNo, setCapRefNo] = useState(
+    () => `MOD-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${Date.now().toString().slice(-3)}`,
+  );
+  const [capCash, setCapCash] = useState('');
+  const [capBank, setCapBank] = useState('');
+  const [capDesc, setCapDesc] = useState('');
+  const [capSubmitting, setCapSubmitting] = useState(false);
+  const [togglingRatioMode, setTogglingRatioMode] = useState(false);
+
+  const isAutoRatioMode = equityRatioMode === 'AUTO_FROM_CAPITAL';
+
+  const capCashNum = Math.max(0, Number(capCash) || 0);
+  const capBankNum = Math.max(0, Number(capBank) || 0);
+  const capTotalNum = capCashNum + capBankNum;
+  const capitalAccountName =
+    accounts.find((a) => a.code === '3101')?.name ?? 'Modal Disetor Pemegang Saham';
+
+  useEffect(() => {
+    if (owners.length === 0) {
+      setCapOwnerId('');
+      return;
+    }
+    if (!capOwnerId || !owners.some((o) => o.id === capOwnerId)) {
+      setCapOwnerId(owners[0].id);
+    }
+  }, [owners, capOwnerId]);
+
+  const handleToggleRatioMode = async (nextMode: EquityRatioMode) => {
+    if (nextMode === equityRatioMode) return;
+    if (!guardProAction('Ubah Metode Perhitungan Rasio Pemilik')) return;
+    setTogglingRatioMode(true);
+    try {
+      await updateCompany({ equityRatioMode: nextMode });
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Gagal mengubah mode rasio kepemilikan.');
+    } finally {
+      setTogglingRatioMode(false);
+    }
+  };
+
+  const handlePostCapital = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const selectedOwner = owners.find((o) => o.id === capOwnerId);
+    if (!selectedOwner) {
+      notify('error', 'Pilih Pemilik / Pemegang Saham dari Komposisi Pemilik terlebih dahulu.');
+      return;
+    }
+    if (capTotalNum <= 0) {
+      notify('error', 'Masukkan nominal setoran Kas (1101) atau Bank (1102) lebih dari Rp 0.');
+      return;
+    }
+    if (!guardProAction('Catat Saldo Awal & Setoran Modal')) return;
+    setCapSubmitting(true);
+    try {
+      const defaultDesc =
+        capType === 'OPENING'
+          ? `Saldo awal kas/bank dari modal disetor — ${selectedOwner.ownerName}`
+          : `Tambahan setoran modal — ${selectedOwner.ownerName}`;
+      await submitCapitalContribution({
+        entryDate: capDate,
+        referenceNo: capRefNo.trim() || `MOD-${capDate.replace(/-/g, '')}-${Math.floor(100 + Math.random() * 899)}`,
+        referenceType: capType,
+        cashAmount: capCashNum,
+        bankAmount: capBankNum,
+        description: capDesc.trim() || defaultDesc,
+        ownerId: selectedOwner.id,
+        ownerName: selectedOwner.ownerName,
+      });
+      setCapCash('');
+      setCapBank('');
+      setCapDesc('');
+      setCapRefNo(`MOD-${capDate.replace(/-/g, '')}-${Math.floor(100 + Math.random() * 899)}`);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Gagal mencatat setoran modal.');
+    } finally {
+      setCapSubmitting(false);
+    }
+  };
 
   useEffect(() => {
     if (activeCompany) {
@@ -64,6 +165,7 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
   useEffect(() => {
     setOwnerDrafts(
       owners.map((o) => ({
+        id: o.id,
         ownerName: o.ownerName,
         ownerTaxType: o.ownerTaxType,
         npwpOrNik: o.npwpOrNik ?? '',
@@ -74,71 +176,17 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
     );
   }, [owners]);
 
-  const [billingCfg, setBillingCfg] = useState<{
-    configured: boolean;
-    isProduction: boolean;
-    preCommercialMode: boolean;
-    configIssue: string | null;
-    clientKeyPrefix: string;
-    serverKeyValid: boolean;
-    clientKeyValid: boolean;
-    clientKeyKind: string;
-  } | null>(null);
-
-  const [billingFetchError, setBillingFetchError] = useState<string | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    void fetch('/api/v1/billing/config')
-      .then(async (r) => {
-        const raw = await r.text();
-        if (!r.ok) {
-          throw new Error(`Endpoint /api/v1/billing/config mengembalikan HTTP ${r.status}.`);
-        }
-        return JSON.parse(raw) as {
-          configured?: boolean;
-          isProduction?: boolean;
-          preCommercialMode?: boolean;
-          configIssue?: string | null;
-          clientKey?: string;
-          serverKeyValid?: boolean;
-          clientKeyValid?: boolean;
-          clientKeyKind?: string;
-        };
-      })
-      .then((cfg) => {
-        if (!cancelled && cfg) {
-          const ck = (cfg.clientKey ?? '').trim();
-          setBillingCfg({
-            configured: Boolean(cfg.configured),
-            isProduction: Boolean(cfg.isProduction),
-            preCommercialMode: cfg.preCommercialMode === true,
-            configIssue: cfg.configIssue ?? null,
-            clientKeyPrefix: ck ? `${ck.slice(0, 14)}••••${ck.slice(-4)}` : '',
-            serverKeyValid: Boolean(cfg.serverKeyValid),
-            clientKeyValid: Boolean(cfg.clientKeyValid),
-            clientKeyKind: cfg.clientKeyKind ?? 'EMPTY',
-          });
-          setBillingFetchError(null);
-        }
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setBillingFetchError(
-            err instanceof Error
-              ? err.message
-              : 'Endpoint /api/v1/billing/config gagal dijangkau.',
-          );
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+  const draftCapitalAmounts = ownerDrafts.map((o) =>
+    o.id ? Number(capitalSummary.byOwnerId[o.id] ?? 0) : 0,
+  );
+  const autoDraftBreakdown = computeAutoOwnershipPercentages(draftCapitalAmounts);
+  const totalDraftPct = isAutoRatioMode
+    ? autoDraftBreakdown.percentages.reduce((s, p) => s + p, 0)
+    : ownerDrafts.reduce((s, o) => s + (Number(o.profitSharePercentage) || 0), 0);
 
   const tinPreview = normalizeCoretaxTin16(npwp);
   const nitkuPreview = deriveCoretaxNitku22(tinPreview.tin16, nitku);
-  const totalPct = ownerDrafts.reduce((s, o) => s + Number(o.profitSharePercentage || 0), 0);
+  const effectivePctValid = isAutoRatioMode || Math.abs(totalDraftPct - 100) <= 0.05;
 
   const handleSaveCompany = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -154,11 +202,29 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
     e.preventDefault();
     if (!guardProAction('Ubah Komposisi Pemilik / Sekutu')) return;
     try {
-      await saveOwners(ownerDrafts);
+      const payloadToSave = isAutoRatioMode
+        ? ownerDrafts.map((draft, idx) => ({
+            ...draft,
+            capitalContribution: draftCapitalAmounts[idx] ?? 0,
+            profitSharePercentage:
+              autoDraftBreakdown.totalCapital > 0
+                ? autoDraftBreakdown.percentages[idx] ?? 0
+                : Number(draft.profitSharePercentage) || 0,
+          }))
+        : ownerDrafts.map((draft, idx) => ({
+            ...draft,
+            capitalContribution: draftCapitalAmounts[idx] ?? 0,
+          }));
+      await saveOwners(payloadToSave);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Gagal menyimpan daftar pemilik.');
     }
   };
+
+  const effectiveTotalCapitalMapped = effectiveOwners.reduce(
+    (s, o) => s + (Number(o.capitalContribution) || 0),
+    0,
+  );
 
   return (
     <div className="space-y-6">
@@ -221,110 +287,6 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
                 ? `Perpanjang +30 Hari (${formatIDR(PRO_MONTHLY_PRICE_IDR)})`
                 : `Aktifkan Paket Pro (${formatIDR(PRO_MONTHLY_PRICE_IDR)})`}
             </button>
-          </div>
-        </section>
-      )}
-
-      {activeCompany && (
-        <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-          <div className="px-6 py-4 border-b border-slate-200 bg-slate-50 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-            <div className="flex items-start sm:items-center gap-2.5 min-w-0 flex-1">
-              <FileDown className="w-4 h-4 text-sky-600 shrink-0 mt-0.5 sm:mt-0" />
-              <div className="min-w-0">
-                <h2 className="text-sm font-semibold text-slate-900">
-                  Integrasi Pembayaran Midtrans &amp; Dokumen Onboarding
-                </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  {billingCfg?.preCommercialMode
-                    ? 'Simulasikan alur checkout Midtrans Snap step-by-step dan ekspor dokumen PDF flow transaksi.'
-                    : billingCfg?.configured
-                    ? `Terhubung ke Midtrans ${billingCfg.isProduction ? 'Production' : 'Sandbox'} Snap menggunakan Server Key & Client Key server.`
-                    : 'Mode Midtrans Sandbox aktif — membutuhkan MIDTRANS_SERVER_KEY (SB-Mid-server-...) & MIDTRANS_CLIENT_KEY (SB-Mid-client-...) di Secrets server.'}
-                </p>
-              </div>
-            </div>
-            <span
-              className={`px-2.5 py-1 text-[11px] font-semibold border rounded whitespace-nowrap shrink-0 self-start sm:self-center ${
-                billingCfg?.configured
-                  ? 'bg-emerald-100 text-emerald-900 border-emerald-200'
-                  : 'bg-amber-100 text-amber-900 border-amber-200'
-              }`}
-            >
-              {billingCfg?.preCommercialMode
-                ? 'Mode Pra-Komersial Aktif'
-                : billingCfg?.configured
-                ? billingCfg.isProduction
-                  ? 'Midtrans Production Aktif'
-                  : 'Mode Sandbox Aktif'
-                : 'Sandbox · Menunggu Kunci'}
-            </span>
-          </div>
-          <div className="p-6 space-y-4">
-            {billingFetchError && (
-              <div className="p-3.5 rounded-md bg-red-50 border border-red-200 text-xs text-red-900 leading-relaxed">
-                <strong>Gangguan API Server Billing:</strong> {billingFetchError} Pastikan fungsi serverless <code className="font-mono">/api</code> dan Environment Variables hosting sudah aktif.
-              </div>
-            )}
-            {billingCfg && !billingCfg.preCommercialMode && billingCfg.configIssue && (
-              <div className="p-3.5 rounded-md bg-amber-50 border border-amber-200 text-xs text-amber-950 leading-relaxed space-y-2">
-                <div>
-                  <strong>Status Kredensial Midtrans Sandbox:</strong> {billingCfg.configIssue}
-                </div>
-                <div className="flex flex-wrap gap-3 text-[11px] pt-1">
-                  <span className={billingCfg.serverKeyValid ? 'text-emerald-800 font-semibold' : 'text-red-700 font-semibold'}>
-                    MIDTRANS_SERVER_KEY: {billingCfg.serverKeyValid ? '✓ Valid (SB-Mid-server-...)' : '✕ Wajib SB-Mid-server-...'}
-                  </span>
-                  <span className={billingCfg.clientKeyValid ? 'text-emerald-800 font-semibold' : 'text-red-700 font-semibold'}>
-                    MIDTRANS_CLIENT_KEY:{' '}
-                    {billingCfg.clientKeyValid
-                      ? '✓ Valid (SB-Mid-client-...)'
-                      : billingCfg.clientKeyKind === 'SANDBOX_SERVER' || billingCfg.clientKeyKind === 'PRODUCTION_SERVER'
-                      ? '✕ Masih berisi Server Key (wajib SB-Mid-client-...)'
-                      : '✕ Wajib SB-Mid-client-...'}
-                  </span>
-                </div>
-              </div>
-            )}
-            {billingCfg && !billingCfg.preCommercialMode && billingCfg.configured && (
-              <div className="p-3.5 rounded-md bg-emerald-50 border border-emerald-200 text-xs text-emerald-950 flex flex-wrap items-center justify-between gap-2">
-                <span>
-                  <strong>Client Key Terpasang:</strong>{' '}
-                  <code className="font-mono">{billingCfg.clientKeyPrefix}</code>
-                </span>
-                <span className="font-mono text-[11px] text-emerald-800">
-                  Endpoint: {billingCfg.isProduction ? 'app.midtrans.com' : 'app.sandbox.midtrans.com'}
-                </span>
-              </div>
-            )}
-            <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-              <p className="text-xs text-slate-600 leading-relaxed max-w-2xl">
-                {billingCfg?.configured
-                  ? 'Klik tombol checkout di samping untuk menguji pembayaran Midtrans Sandbox Snap nyata (QRIS, VA BCA/Mandiri, GoPay, Kartu) setelah masuk dengan Google, atau ekspor dokumen PDF flow transaksi.'
-                  : 'Setelah masuk dengan Google dan mengisi Client Key & Server Key Sandbox (SB-Mid-...) di Secrets server, tombol checkout akan membuka popup Midtrans Sandbox Snap secara langsung.'}
-              </p>
-              <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => openPaywall('Checkout Midtrans Sandbox')}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-sky-600 hover:bg-sky-700 rounded-md whitespace-nowrap shrink-0"
-                >
-                  <CreditCard className="w-3.5 h-3.5" />
-                  {billingCfg?.configured
-                    ? billingCfg.isProduction
-                      ? 'Buka Checkout Midtrans Live'
-                      : 'Uji Checkout Midtrans Sandbox'
-                    : 'Buka Checkout Midtrans'}
-                </button>
-                <button
-                  type="button"
-                  onClick={openMidtransFlowDoc}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-md whitespace-nowrap shrink-0"
-                >
-                  <FileDown className="w-3.5 h-3.5" />
-                  Buat Dokumen Flow Transaksi (PDF)
-                </button>
-              </div>
-            </div>
           </div>
         </section>
       )}
@@ -496,132 +458,508 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
       </section>
 
       <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-        <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
-          <div>
-            <h3 className="text-sm font-semibold text-slate-900">Komposisi Pemilik / Sekutu</h3>
-            <p className="text-xs text-slate-500">
-              Total rasio bagi hasil:{' '}
-              <span
-                className={`font-mono font-semibold ${
-                  Math.abs(totalPct - 100) < 0.05 ? 'text-emerald-700' : 'text-red-600'
-                }`}
-              >
-                {totalPct.toFixed(2)}%
-              </span>
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() =>
-              setOwnerDrafts((prev) => [
-                ...prev,
-                {
-                  ownerName: '',
-                  ownerTaxType: 'WP_OP',
-                  npwpOrNik: '',
-                  role: 'Pemegang Saham',
-                  profitSharePercentage: 0,
-                  capitalContribution: 0,
-                },
-              ])
-            }
-            className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-sky-700 bg-sky-50 hover:bg-sky-100 rounded-md"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            Tambah Pemilik
-          </button>
-        </div>
-
-        <form onSubmit={handleSaveOwners} className="p-6 space-y-3">
-          {ownerDrafts.map((o, idx) => (
-            <div key={idx} className="grid grid-cols-12 gap-2.5 items-center">
-              <input
-                type="text"
-                required
-                placeholder="Nama pemilik"
-                value={o.ownerName}
-                onChange={(e) =>
-                  setOwnerDrafts((prev) =>
-                    prev.map((row, i) => (i === idx ? { ...row, ownerName: e.target.value } : row)),
-                  )
-                }
-                className="col-span-3 px-2.5 py-2 text-xs border border-slate-300 rounded-md"
-              />
-              <select
-                aria-label={`Status pajak ${idx + 1}`}
-                value={o.ownerTaxType}
-                onChange={(e) =>
-                  setOwnerDrafts((prev) =>
-                    prev.map((row, i) =>
-                      i === idx ? { ...row, ownerTaxType: e.target.value as OwnerTaxType } : row,
-                    ),
-                  )
-                }
-                className="col-span-2 px-2 py-2 text-xs border border-slate-300 rounded-md bg-white"
-              >
-                <option value="WP_OP">WP Orang Pribadi</option>
-                <option value="WP_BADAN">WP Badan DN</option>
-              </select>
-              <input
-                type="text"
-                placeholder="NIK / NPWP 16 Digit"
-                aria-label={`NIK atau NPWP pemilik ${idx + 1}`}
-                value={o.npwpOrNik}
-                onChange={(e) =>
-                  setOwnerDrafts((prev) =>
-                    prev.map((row, i) => (i === idx ? { ...row, npwpOrNik: e.target.value } : row)),
-                  )
-                }
-                className="col-span-3 px-2 py-2 text-xs font-mono border border-slate-300 rounded-md"
-              />
-              <input
-                type="text"
-                placeholder="Peran"
-                value={o.role}
-                onChange={(e) =>
-                  setOwnerDrafts((prev) =>
-                    prev.map((row, i) => (i === idx ? { ...row, role: e.target.value } : row)),
-                  )
-                }
-                className="col-span-2 px-2 py-2 text-xs border border-slate-300 rounded-md"
-              />
-              <input
-                type="number"
-                min={0}
-                max={100}
-                step="0.01"
-                aria-label={`Persentase bagi hasil ${idx + 1}`}
-                value={o.profitSharePercentage}
-                onChange={(e) =>
-                  setOwnerDrafts((prev) =>
-                    prev.map((row, i) =>
-                      i === idx ? { ...row, profitSharePercentage: Number(e.target.value) } : row,
-                    ),
-                  )
-                }
-                className="col-span-1 px-2 py-2 text-xs font-mono tabular-nums border border-slate-300 rounded-md"
-              />
-              <button
-                type="button"
-                disabled={ownerDrafts.length <= 1}
-                aria-label={`Hapus pemilik ${idx + 1}`}
-                onClick={() => setOwnerDrafts((prev) => prev.filter((_, i) => i !== idx))}
-                className="col-span-1 flex justify-center p-1.5 text-slate-400 hover:text-red-600 disabled:opacity-30"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-              </button>
+        <div className="px-4 sm:px-6 py-4 border-b border-slate-200 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+            <div className="space-y-1">
+              <h3 className="text-sm font-semibold text-slate-900">Komposisi Pemilik / Sekutu</h3>
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
+                <span>
+                  Total modal terpetakan:{' '}
+                  <strong className="font-mono tabular-nums text-slate-900">
+                    {formatIDR(effectiveTotalCapitalMapped)}
+                  </strong>
+                </span>
+                <span>
+                  Total rasio bagi hasil:{' '}
+                  <strong
+                    className={`font-mono tabular-nums ${
+                      Math.abs(totalDraftPct - 100) <= 0.05
+                        ? 'text-emerald-700'
+                        : isAutoRatioMode && totalDraftPct === 0
+                        ? 'text-amber-700'
+                        : 'text-red-600'
+                    }`}
+                  >
+                    {totalDraftPct.toFixed(2)}%
+                  </strong>
+                </span>
+              </div>
             </div>
-          ))}
-          <div className="pt-2">
             <button
-              type="submit"
-              disabled={Math.abs(totalPct - 100) > 0.05}
-              className="px-5 py-2 text-xs font-semibold text-white bg-sky-600 hover:bg-sky-700 disabled:opacity-50 rounded-md"
+              type="button"
+              disabled={loadingOwners && ownerDrafts.length === 0}
+              onClick={() =>
+                setOwnerDrafts((prev) => [
+                  ...prev,
+                  {
+                    ownerName: '',
+                    ownerTaxType: 'WP_OP',
+                    npwpOrNik: '',
+                    role: 'Pemegang Saham',
+                    profitSharePercentage: 0,
+                    capitalContribution: 0,
+                  },
+                ])
+              }
+              className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3.5 py-2 text-sm font-medium text-sky-700 bg-sky-50 hover:bg-sky-100 disabled:opacity-50 rounded-md whitespace-nowrap self-start sm:self-auto"
             >
-              Simpan Komposisi Pemilik
+              <Plus className="w-4 h-4" />
+              Tambah Pemilik
             </button>
           </div>
+
+          <div
+            role="group"
+            aria-label="Metode perhitungan persentase kepemilikan"
+            className="grid grid-cols-1 sm:grid-cols-2 gap-2 p-1 bg-slate-100 border border-slate-200 rounded-md"
+          >
+            <button
+              type="button"
+              disabled={togglingRatioMode}
+              onClick={() => handleToggleRatioMode('AUTO_FROM_CAPITAL')}
+              className={`min-h-[40px] px-3 py-2 text-sm font-medium rounded transition-colors text-left sm:text-center ${
+                isAutoRatioMode
+                  ? 'bg-white text-sky-800 border border-sky-200 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900 border border-transparent'
+              }`}
+            >
+              Hitung otomatis dari modal disetor (Rp)
+            </button>
+            <button
+              type="button"
+              disabled={togglingRatioMode}
+              onClick={() => handleToggleRatioMode('CUSTOM_PERCENT')}
+              className={`min-h-[40px] px-3 py-2 text-sm font-medium rounded transition-colors text-left sm:text-center ${
+                !isAutoRatioMode
+                  ? 'bg-white text-sky-800 border border-sky-200 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900 border border-transparent'
+              }`}
+            >
+              Rasio bagi hasil kustom (%)
+            </button>
+          </div>
+
+          {capitalSummary.totalUnmapped > 0 && (
+            <div className="p-3 rounded-md bg-amber-50 border border-amber-200 text-xs text-amber-900">
+              Terdapat{' '}
+              <strong className="font-mono tabular-nums">
+                {formatIDR(capitalSummary.totalUnmapped)}
+              </strong>{' '}
+              setoran modal lama (3101) dengan label{' '}
+              <strong>{UNMAPPED_CAPITAL_OWNER_LABEL}</strong> yang belum terpetakan ke pemilik
+              tertentu. Nominal tersebut tidak dimasukkan ke perhitungan persentase otomatis hingga
+              ada setoran yang dipetakan.
+            </div>
+          )}
+        </div>
+
+        {loadingOwners && ownerDrafts.length === 0 ? (
+          <div className="p-6 text-sm text-slate-500">
+            Memuat data komposisi pemilik / sekutu...
+          </div>
+        ) : (
+          <form onSubmit={handleSaveOwners} className="p-4 sm:p-6 space-y-4">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {ownerDrafts.map((o, idx) => {
+                const ownerCapital = draftCapitalAmounts[idx] ?? 0;
+                const autoPct = autoDraftBreakdown.percentages[idx] ?? 0;
+                const effectiveDisplayPct = isAutoRatioMode
+                  ? autoPct
+                  : Number(o.profitSharePercentage) || 0;
+
+                return (
+                  <article
+                    key={o.id ?? `draft-${idx}`}
+                    className="p-4 border border-slate-200 rounded-lg bg-slate-50/50 space-y-3"
+                  >
+                    {/* Baris 1: Nama Pemilik (full width) + tombol hapus kanan atas */}
+                    <div className="flex items-end gap-2">
+                      <div className="flex-1 min-w-0">
+                        <label
+                          htmlFor={`owner-name-${idx}`}
+                          className="block text-sm font-medium text-slate-700 mb-1"
+                        >
+                          Nama Pemilik
+                        </label>
+                        <input
+                          id={`owner-name-${idx}`}
+                          type="text"
+                          required
+                          placeholder="Nama lengkap pemilik / badan"
+                          value={o.ownerName}
+                          onChange={(e) =>
+                            setOwnerDrafts((prev) =>
+                              prev.map((row, i) =>
+                                i === idx ? { ...row, ownerName: e.target.value } : row,
+                              ),
+                            )
+                          }
+                          className="w-full min-h-[40px] px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        disabled={ownerDrafts.length <= 1}
+                        aria-label={`Hapus pemilik ${idx + 1}`}
+                        onClick={() => setOwnerDrafts((prev) => prev.filter((_, i) => i !== idx))}
+                        className="shrink-0 w-10 h-10 flex items-center justify-center text-slate-500 hover:text-red-600 hover:bg-red-50 border border-slate-200 bg-white rounded-md disabled:opacity-35"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+
+                    {/* Baris 2: Jenis (Orang/Badan) + NIK/NPWP (grid 2 kolom) */}
+                    <div className="grid grid-cols-2 gap-3">
+                      <div className="min-w-0">
+                        <label
+                          htmlFor={`owner-type-${idx}`}
+                          className="block text-sm font-medium text-slate-700 mb-1"
+                        >
+                          Jenis
+                        </label>
+                        <select
+                          id={`owner-type-${idx}`}
+                          aria-label={`Status pajak ${idx + 1}`}
+                          value={o.ownerTaxType}
+                          onChange={(e) =>
+                            setOwnerDrafts((prev) =>
+                              prev.map((row, i) =>
+                                i === idx
+                                  ? { ...row, ownerTaxType: e.target.value as OwnerTaxType }
+                                  : row,
+                              ),
+                            )
+                          }
+                          className="w-full min-h-[40px] px-2.5 py-2 text-sm text-slate-900 border border-slate-300 rounded-md bg-white"
+                        >
+                          <option value="WP_OP">Orang Pribadi</option>
+                          <option value="WP_BADAN">Badan DN</option>
+                        </select>
+                      </div>
+                      <div className="min-w-0">
+                        <label
+                          htmlFor={`owner-nik-${idx}`}
+                          className="block text-sm font-medium text-slate-700 mb-1"
+                        >
+                          NIK / NPWP
+                        </label>
+                        <input
+                          id={`owner-nik-${idx}`}
+                          type="text"
+                          placeholder="16 digit"
+                          aria-label={`NIK atau NPWP pemilik ${idx + 1}`}
+                          value={o.npwpOrNik}
+                          onChange={(e) =>
+                            setOwnerDrafts((prev) =>
+                              prev.map((row, i) =>
+                                i === idx ? { ...row, npwpOrNik: e.target.value } : row,
+                              ),
+                            )
+                          }
+                          className="w-full min-h-[40px] px-3 py-2 text-sm font-mono text-slate-900 bg-white border border-slate-300 rounded-md"
+                        />
+                      </div>
+                    </div>
+
+                    {/* Baris 3: Jabatan/Peran + Modal Disetor (Rp) & badge % */}
+                    <div className="space-y-3 pt-1">
+                      <div>
+                        <label
+                          htmlFor={`owner-role-${idx}`}
+                          className="block text-sm font-medium text-slate-700 mb-1"
+                        >
+                          Jabatan / Peran
+                        </label>
+                        <input
+                          id={`owner-role-${idx}`}
+                          type="text"
+                          placeholder="Mis. Direktur / Pemegang Saham"
+                          value={o.role}
+                          onChange={(e) =>
+                            setOwnerDrafts((prev) =>
+                              prev.map((row, i) =>
+                                i === idx ? { ...row, role: e.target.value } : row,
+                              ),
+                            )
+                          }
+                          className="w-full min-h-[40px] px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md"
+                        />
+                      </div>
+
+                      <div className="p-3 bg-white border border-slate-200 rounded-md flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                        <div className="min-w-0">
+                          <span className="block text-xs font-medium text-slate-500">
+                            Modal Disetor (Rp)
+                          </span>
+                          <span className="block text-sm font-semibold font-mono tabular-nums text-slate-900 break-words">
+                            {formatIDR(ownerCapital)}
+                          </span>
+                        </div>
+
+                        {isAutoRatioMode ? (
+                          <div className="sm:text-right shrink-0">
+                            <span className="block text-xs font-medium text-slate-500">
+                              Otomatis
+                            </span>
+                            <span
+                              data-testid={`owner-auto-pct-${idx}`}
+                              className="inline-flex items-center px-2.5 py-1 mt-0.5 text-sm font-semibold font-mono tabular-nums text-sky-800 bg-sky-50 border border-sky-200 rounded"
+                            >
+                              {effectiveDisplayPct.toFixed(2)}%
+                            </span>
+                          </div>
+                        ) : (
+                          <div className="sm:w-32 shrink-0">
+                            <label
+                              htmlFor={`owner-pct-${idx}`}
+                              className="block text-xs font-medium text-slate-600 mb-1"
+                            >
+                              Rasio Kustom (%)
+                            </label>
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                id={`owner-pct-${idx}`}
+                                type="number"
+                                min={0}
+                                max={100}
+                                step="0.01"
+                                aria-label={`Persentase bagi hasil ${idx + 1}`}
+                                value={o.profitSharePercentage}
+                                onChange={(e) =>
+                                  setOwnerDrafts((prev) =>
+                                    prev.map((row, i) =>
+                                      i === idx
+                                        ? { ...row, profitSharePercentage: Number(e.target.value) }
+                                        : row,
+                                    ),
+                                  )
+                                }
+                                className="w-full min-h-[40px] px-2.5 py-2 text-sm font-mono tabular-nums text-slate-900 bg-white border border-slate-300 rounded-md"
+                              />
+                              <span className="text-sm font-medium text-slate-600">%</span>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+
+            {!isAutoRatioMode && !effectivePctValid && (
+              <p className="text-sm text-red-600">
+                Total rasio bagi hasil kustom wajib tepat 100.00% (saat ini{' '}
+                {totalDraftPct.toFixed(2)}%).
+              </p>
+            )}
+
+            <div className="pt-1">
+              <button
+                type="submit"
+                disabled={loadingOwners || !effectivePctValid}
+                className="w-full sm:w-auto min-h-[42px] px-5 py-2.5 text-sm font-semibold text-white bg-sky-600 hover:bg-sky-700 disabled:opacity-50 rounded-md"
+              >
+                Simpan Komposisi Pemilik
+              </button>
+            </div>
+          </form>
+        )}
+      </section>
+
+      <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+        <div className="px-4 sm:px-6 py-4 border-b border-slate-200">
+          <h3 className="text-sm font-semibold text-slate-900">
+            Saldo Awal &amp; Setoran Modal Pemegang Saham (3101)
+          </h3>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Catat saldo awal kas/bank berdasarkan modal disetor atau tambahan modal sesuai prinsip akuntansi double-entry.
+          </p>
+        </div>
+
+        <form onSubmit={handlePostCapital} className="p-4 sm:p-6 space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            <div>
+              <label htmlFor="cap-type" className="block text-sm font-medium text-slate-700 mb-1">
+                Jenis Pencatatan
+              </label>
+              <select
+                id="cap-type"
+                value={capType}
+                onChange={(e) => setCapType(e.target.value as 'OPENING' | 'MANUAL')}
+                className="w-full min-h-[40px] px-3 py-2 text-sm text-slate-900 border border-slate-300 rounded-md bg-white"
+              >
+                <option value="OPENING">Saldo Awal (Modal Disetor)</option>
+                <option value="MANUAL">Tambahan Modal Disetor (Pendanaan)</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="cap-owner" className="block text-sm font-medium text-slate-700 mb-1">
+                Pemilik / Pemegang Saham <span className="text-red-600">*</span>
+              </label>
+              <select
+                id="cap-owner"
+                required
+                value={capOwnerId}
+                onChange={(e) => setCapOwnerId(e.target.value)}
+                disabled={owners.length === 0}
+                className="w-full min-h-[40px] px-3 py-2 text-sm text-slate-900 border border-slate-300 rounded-md bg-white disabled:bg-slate-100"
+              >
+                {owners.length === 0 ? (
+                  <option value="">Belum ada pemilik tersimpan</option>
+                ) : (
+                  owners.map((owner) => (
+                    <option key={owner.id} value={owner.id}>
+                      {owner.ownerName} ({owner.role})
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="cap-date" className="block text-sm font-medium text-slate-700 mb-1">
+                Tanggal
+              </label>
+              <input
+                id="cap-date"
+                type="date"
+                required
+                value={capDate}
+                onChange={(e) => setCapDate(e.target.value)}
+                className="w-full min-h-[40px] px-3 py-2 text-sm font-mono text-slate-900 border border-slate-300 rounded-md"
+              />
+            </div>
+            <div>
+              <label htmlFor="cap-ref" className="block text-sm font-medium text-slate-700 mb-1">
+                No. Bukti
+              </label>
+              <input
+                id="cap-ref"
+                type="text"
+                required
+                value={capRefNo}
+                onChange={(e) => setCapRefNo(e.target.value)}
+                className="w-full min-h-[40px] px-3 py-2 text-sm font-mono text-slate-900 border border-slate-300 rounded-md"
+              />
+            </div>
+            <div>
+              <label htmlFor="cap-cash" className="block text-sm font-medium text-slate-700 mb-1">
+                Kas Tunai — 1101 (Rp)
+              </label>
+              <input
+                id="cap-cash"
+                type="number"
+                min={0}
+                placeholder="0"
+                value={capCash}
+                onChange={(e) => setCapCash(e.target.value)}
+                className="w-full min-h-[40px] px-3 py-2 text-sm font-mono tabular-nums text-slate-900 border border-slate-300 rounded-md"
+              />
+            </div>
+            <div>
+              <label htmlFor="cap-bank" className="block text-sm font-medium text-slate-700 mb-1">
+                Bank Operasional — 1102 (Rp)
+              </label>
+              <input
+                id="cap-bank"
+                type="number"
+                min={0}
+                placeholder="0"
+                value={capBank}
+                onChange={(e) => setCapBank(e.target.value)}
+                className="w-full min-h-[40px] px-3 py-2 text-sm font-mono tabular-nums text-slate-900 border border-slate-300 rounded-md"
+              />
+            </div>
+            <div className="sm:col-span-2 lg:col-span-3">
+              <label htmlFor="cap-desc" className="block text-sm font-medium text-slate-700 mb-1">
+                Keterangan / Sumber Modal
+              </label>
+              <input
+                id="cap-desc"
+                type="text"
+                placeholder="Mis. Setoran modal awal pemegang saham"
+                value={capDesc}
+                onChange={(e) => setCapDesc(e.target.value)}
+                className="w-full min-h-[40px] px-3 py-2 text-sm text-slate-900 border border-slate-300 rounded-md"
+              />
+            </div>
+          </div>
+
+          {capTotalNum > 0 && (
+            <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-md text-xs font-mono tabular-nums text-slate-700 flex flex-wrap gap-x-4 gap-y-1">
+              {capCashNum > 0 && <span>(D) 1101 Kas Operasional {formatIDR(capCashNum)}</span>}
+              {capBankNum > 0 && <span>(D) 1102 Bank Operasional {formatIDR(capBankNum)}</span>}
+              <span className="text-sky-800 font-semibold">
+                (K) 3101 {capitalAccountName} {formatIDR(capTotalNum)}
+              </span>
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={capSubmitting || capTotalNum <= 0 || !capOwnerId}
+            className="w-full sm:w-auto min-h-[42px] px-5 py-2.5 text-sm font-semibold text-white bg-sky-600 hover:bg-sky-700 disabled:opacity-50 rounded-md"
+          >
+            {capSubmitting
+              ? 'Memposting Jurnal...'
+              : capType === 'OPENING'
+              ? 'Posting Saldo Awal Modal'
+              : 'Posting Tambahan Modal'}
+          </button>
         </form>
+
+        <div className="border-t border-slate-200 px-4 sm:px-6 py-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-600">
+              Riwayat Setoran Modal Tercatat (3101)
+            </h4>
+            <span className="text-xs font-mono tabular-nums text-slate-700">
+              Total: <strong>{formatIDR(capitalSummary.totalAll)}</strong>
+            </span>
+          </div>
+
+          {capitalSummary.entries.length === 0 ? (
+            <p className="text-xs text-slate-500">
+              Belum ada transaksi saldo awal atau tambahan modal disetor (3101).
+            </p>
+          ) : (
+            <div className="divide-y divide-slate-200 border border-slate-200 rounded-md overflow-hidden">
+              {capitalSummary.entries.slice(0, 10).map((item) => (
+                <div
+                  key={item.journalId}
+                  className="p-3 bg-white flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs"
+                >
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono text-slate-500">{item.entryDate}</span>
+                      <span className="font-mono font-semibold text-slate-800">
+                        {item.referenceNo}
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded border text-[11px] font-medium ${
+                          item.isMapped
+                            ? 'bg-sky-50 border-sky-200 text-sky-800'
+                            : 'bg-amber-50 border-amber-200 text-amber-800'
+                        }`}
+                      >
+                        {item.ownerName}
+                      </span>
+                    </div>
+                    <p className="text-slate-600 break-words">{item.description}</p>
+                  </div>
+                  <div className="sm:text-right shrink-0">
+                    <div className="text-sm font-semibold font-mono tabular-nums text-slate-900">
+                      {formatIDR(item.totalAmount)}
+                    </div>
+                    <div className="text-[11px] text-slate-500 font-mono tabular-nums">
+                      {item.referenceType === 'OPENING' ? 'Saldo Awal' : 'Tambahan Modal'}
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       </section>
 
       <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">

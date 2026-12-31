@@ -83,6 +83,10 @@
         "fiscalYearStartMonth": {
           "type": "integer"
         },
+        "equityRatioMode": {
+          "type": "string",
+          "enum": ["AUTO_FROM_CAPITAL", "CUSTOM_PERCENT"]
+        },
         "subscription": {
           "type": "object",
           "properties": {
@@ -517,6 +521,16 @@
         "lines": {
           "type": "array",
           "description": "Baris debit/kredit jurnal (2 sampai 50 item)."
+        },
+        "capitalOwnerId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "capitalOwnerName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120
         },
         "createdAt": {
           "type": "string",

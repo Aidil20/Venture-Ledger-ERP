@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDownLeft,
@@ -11,6 +11,7 @@ import {
   Save,
 } from 'lucide-react';
 import { useErp } from '../../context/ErpContext';
+import type { FirestoreCursor } from '../../lib/firestore-service';
 import { downloadStockMutationPdf } from '../../lib/pdf-export';
 import {
   STOCK_REASON_LABELS,
@@ -19,12 +20,16 @@ import {
   computeDailyStockMutationReport,
   computeFifoConsumption,
   formatIDR,
+  mergePaginatedById,
+  paginateItems,
 } from '../../shared/erp-engine';
 import type {
   PaymentMethod,
   StockMovementDirection,
   StockMovementReason,
+  StockMovementRecord,
 } from '../../shared/erp-types';
+import { PaginationBar } from '../PaginationBar';
 
 type InventoryTab = 'movement' | 'stock' | 'mutations';
 
@@ -44,6 +49,7 @@ const OUT_REASONS: StockMovementReason[] = [
 
 export const InventoryManagementView: React.FC = () => {
   const {
+    mode,
     activeCompany,
     items,
     batches,
@@ -56,9 +62,15 @@ export const InventoryManagementView: React.FC = () => {
     updateInventoryItem,
     submitStockMovement,
     exportStockMutationsCsv,
+    hasMoreItems,
+    loadingMoreItems,
+    loadMoreItems,
+    loadingStockMovements,
     hasMoreStockMovements,
     loadingMoreStockMovements,
     loadMoreStockMovements,
+    ensureAllStockMovementsLoaded,
+    queryStockMovementsPage,
     setActiveNav,
     guardProAction,
     notify,
@@ -95,11 +107,137 @@ export const InventoryManagementView: React.FC = () => {
   const [newSellPrice, setNewSellPrice] = useState(50000);
   const [newReorder, setNewReorder] = useState(10);
 
-  // Daily mutation report filter state
-  const [startDate, setStartDate] = useState<string>(`${fiscalYear}-01-01`);
-  const [endDate, setEndDate] = useState<string>(`${fiscalYear}-12-31`);
+  // Daily mutation report filter & pagination state
+  const defaultStartDate = `${fiscalYear}-01-01`;
+  const defaultEndDate = `${fiscalYear}-12-31`;
+  const [startDate, setStartDate] = useState<string>(defaultStartDate);
+  const [endDate, setEndDate] = useState<string>(defaultEndDate);
   const [filterItemId, setFilterItemId] = useState<string>('ALL');
   const [filterDirection, setFilterDirection] = useState<'ALL' | StockMovementDirection>('ALL');
+  const [rekapPage, setRekapPage] = useState<number>(1);
+  const [rekapPageSize, setRekapPageSize] = useState<number>(15);
+  const [detailPage, setDetailPage] = useState<number>(1);
+  const [detailPageSize, setDetailPageSize] = useState<number>(15);
+
+  // Server-filtered stock movement cursor cache when filters are active in auth mode while archive is partial
+  const [filteredServerMovements, setFilteredServerMovements] = useState<StockMovementRecord[]>([]);
+  const [filteredServerHasMore, setFilteredServerHasMore] = useState<boolean>(false);
+  const [loadingFilteredMovements, setLoadingFilteredMovements] = useState<boolean>(false);
+  const filteredMovementCursorRef = useRef<FirestoreCursor>(null);
+  const activeMovementFilterKeyRef = useRef<string>('');
+
+  const hasCustomMutationFilter =
+    filterItemId !== 'ALL' ||
+    filterDirection !== 'ALL' ||
+    startDate !== defaultStartDate ||
+    endDate !== defaultEndDate;
+
+  const useServerMovementPagination =
+    tab === 'mutations' &&
+    mode === 'auth' &&
+    hasMoreStockMovements &&
+    hasCustomMutationFilter;
+
+  const latestMovementId = stockMovements[0]?.id ?? '';
+  const serverMovementFilterKey = useServerMovementPagination
+    ? `${activeCompany?.id ?? ''}:${startDate}:${endDate}:${filterItemId}:${filterDirection}:${detailPageSize}:${latestMovementId}`
+    : '';
+
+  useEffect(() => {
+    if (!useServerMovementPagination || !serverMovementFilterKey) {
+      activeMovementFilterKeyRef.current = '';
+      filteredMovementCursorRef.current = null;
+      setFilteredServerMovements([]);
+      setFilteredServerHasMore(false);
+      return;
+    }
+
+    let cancelled = false;
+    activeMovementFilterKeyRef.current = serverMovementFilterKey;
+    filteredMovementCursorRef.current = null;
+    setFilteredServerMovements([]);
+    setLoadingFilteredMovements(true);
+
+    void queryStockMovementsPage({
+      itemId: filterItemId,
+      direction: filterDirection,
+      startDate,
+      endDate,
+      cursor: null,
+      pageSize: detailPageSize,
+    })
+      .then((res) => {
+        if (cancelled || activeMovementFilterKeyRef.current !== serverMovementFilterKey) return;
+        setFilteredServerMovements(res.items);
+        filteredMovementCursorRef.current = res.nextCursor;
+        setFilteredServerHasMore(res.hasMore);
+      })
+      .finally(() => {
+        if (!cancelled && activeMovementFilterKeyRef.current === serverMovementFilterKey) {
+          setLoadingFilteredMovements(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    useServerMovementPagination,
+    serverMovementFilterKey,
+    filterItemId,
+    filterDirection,
+    startDate,
+    endDate,
+    detailPageSize,
+    queryStockMovementsPage,
+  ]);
+
+  const loadNextFilteredMovementsPage = useCallback(async () => {
+    if (
+      !useServerMovementPagination ||
+      !filteredMovementCursorRef.current ||
+      loadingFilteredMovements
+    ) {
+      return;
+    }
+    const keySnapshot = serverMovementFilterKey;
+    setLoadingFilteredMovements(true);
+    try {
+      const res = await queryStockMovementsPage({
+        itemId: filterItemId,
+        direction: filterDirection,
+        startDate,
+        endDate,
+        cursor: filteredMovementCursorRef.current,
+        pageSize: detailPageSize,
+      });
+      if (activeMovementFilterKeyRef.current !== keySnapshot) return;
+      setFilteredServerMovements((prev) => mergePaginatedById(prev, res.items));
+      filteredMovementCursorRef.current = res.nextCursor;
+      setFilteredServerHasMore(res.hasMore);
+      setDetailPage((p) => p + 1);
+    } finally {
+      if (activeMovementFilterKeyRef.current === keySnapshot) {
+        setLoadingFilteredMovements(false);
+      }
+    }
+  }, [
+    useServerMovementPagination,
+    loadingFilteredMovements,
+    serverMovementFilterKey,
+    queryStockMovementsPage,
+    filterItemId,
+    filterDirection,
+    startDate,
+    endDate,
+    detailPageSize,
+  ]);
+
+  const loadNextUnfilteredMovementsPage = useCallback(async () => {
+    if (!hasMoreStockMovements || loadingMoreStockMovements) return;
+    await loadMoreStockMovements();
+    setDetailPage((p) => p + 1);
+  }, [hasMoreStockMovements, loadingMoreStockMovements, loadMoreStockMovements]);
 
   const activeItemId = selectedItemId || items[0]?.id || '';
   const activeItem = items.find((i) => i.id === activeItemId) ?? items[0];
@@ -120,16 +258,38 @@ export const InventoryManagementView: React.FC = () => {
     [stockFilter, alertSummaries, stockSummaries],
   );
 
+  const effectiveMovementsForReport = useServerMovementPagination
+    ? filteredServerMovements
+    : stockMovements;
+
   const mutationReport = useMemo(
     () =>
-      computeDailyStockMutationReport(items, batches, stockMovements, {
+      computeDailyStockMutationReport(items, batches, effectiveMovementsForReport, {
         startDate,
         endDate,
         itemId: filterItemId,
         direction: filterDirection,
       }),
-    [items, batches, stockMovements, startDate, endDate, filterItemId, filterDirection],
+    [items, batches, effectiveMovementsForReport, startDate, endDate, filterItemId, filterDirection],
   );
+
+  const paginatedRekap = useMemo(
+    () => paginateItems(mutationReport.rows, rekapPage, rekapPageSize),
+    [mutationReport.rows, rekapPage, rekapPageSize],
+  );
+
+  const paginatedDetails = useMemo(
+    () => paginateItems(mutationReport.movements, detailPage, detailPageSize),
+    [mutationReport.movements, detailPage, detailPageSize],
+  );
+
+  const canLoadMoreMovementsFromServer =
+    mode === 'auth' &&
+    (useServerMovementPagination ? filteredServerHasMore : hasMoreStockMovements);
+
+  const isLoadingMoreMovementsFromServer = useServerMovementPagination
+    ? loadingFilteredMovements
+    : loadingMoreStockMovements;
 
   const movementPreview = useMemo(() => {
     try {
@@ -712,7 +872,11 @@ export const InventoryManagementView: React.FC = () => {
                 Laporan Lengkap
               </button>
             </div>
-            {stockMovements.length === 0 ? (
+            {loadingStockMovements && stockMovements.length === 0 ? (
+              <div className="p-8 text-center text-xs text-slate-500">
+                Memuat riwayat mutasi stok...
+              </div>
+            ) : stockMovements.length === 0 ? (
               <div className="p-8 text-center text-xs text-slate-500">
                 Belum ada mutasi stok tercatat.
               </div>
@@ -976,6 +1140,18 @@ export const InventoryManagementView: React.FC = () => {
               </table>
             </div>
           )}
+          {hasMoreItems && (
+            <div className="px-6 py-3 border-t border-slate-200 bg-slate-50 flex justify-center">
+              <button
+                type="button"
+                disabled={loadingMoreItems}
+                onClick={() => void loadMoreItems()}
+                className="px-4 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-md disabled:opacity-50"
+              >
+                {loadingMoreItems ? 'Memuat SKU berikutnya...' : 'Muat Lebih Banyak SKU'}
+              </button>
+            </div>
+          )}
         </section>
       )}
 
@@ -1003,7 +1179,11 @@ export const InventoryManagementView: React.FC = () => {
                   id="mut-start"
                   type="date"
                   value={startDate}
-                  onChange={(e) => setStartDate(e.target.value)}
+                  onChange={(e) => {
+                    setStartDate(e.target.value);
+                    setRekapPage(1);
+                    setDetailPage(1);
+                  }}
                   className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-md"
                 />
               </div>
@@ -1015,7 +1195,11 @@ export const InventoryManagementView: React.FC = () => {
                   id="mut-end"
                   type="date"
                   value={endDate}
-                  onChange={(e) => setEndDate(e.target.value)}
+                  onChange={(e) => {
+                    setEndDate(e.target.value);
+                    setRekapPage(1);
+                    setDetailPage(1);
+                  }}
                   className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-md"
                 />
               </div>
@@ -1026,7 +1210,11 @@ export const InventoryManagementView: React.FC = () => {
                 <select
                   id="mut-item"
                   value={filterItemId}
-                  onChange={(e) => setFilterItemId(e.target.value)}
+                  onChange={(e) => {
+                    setFilterItemId(e.target.value);
+                    setRekapPage(1);
+                    setDetailPage(1);
+                  }}
                   className="w-full px-3 py-2 text-xs border border-slate-300 rounded-md bg-white"
                 >
                   <option value="ALL">Semua Barang ({items.length} SKU)</option>
@@ -1044,7 +1232,11 @@ export const InventoryManagementView: React.FC = () => {
                 <select
                   id="mut-dir"
                   value={filterDirection}
-                  onChange={(e) => setFilterDirection(e.target.value as 'ALL' | StockMovementDirection)}
+                  onChange={(e) => {
+                    setFilterDirection(e.target.value as 'ALL' | StockMovementDirection);
+                    setRekapPage(1);
+                    setDetailPage(1);
+                  }}
                   className="w-full px-3 py-2 text-xs border border-slate-300 rounded-md bg-white"
                 >
                   <option value="ALL">Semua</option>
@@ -1089,6 +1281,23 @@ export const InventoryManagementView: React.FC = () => {
             </div>
           </section>
 
+          {/* Firestore Read Optimization Banner */}
+          {mode === 'auth' && hasMoreStockMovements && (
+            <div className="px-4 py-2.5 bg-sky-50 border border-sky-200 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs text-sky-900 no-print">
+              <span>
+                Menampilkan {effectiveMovementsForReport.length} mutasi terpaginasi untuk menghemat pembacaan Firestore.
+              </span>
+              <button
+                type="button"
+                disabled={loadingMoreStockMovements}
+                onClick={() => void ensureAllStockMovementsLoaded()}
+                className="px-3 py-1 font-semibold bg-white border border-sky-300 text-sky-800 hover:bg-sky-100 rounded-md disabled:opacity-50 whitespace-nowrap"
+              >
+                {loadingMoreStockMovements ? 'Memuat seluruh arsip...' : 'Muat Seluruh Arsip Mutasi'}
+              </button>
+            </div>
+          )}
+
           {/* Totals Strip */}
           <div className="grid grid-cols-1 sm:grid-cols-3 bg-white border border-slate-200 rounded-lg divide-y sm:divide-y-0 sm:divide-x divide-slate-200">
             <div className="p-4">
@@ -1128,7 +1337,7 @@ export const InventoryManagementView: React.FC = () => {
                 Menampilkan saldo awal, barang masuk, barang keluar, dan saldo akhir per tanggal per SKU.
               </p>
             </div>
-            {mutationReport.rows.length === 0 ? (
+            {paginatedRekap.pageItems.length === 0 ? (
               <div className="p-8 text-center text-xs text-slate-500">
                 Tidak ada pergerakan stok pada rentang tanggal &amp; filter yang dipilih.
               </div>
@@ -1148,7 +1357,7 @@ export const InventoryManagementView: React.FC = () => {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {mutationReport.rows.map((r) => (
+                    {paginatedRekap.pageItems.map((r) => (
                       <tr key={`${r.date}-${r.itemId}`} className="hover:bg-slate-50">
                         <td className="py-2.5 px-4 font-mono tabular-nums text-slate-600 whitespace-nowrap">
                           {r.date}
@@ -1181,6 +1390,21 @@ export const InventoryManagementView: React.FC = () => {
                 </table>
               </div>
             )}
+            <PaginationBar
+              currentPage={paginatedRekap.safePage}
+              totalPages={paginatedRekap.totalPages}
+              totalItems={paginatedRekap.totalItems}
+              startIndex={paginatedRekap.startIndex}
+              endIndex={paginatedRekap.endIndex}
+              pageSize={rekapPageSize}
+              pageSizeOptions={[10, 15, 25, 50]}
+              itemLabel="baris rekap"
+              onPageChange={(nextPage) => setRekapPage(nextPage)}
+              onPageSizeChange={(nextSize) => {
+                setRekapPageSize(nextSize);
+                setRekapPage(1);
+              }}
+            />
           </section>
 
           {/* Table 2: Rincian Transaksi Mutasi */}
@@ -1188,7 +1412,12 @@ export const InventoryManagementView: React.FC = () => {
             <div className="px-5 py-4 border-b border-slate-200">
               <h3 className="text-sm font-semibold text-slate-900">Rincian Transaksi Mutasi Stok</h3>
             </div>
-            {mutationReport.movements.length === 0 ? (
+            {(loadingStockMovements && stockMovements.length === 0) ||
+            (loadingFilteredMovements && paginatedDetails.pageItems.length === 0) ? (
+              <div className="p-8 text-center text-xs text-slate-500">
+                Memuat rincian transaksi mutasi stok...
+              </div>
+            ) : paginatedDetails.pageItems.length === 0 ? (
               <div className="p-8 text-center text-xs text-slate-500">
                 Belum ada rincian transaksi mutasi pada periode ini.
               </div>
@@ -1207,7 +1436,7 @@ export const InventoryManagementView: React.FC = () => {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {mutationReport.movements.map((m) => (
+                    {paginatedDetails.pageItems.map((m) => (
                       <tr key={m.id} className="hover:bg-slate-50">
                         <td className="py-2.5 px-3.5 font-mono tabular-nums text-slate-600 whitespace-nowrap">
                           {m.movementDate}
@@ -1245,20 +1474,28 @@ export const InventoryManagementView: React.FC = () => {
                 </table>
               </div>
             )}
-            {hasMoreStockMovements && (
-              <div className="px-5 py-3 border-t border-slate-200 bg-slate-50 flex justify-center">
-                <button
-                  type="button"
-                  disabled={loadingMoreStockMovements}
-                  onClick={() => void loadMoreStockMovements()}
-                  className="px-4 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-md disabled:opacity-50"
-                >
-                  {loadingMoreStockMovements
-                    ? 'Memuat mutasi sebelumnya...'
-                    : 'Muat Lebih Banyak Mutasi'}
-                </button>
-              </div>
-            )}
+            <PaginationBar
+              currentPage={paginatedDetails.safePage}
+              totalPages={paginatedDetails.totalPages}
+              totalItems={paginatedDetails.totalItems}
+              startIndex={paginatedDetails.startIndex}
+              endIndex={paginatedDetails.endIndex}
+              pageSize={detailPageSize}
+              pageSizeOptions={[10, 15, 25, 50]}
+              itemLabel="mutasi"
+              hasMoreServer={canLoadMoreMovementsFromServer}
+              loadingMore={isLoadingMoreMovementsFromServer}
+              onPageChange={(nextPage) => setDetailPage(nextPage)}
+              onPageSizeChange={(nextSize) => {
+                setDetailPageSize(nextSize);
+                setDetailPage(1);
+              }}
+              onLoadNextFromServer={
+                useServerMovementPagination
+                  ? () => void loadNextFilteredMovementsPage()
+                  : () => void loadNextUnfilteredMovementsPage()
+              }
+            />
           </section>
         </div>
       )}

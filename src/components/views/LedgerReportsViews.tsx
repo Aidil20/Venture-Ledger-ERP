@@ -1,6 +1,7 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CalendarRange, CheckCircle2, FileDown, Search } from 'lucide-react';
 import { useErp } from '../../context/ErpContext';
+import type { FirestoreCursor } from '../../lib/firestore-service';
 import {
   downloadBalanceSheetPdf,
   downloadCashFlowStatementPdf,
@@ -15,23 +16,128 @@ import {
   generateBalanceSheet,
   generateCashFlowStatement,
   generateIncomeStatement,
+  mergePaginatedById,
+  paginateItems,
   resolveReportPeriod,
 } from '../../shared/erp-engine';
-import type { CashFlowStatementLine, ReportPeriodType } from '../../shared/erp-types';
+import type { CashFlowStatementLine, JournalEntry, ReportPeriodType } from '../../shared/erp-types';
+import { PaginationBar } from '../PaginationBar';
 import { FinancialRatioCards } from './FinancialRatioCards';
 
 export const JournalLedgerView: React.FC = () => {
-  const { journals, accounts, hasMoreJournals, loadingMoreJournals, loadMoreJournals } = useErp();
+  const {
+    mode,
+    activeCompany,
+    journals,
+    accounts,
+    hasMoreJournals,
+    loadingMoreJournals,
+    loadMoreJournals,
+    ensureAllJournalsLoaded,
+    queryJournalsPage,
+  } = useErp();
   const [tab, setTab] = useState<'journals' | 'coa'>('journals');
   const [search, setSearch] = useState('');
   const [typeFilter, setTypeFilter] = useState<string>('ALL');
+  const [currentPage, setCurrentPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
+
+  // Server-filtered paginated cache when user filters by referenceType while archive is partially loaded
+  const [filteredServerItems, setFilteredServerItems] = useState<JournalEntry[]>([]);
+  const [filteredServerHasMore, setFilteredServerHasMore] = useState(false);
+  const [loadingFilteredPage, setLoadingFilteredPage] = useState(false);
+  const filteredCursorRef = useRef<FirestoreCursor>(null);
+  const activeFilterKeyRef = useRef<string>('');
+
+  const useServerTypePagination =
+    mode === 'auth' && typeFilter !== 'ALL' && hasMoreJournals;
+
+  const latestJournalId = journals[0]?.id ?? '';
+  const serverFilterKey = useServerTypePagination
+    ? `${activeCompany?.id ?? ''}:${typeFilter}:${pageSize}:${latestJournalId}`
+    : '';
+
+  useEffect(() => {
+    if (!useServerTypePagination || !serverFilterKey) {
+      activeFilterKeyRef.current = '';
+      filteredCursorRef.current = null;
+      setFilteredServerItems([]);
+      setFilteredServerHasMore(false);
+      return;
+    }
+
+    let cancelled = false;
+    activeFilterKeyRef.current = serverFilterKey;
+    filteredCursorRef.current = null;
+    setFilteredServerItems([]);
+    setLoadingFilteredPage(true);
+
+    void queryJournalsPage({
+      referenceType: typeFilter as JournalEntry['referenceType'],
+      cursor: null,
+      pageSize,
+    })
+      .then((res) => {
+        if (cancelled || activeFilterKeyRef.current !== serverFilterKey) return;
+        setFilteredServerItems(res.items);
+        filteredCursorRef.current = res.nextCursor;
+        setFilteredServerHasMore(res.hasMore);
+      })
+      .finally(() => {
+        if (!cancelled && activeFilterKeyRef.current === serverFilterKey) {
+          setLoadingFilteredPage(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [useServerTypePagination, serverFilterKey, typeFilter, pageSize, queryJournalsPage]);
+
+  const loadNextFilteredPage = useCallback(async () => {
+    if (
+      !useServerTypePagination ||
+      !filteredCursorRef.current ||
+      loadingFilteredPage
+    ) {
+      return;
+    }
+    const keySnapshot = serverFilterKey;
+    setLoadingFilteredPage(true);
+    try {
+      const res = await queryJournalsPage({
+        referenceType: typeFilter as JournalEntry['referenceType'],
+        cursor: filteredCursorRef.current,
+        pageSize,
+      });
+      if (activeFilterKeyRef.current !== keySnapshot) return;
+      setFilteredServerItems((prev) => mergePaginatedById(prev, res.items));
+      filteredCursorRef.current = res.nextCursor;
+      setFilteredServerHasMore(res.hasMore);
+      setCurrentPage((p) => p + 1);
+    } finally {
+      if (activeFilterKeyRef.current === keySnapshot) {
+        setLoadingFilteredPage(false);
+      }
+    }
+  }, [useServerTypePagination, loadingFilteredPage, serverFilterKey, queryJournalsPage, typeFilter, pageSize]);
+
+  const loadNextUnfilteredPage = useCallback(async () => {
+    if (!hasMoreJournals || loadingMoreJournals) return;
+    await loadMoreJournals();
+    setCurrentPage((p) => p + 1);
+  }, [hasMoreJournals, loadingMoreJournals, loadMoreJournals]);
 
   const balances = useMemo(() => buildAccountActivityMap(accounts, journals), [accounts, journals]);
 
+  const sourceJournals = useServerTypePagination ? filteredServerItems : journals;
+
   const filteredJournals = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return journals.filter((j) => {
-      if (typeFilter !== 'ALL' && j.referenceType !== typeFilter) return false;
+    return sourceJournals.filter((j) => {
+      if (!useServerTypePagination && typeFilter !== 'ALL' && j.referenceType !== typeFilter) {
+        return false;
+      }
       if (!q) return true;
       return (
         j.referenceNo.toLowerCase().includes(q) ||
@@ -39,7 +145,21 @@ export const JournalLedgerView: React.FC = () => {
         j.lines.some((l) => l.accountCode.includes(q) || l.accountName.toLowerCase().includes(q))
       );
     });
-  }, [journals, search, typeFilter]);
+  }, [sourceJournals, useServerTypePagination, typeFilter, search]);
+
+  const paginated = useMemo(
+    () => paginateItems(filteredJournals, currentPage, pageSize),
+    [filteredJournals, currentPage, pageSize],
+  );
+
+  const canLoadMoreFromServer =
+    mode === 'auth' &&
+    !search.trim() &&
+    (useServerTypePagination ? filteredServerHasMore : hasMoreJournals);
+
+  const isLoadingNextFromServer = useServerTypePagination
+    ? loadingFilteredPage
+    : loadingMoreJournals;
 
   return (
     <div className="space-y-6">
@@ -52,7 +172,7 @@ export const JournalLedgerView: React.FC = () => {
               tab === 'journals' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            Jurnal Umum ({journals.length})
+            Jurnal Umum ({journals.length}{mode === 'auth' && hasMoreJournals ? '+' : ''})
           </button>
           <button
             type="button"
@@ -74,14 +194,20 @@ export const JournalLedgerView: React.FC = () => {
                 aria-label="Cari jurnal"
                 placeholder="Cari bukti atau akun..."
                 value={search}
-                onChange={(e) => setSearch(e.target.value)}
+                onChange={(e) => {
+                  setSearch(e.target.value);
+                  setCurrentPage(1);
+                }}
                 className="pl-8 pr-3 py-1.5 text-xs border border-slate-300 rounded-md bg-white w-48"
               />
             </div>
             <select
               aria-label="Filter tipe jurnal"
               value={typeFilter}
-              onChange={(e) => setTypeFilter(e.target.value)}
+              onChange={(e) => {
+                setTypeFilter(e.target.value);
+                setCurrentPage(1);
+              }}
               className="px-3 py-1.5 text-xs border border-slate-300 rounded-md bg-white"
             >
               <option value="ALL">Semua Tipe</option>
@@ -98,12 +224,32 @@ export const JournalLedgerView: React.FC = () => {
 
       {tab === 'journals' ? (
         <div className="space-y-4">
-          {filteredJournals.length === 0 ? (
+          {mode === 'auth' && search.trim() && hasMoreJournals && (
+            <div className="px-4 py-2.5 bg-sky-50 border border-sky-200 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs text-sky-900">
+              <span>
+                Pencarian memeriksa {sourceJournals.length} transaksi yang termuat untuk menghemat pembacaan Firestore.
+              </span>
+              <button
+                type="button"
+                disabled={loadingMoreJournals}
+                onClick={() => void ensureAllJournalsLoaded()}
+                className="px-3 py-1 font-semibold bg-white border border-sky-300 text-sky-800 hover:bg-sky-100 rounded-md disabled:opacity-50 whitespace-nowrap"
+              >
+                {loadingMoreJournals ? 'Memuat arsip...' : 'Muat Semua Arsip Jurnal'}
+              </button>
+            </div>
+          )}
+
+          {loadingFilteredPage && paginated.pageItems.length === 0 ? (
             <div className="bg-white border border-slate-200 rounded-lg p-10 text-center text-xs text-slate-500">
-              Tidak ada jurnal yang cocok dengan pencarian Anda.
+              Memuat transaksi buku besar dari Firestore...
+            </div>
+          ) : paginated.pageItems.length === 0 ? (
+            <div className="bg-white border border-slate-200 rounded-lg p-10 text-center text-xs text-slate-500">
+              Tidak ada jurnal yang cocok dengan pencarian atau filter Anda.
             </div>
           ) : (
-            filteredJournals.map((j) => {
+            paginated.pageItems.map((j) => {
               const sumD = j.lines.reduce((s, l) => s + l.debit, 0);
               const sumK = j.lines.reduce((s, l) => s + l.credit, 0);
               return (
@@ -153,18 +299,31 @@ export const JournalLedgerView: React.FC = () => {
               );
             })
           )}
-          {hasMoreJournals && (
-            <div className="pt-2 flex justify-center">
-              <button
-                type="button"
-                disabled={loadingMoreJournals}
-                onClick={() => void loadMoreJournals()}
-                className="px-4 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md disabled:opacity-50"
-              >
-                {loadingMoreJournals ? 'Memuat jurnal sebelumnya...' : 'Muat Lebih Banyak Jurnal'}
-              </button>
-            </div>
-          )}
+
+          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+            <PaginationBar
+              currentPage={paginated.safePage}
+              totalPages={paginated.totalPages}
+              totalItems={paginated.totalItems}
+              startIndex={paginated.startIndex}
+              endIndex={paginated.endIndex}
+              pageSize={pageSize}
+              pageSizeOptions={[10, 20, 50]}
+              itemLabel="transaksi"
+              hasMoreServer={canLoadMoreFromServer}
+              loadingMore={isLoadingNextFromServer}
+              onPageChange={(nextPage) => setCurrentPage(nextPage)}
+              onPageSizeChange={(nextSize) => {
+                setPageSize(nextSize);
+                setCurrentPage(1);
+              }}
+              onLoadNextFromServer={
+                useServerTypePagination
+                  ? () => void loadNextFilteredPage()
+                  : () => void loadNextUnfilteredPage()
+              }
+            />
+          </div>
         </div>
       ) : (
         <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">

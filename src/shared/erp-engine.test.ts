@@ -4,13 +4,16 @@ import {
   assertBalancedJournal,
   buildSaleJournalLines,
   computeFifoConsumption,
+  computeOwnerSyncPlan,
   computeVEquityDistribution,
   createDemoWorkspace,
   generateBalanceSheet,
   generateIncomeStatement,
+  mergePaginatedById,
+  partitionBatchOps,
   runVTaxFiscalReconciliation,
 } from './erp-engine.ts';
-import type { InventoryBatch } from './erp-types.ts';
+import type { CompanyOwner, InventoryBatch } from './erp-types.ts';
 
 test('assertBalancedJournal accepts balanced lines and rejects unbalanced lines', () => {
   const ok = assertBalancedJournal([
@@ -393,7 +396,7 @@ test('computeFinancialRatios calculates SAK EP and SAK EMKM liquidity and profit
   assert.equal(janRatios.currentLiabilities, 70_000_000);
 
   // Edge case: zero liabilities
-  const debtFreeJournals = [demo.journals[demo.journals.length - 1]]; // OPENING only (420M cash+bank, 0 debt)
+  const debtFreeJournals = demo.journals.filter((j) => j.referenceType === 'OPENING'); // OPENING only (420M cash+bank, 0 debt)
   const dfPl = generateIncomeStatement(demo.accounts, debtFreeJournals, 'SAK_EMKM', '2026-01-01', '2026-12-31');
   const dfBs = generateBalanceSheet(demo.accounts, debtFreeJournals, 'SAK_EMKM', '2026-01-01', '2026-12-31');
   const dfRatios = computeFinancialRatios({
@@ -1100,4 +1103,366 @@ test('Vercel serverless api/index handler serves JSON for billing config, auth g
   assert.equal(badWebhook.statusCode, 403);
 });
 
+test('computeOwnerSyncPlan emits minimal diffs, preserves IDs, and skips no-op updates', () => {
+  const existing: CompanyOwner[] = [
+    {
+      id: 'own-1',
+      companyId: 'co-1',
+      ownerName: 'Andi Pratama',
+      ownerTaxType: 'WP_OP',
+      npwpOrNik: '3171000000000001',
+      role: 'Direktur',
+      profitSharePercentage: 60,
+      capitalContribution: 60_000_000,
+    },
+    {
+      id: 'own-2',
+      companyId: 'co-1',
+      ownerName: 'Budi Santoso',
+      ownerTaxType: 'WP_BADAN',
+      npwpOrNik: '0123456789012345',
+      role: 'Komisaris',
+      profitSharePercentage: 40,
+      capitalContribution: 40_000_000,
+    },
+  ];
+
+  let seq = 0;
+  const genId = () => `own-new-${++seq}`;
+
+  // 1. Exact same values (even without passing id) -> 0 creates, 0 updates, 0 deletes
+  const noopPlan = computeOwnerSyncPlan(
+    'co-1',
+    existing,
+    [
+      {
+        ownerName: 'Andi Pratama',
+        ownerTaxType: 'WP_OP',
+        npwpOrNik: '3171000000000001',
+        role: 'Direktur',
+        profitSharePercentage: 60,
+        capitalContribution: 60_000_000,
+      },
+      {
+        ownerName: 'Budi Santoso',
+        ownerTaxType: 'WP_BADAN',
+        npwpOrNik: '0123456789012345',
+        role: 'Komisaris',
+        profitSharePercentage: 40,
+        capitalContribution: 40_000_000,
+      },
+    ],
+    genId,
+  );
+  assert.equal(noopPlan.creates.length, 0);
+  assert.equal(noopPlan.updates.length, 0);
+  assert.equal(noopPlan.deleteIds.length, 0);
+  assert.deepEqual(
+    noopPlan.resultingOwners.map((o) => o.id),
+    ['own-1', 'own-2'],
+  );
+
+  // 2. Edit own-1, remove own-2, add Citra -> 1 update (own-1 preserved), 1 create, 1 delete
+  const diffPlan = computeOwnerSyncPlan(
+    'co-1',
+    existing,
+    [
+      {
+        id: 'own-1',
+        ownerName: 'Andi Pratama',
+        ownerTaxType: 'WP_OP',
+        npwpOrNik: '3171000000000001',
+        role: 'Direktur Utama',
+        profitSharePercentage: 70,
+        capitalContribution: 60_000_000,
+      },
+      {
+        ownerName: 'Citra Dewi',
+        ownerTaxType: 'WP_OP',
+        npwpOrNik: '',
+        role: 'Pemegang Saham',
+        profitSharePercentage: 30,
+        capitalContribution: 30_000_000,
+      },
+    ],
+    genId,
+  );
+  assert.equal(diffPlan.updates.length, 1);
+  assert.equal(diffPlan.updates[0].id, 'own-1');
+  assert.equal(diffPlan.updates[0].role, 'Direktur Utama');
+  assert.equal(diffPlan.creates.length, 1);
+  assert.equal(diffPlan.creates[0].id, 'own-new-1');
+  assert.deepEqual(diffPlan.deleteIds, ['own-2']);
+});
+
+test('partitionBatchOps splits operations cleanly within Firestore cross-doc rule budgets', () => {
+  assert.deepEqual(partitionBatchOps([], 15), []);
+  assert.deepEqual(partitionBatchOps([1, 2, 3], 15), [[1, 2, 3]]);
+
+  const thirtyOne = Array.from({ length: 31 }, (_, idx) => idx + 1);
+  const chunks = partitionBatchOps(thirtyOne, 15);
+  assert.equal(chunks.length, 3);
+  assert.equal(chunks[0].length, 15);
+  assert.equal(chunks[1].length, 15);
+  assert.equal(chunks[2].length, 1);
+  assert.deepEqual(chunks[2], [31]);
+});
+
+test('paginateItems slices cleanly, clamps out-of-range pages, and formats visible page windows', async () => {
+  const { paginateItems, getVisiblePageNumbers } = await import('./erp-engine.ts');
+
+  const empty = paginateItems([], 3, 10);
+  assert.deepEqual(empty, {
+    pageItems: [],
+    safePage: 1,
+    totalPages: 1,
+    totalItems: 0,
+    startIndex: 0,
+    endIndex: 0,
+  });
+
+  const rows = Array.from({ length: 23 }, (_, idx) => `row-${idx + 1}`);
+  const p1 = paginateItems(rows, 1, 10);
+  assert.equal(p1.safePage, 1);
+  assert.equal(p1.totalPages, 3);
+  assert.equal(p1.totalItems, 23);
+  assert.equal(p1.startIndex, 1);
+  assert.equal(p1.endIndex, 10);
+  assert.equal(p1.pageItems[0], 'row-1');
+  assert.equal(p1.pageItems[9], 'row-10');
+
+  const p3 = paginateItems(rows, 99, 10);
+  assert.equal(p3.safePage, 3);
+  assert.equal(p3.startIndex, 21);
+  assert.equal(p3.endIndex, 23);
+  assert.deepEqual(p3.pageItems, ['row-21', 'row-22', 'row-23']);
+
+  assert.deepEqual(getVisiblePageNumbers(1, 3), [1, 2, 3]);
+  assert.deepEqual(getVisiblePageNumbers(1, 8), [1, 2, 'ellipsis', 8]);
+  assert.deepEqual(getVisiblePageNumbers(5, 8), [1, 'ellipsis', 4, 5, 6, 'ellipsis', 8]);
+  assert.deepEqual(getVisiblePageNumbers(8, 8), [1, 'ellipsis', 7, 8]);
+});
+
+test('filterAndSummarizeSalesInvoices filters by invoice no, description, payment method, and date range for auditing', async () => {
+  const { createDemoWorkspace, filterAndSummarizeSalesInvoices } = await import('./erp-engine.ts');
+  const demo = createDemoWorkspace();
+
+  const all = filterAndSummarizeSalesInvoices(demo.journals);
+  assert.equal(all.totalCount, 2);
+  assert.equal(all.totalRevenue, 850_000_000);
+  assert.equal(all.totalCogs, 470_000_000);
+  assert.equal(all.totalGrossProfit, 380_000_000);
+  assert.equal(all.invoices[0].journal.referenceNo, 'INV-2026-074');
+  assert.equal(all.invoices[0].paymentMethod, 'CREDIT');
+  assert.equal(all.invoices[1].journal.referenceNo, 'INV-2026-018');
+  assert.equal(all.invoices[1].paymentMethod, 'BANK');
+
+  // Filter by invoice number substring
+  const byNo = filterAndSummarizeSalesInvoices(demo.journals, { searchQuery: '018' });
+  assert.equal(byNo.totalCount, 1);
+  assert.equal(byNo.invoices[0].journal.referenceNo, 'INV-2026-018');
+  assert.equal(byNo.totalRevenue, 460_000_000);
+
+  // Filter by customer description & date range
+  const byDateAndText = filterAndSummarizeSalesInvoices(demo.journals, {
+    searchQuery: 'horeca',
+    startDate: '2026-06-01',
+    endDate: '2026-06-30',
+  });
+  assert.equal(byDateAndText.totalCount, 1);
+  assert.equal(byDateAndText.invoices[0].journal.referenceNo, 'INV-2026-074');
+
+  // Filter by payment method
+  const cashOnly = filterAndSummarizeSalesInvoices(demo.journals, { paymentMethod: 'CASH' });
+  assert.equal(cashOnly.totalCount, 0);
+  assert.equal(cashOnly.totalRevenue, 0);
+
+  const creditOnly = filterAndSummarizeSalesInvoices(demo.journals, { paymentMethod: 'CREDIT' });
+  assert.equal(creditOnly.totalCount, 1);
+  assert.equal(creditOnly.totalRevenue, 390_000_000);
+});
+
+test('buildCapitalContributionJournalLines builds balanced 1101/1102 to 3101 entries and rejects zero totals', async () => {
+  const {
+    buildCapitalContributionJournalLines,
+    computeMonthlyCashFlowTrend,
+  } = await import('./erp-engine.ts');
+
+  assert.throws(() =>
+    buildCapitalContributionJournalLines({ cashAmount: 0, bankAmount: 0 }),
+  );
+
+  const lines = buildCapitalContributionJournalLines({
+    cashAmount: 10_000_000,
+    bankAmount: 90_000_000,
+    capitalAccountName: 'Modal Disetor Pemegang Saham',
+  });
+  assert.equal(lines.length, 3);
+  assert.equal(lines[0].accountCode, '1101');
+  assert.equal(lines[0].debit, 10_000_000);
+  assert.equal(lines[1].accountCode, '1102');
+  assert.equal(lines[1].debit, 90_000_000);
+  assert.equal(lines[2].accountCode, '3101');
+  assert.equal(lines[2].credit, 100_000_000);
+
+  // Brand-new entity with no opening journal has Rp 0 opening & ending cash
+  const emptyTrend = computeMonthlyCashFlowTrend([], 2026, 'ALL');
+  assert.equal(emptyTrend.openingBalance, 0);
+  assert.equal(emptyTrend.endingBalance, 0);
+
+  // After user records OPENING capital contribution, opening balance equals 100M and inflow remains 0
+  const openingJournal = {
+    id: 'j-open',
+    companyId: 'co-new',
+    entryDate: '2026-01-05',
+    referenceType: 'OPENING' as const,
+    referenceNo: 'MOD-20260105-001',
+    description: 'Saldo awal dari modal disetor',
+    lines: lines.map((l, idx) => ({ id: `l-${idx}`, ...l })),
+  };
+  const seededTrend = computeMonthlyCashFlowTrend([openingJournal], 2026, 'ALL');
+  assert.equal(seededTrend.openingBalance, 100_000_000);
+  assert.equal(seededTrend.totalInflow, 0);
+  assert.equal(seededTrend.endingBalance, 100_000_000);
+});
+
+test('summarizeCapitalContributionsByOwner and computeEffectiveOwners handle mapped, legacy unmapped, zero totals, rounding, and V-Equity modes', async () => {
+  const {
+    UNMAPPED_CAPITAL_OWNER_LABEL,
+    computeAutoOwnershipPercentages,
+    computeEffectiveOwners,
+    computeVEquityDistribution,
+    summarizeCapitalContributionsByOwner,
+  } = await import('./erp-engine.ts');
+
+  const owners = [
+    {
+      id: 'own-a',
+      companyId: 'co-1',
+      ownerName: 'Budi Santoso',
+      ownerTaxType: 'WP_OP' as const,
+      role: 'Direktur',
+      profitSharePercentage: 50,
+      capitalContribution: 0,
+    },
+    {
+      id: 'own-b',
+      companyId: 'co-1',
+      ownerName: 'Siti Rahma',
+      ownerTaxType: 'WP_OP' as const,
+      role: 'Komisaris',
+      profitSharePercentage: 50,
+      capitalContribution: 0,
+    },
+  ];
+
+  // Zero-capital safety: never NaN
+  const emptySummary = summarizeCapitalContributionsByOwner([], owners);
+  assert.equal(emptySummary.totalMapped, 0);
+  assert.equal(emptySummary.totalUnmapped, 0);
+  const zeroEffective = computeEffectiveOwners(owners, 'AUTO_FROM_CAPITAL', emptySummary.byOwnerId);
+  assert.equal(zeroEffective[0].profitSharePercentage, 0);
+  assert.equal(zeroEffective[1].profitSharePercentage, 0);
+  assert.equal(Number.isNaN(zeroEffective[0].profitSharePercentage), false);
+
+  // Mixed mapped + legacy unmapped 3101 entries
+  const journals = [
+    {
+      id: 'j-legacy',
+      companyId: 'co-1',
+      entryDate: '2026-01-01',
+      referenceType: 'OPENING' as const,
+      referenceNo: 'OPN-OLD',
+      description: 'Saldo awal lama tanpa pemetaan pemilik',
+      lines: [
+        { id: 'l1', accountCode: '1102', accountName: 'Bank', debit: 50_000_000, credit: 0 },
+        { id: 'l2', accountCode: '3101', accountName: 'Modal Disetor', debit: 0, credit: 50_000_000 },
+      ],
+    },
+    {
+      id: 'j-a1',
+      companyId: 'co-1',
+      entryDate: '2026-01-02',
+      referenceType: 'OPENING' as const,
+      referenceNo: 'MOD-001',
+      description: 'Setoran awal Budi',
+      capitalOwnerId: 'own-a',
+      capitalOwnerName: 'Budi Santoso',
+      lines: [
+        { id: 'l3', accountCode: '1101', accountName: 'Kas', debit: 10_000_000, credit: 0 },
+        { id: 'l4', accountCode: '1102', accountName: 'Bank', debit: 50_000_000, credit: 0 },
+        { id: 'l5', accountCode: '3101', accountName: 'Modal Disetor', debit: 0, credit: 60_000_000 },
+      ],
+    },
+    {
+      id: 'j-b1',
+      companyId: 'co-1',
+      entryDate: '2026-01-03',
+      referenceType: 'MANUAL' as const,
+      referenceNo: 'MOD-002',
+      description: 'Setoran tambahan Siti',
+      capitalOwnerId: 'own-b',
+      capitalOwnerName: 'Siti Rahma',
+      lines: [
+        { id: 'l6', accountCode: '1102', accountName: 'Bank', debit: 40_000_000, credit: 0 },
+        { id: 'l7', accountCode: '3101', accountName: 'Modal Disetor', debit: 0, credit: 40_000_000 },
+      ],
+    },
+  ];
+
+  const summary = summarizeCapitalContributionsByOwner(journals, owners);
+  assert.equal(summary.byOwnerId['own-a'], 60_000_000);
+  assert.equal(summary.byOwnerId['own-b'], 40_000_000);
+  assert.equal(summary.totalMapped, 100_000_000);
+  assert.equal(summary.totalUnmapped, 50_000_000);
+  assert.equal(summary.totalAll, 150_000_000);
+  const legacyRow = summary.entries.find((e) => e.journalId === 'j-legacy');
+  assert.equal(legacyRow?.isMapped, false);
+  assert.equal(legacyRow?.ownerName, UNMAPPED_CAPITAL_OWNER_LABEL);
+
+  // AUTO mode overrides 50/50 custom ratios with 60/40 from capital ledger
+  const autoEffective = computeEffectiveOwners(owners, 'AUTO_FROM_CAPITAL', summary.byOwnerId);
+  assert.equal(autoEffective[0].capitalContribution, 60_000_000);
+  assert.equal(autoEffective[0].profitSharePercentage, 60);
+  assert.equal(autoEffective[1].capitalContribution, 40_000_000);
+  assert.equal(autoEffective[1].profitSharePercentage, 40);
+
+  // CUSTOM mode preserves manual 50/50 ratios while displaying real 3101 capital
+  const customEffective = computeEffectiveOwners(owners, 'CUSTOM_PERCENT', summary.byOwnerId);
+  assert.equal(customEffective[0].capitalContribution, 60_000_000);
+  assert.equal(customEffective[0].profitSharePercentage, 50);
+  assert.equal(customEffective[1].capitalContribution, 40_000_000);
+  assert.equal(customEffective[1].profitSharePercentage, 50);
+
+  // V-Equity reads active effective ratios
+  const distAuto = computeVEquityDistribution({
+    entityType: 'CV',
+    fiscalYear: 2026,
+    netProfitAfterTax: 100_000_000,
+    retainedEarningsPct: 0,
+    reinvestDividendInId: false,
+    owners: autoEffective,
+  });
+  assert.equal(distAuto.allocations[0].grossDividend, 60_000_000);
+  assert.equal(distAuto.allocations[1].grossDividend, 40_000_000);
+
+  const distCustom = computeVEquityDistribution({
+    entityType: 'CV',
+    fiscalYear: 2026,
+    netProfitAfterTax: 100_000_000,
+    retainedEarningsPct: 0,
+    reinvestDividendInId: false,
+    owners: customEffective,
+  });
+  assert.equal(distCustom.allocations[0].grossDividend, 50_000_000);
+  assert.equal(distCustom.allocations[1].grossDividend, 50_000_000);
+
+  // Equal 3-way split adjusts rounding remainder so sum is exact 100.00%
+  const threeWay = computeAutoOwnershipPercentages([100, 100, 100]);
+  assert.deepEqual(threeWay.percentages, [33.33, 33.33, 33.34]);
+  assert.equal(
+    threeWay.percentages.reduce((s, n) => s + n, 0),
+    100,
+  );
+});
 

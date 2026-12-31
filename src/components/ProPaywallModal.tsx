@@ -432,12 +432,13 @@ export const ProPaywallModal: React.FC = () => {
 
               {isSandboxLiveReady && (
                 <div className="p-3.5 rounded-lg bg-sky-50 border border-sky-200 text-xs text-sky-950 leading-relaxed">
-                  <strong>
-                    {midtransIsProduction ? 'Midtrans Snap Production Aktif:' : 'Mode Midtrans Sandbox Aktif:'}
-                  </strong>{' '}
-                  {midtransIsProduction
-                    ? 'Transaksi diproses langsung melalui Midtrans Snap Production.'
-                    : 'Checkout terhubung langsung ke Midtrans Sandbox Snap menggunakan Client Key & Server Key Sandbox (SB-Mid-...) tanpa transaksi uang riil.'}
+                  {midtransIsProduction ? (
+                    'Transaksi diproses melalui Midtrans.'
+                  ) : (
+                    <>
+                      <strong>Mode Midtrans Sandbox Aktif:</strong> Checkout terhubung langsung ke Midtrans Sandbox Snap menggunakan Client Key &amp; Server Key Sandbox (SB-Mid-...) tanpa transaksi uang riil.
+                    </>
+                  )}
                 </div>
               )}
 

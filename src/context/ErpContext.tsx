@@ -10,9 +10,17 @@ import {
   fsAddInventoryItem,
   fsExecuteProfitClosing,
   fsListCompanies,
+  fsLoadClosings,
   fsLoadCompanyWorkspace,
+  fsLoadMoreBatches,
+  fsLoadMoreItems,
   fsLoadMoreJournals,
   fsLoadMoreStockMovements,
+  fsLoadOwners,
+  fsLoadStockMovements,
+  fsQueryJournalsPage,
+  fsQueryStockMovementsPage,
+  fsRecordCapitalContribution,
   fsRecordExpense,
   fsRecordPurchase,
   fsRecordSale,
@@ -25,9 +33,12 @@ import {
   fsUpdateInventoryItem,
 } from '../lib/firestore-service';
 import {
+  type CapitalContributionSummary,
+  type OwnerDraftInput,
   type PreCommercialMidtransOrder,
   assertBalancedJournal,
   buildAccountActivityMap,
+  buildCapitalContributionJournalLines,
   buildClosingDividendPayoutJournalLines,
   buildClosingTaxSettlementJournalLines,
   buildCoaTemplate,
@@ -42,6 +53,7 @@ import {
   buildStockMutationCsv,
   buildStockOutJournalLines,
   computeDailyStockMutationReport,
+  computeEffectiveOwners,
   computeFifoConsumption,
   computeStockSummaryAndAlerts,
   computeVEquityDistribution,
@@ -51,8 +63,10 @@ import {
   getSettlementAccount,
   mergePaginatedById,
   normalizeClosingRecord,
+  resolveEquityRatioMode,
   round2,
   roundRupiah,
+  summarizeCapitalContributionsByOwner,
   runVTaxFiscalReconciliation,
 } from '../shared/erp-engine';
 import type {
@@ -139,6 +153,17 @@ export interface CreateExpensePayload {
   amount: number;
   paymentMethod: PaymentMethod;
   description: string;
+}
+
+export interface CreateCapitalContributionPayload {
+  entryDate: string;
+  referenceNo: string;
+  referenceType: 'OPENING' | 'MANUAL';
+  cashAmount: number;
+  bankAmount: number;
+  description: string;
+  ownerId?: string;
+  ownerName?: string;
 }
 
 export interface CreateItemPayload {
@@ -259,6 +284,9 @@ interface ErpContextValue {
   switchCompany: (companyId: string) => void;
   accounts: ChartOfAccount[];
   owners: CompanyOwner[];
+  effectiveOwners: CompanyOwner[];
+  equityRatioMode: 'AUTO_FROM_CAPITAL' | 'CUSTOM_PERCENT';
+  capitalSummary: CapitalContributionSummary;
   items: InventoryItem[];
   batches: InventoryBatch[];
   stockMovements: StockMovementRecord[];
@@ -266,12 +294,39 @@ interface ErpContextValue {
   lowStockCount: number;
   journals: JournalEntry[];
   closingHistory: ClosingHistoryRecord[];
+  hasMoreItems: boolean;
+  loadingMoreItems: boolean;
+  loadMoreItems: () => Promise<void>;
   hasMoreJournals: boolean;
   loadingMoreJournals: boolean;
   loadMoreJournals: () => Promise<void>;
   hasMoreStockMovements: boolean;
   loadingMoreStockMovements: boolean;
   loadMoreStockMovements: () => Promise<void>;
+  hasMoreClosings: boolean;
+  loadingMoreClosings: boolean;
+  loadMoreClosings: () => Promise<void>;
+  loadingOwners: boolean;
+  loadingStockMovements: boolean;
+  loadingClosings: boolean;
+  ensureStockMovementsLoaded: () => Promise<StockMovementRecord[]>;
+  ensureAllJournalsLoaded: () => Promise<void>;
+  ensureAllStockMovementsLoaded: () => Promise<void>;
+  queryJournalsPage: (options: {
+    referenceType?: JournalEntry['referenceType'] | 'ALL';
+    startDate?: string;
+    endDate?: string;
+    cursor?: FirestoreCursor;
+    pageSize?: number;
+  }) => Promise<{ items: JournalEntry[]; nextCursor: FirestoreCursor; hasMore: boolean }>;
+  queryStockMovementsPage: (options: {
+    itemId?: string;
+    direction?: 'ALL' | StockMovementDirection;
+    startDate?: string;
+    endDate?: string;
+    cursor?: FirestoreCursor;
+    pageSize?: number;
+  }) => Promise<{ items: StockMovementRecord[]; nextCursor: FirestoreCursor; hasMore: boolean }>;
 
   incomeStatement: IncomeStatementReport | null;
   balanceSheet: BalanceSheetReport | null;
@@ -290,14 +345,15 @@ interface ErpContextValue {
   resetDemoData: () => void;
 
   createCompany: (payload: SetupCompanyPayload) => Promise<void>;
-  updateCompany: (patch: Partial<Pick<CompanyProfile, 'name' | 'entityType' | 'accountingStandard' | 'taxRegime' | 'npwp' | 'nitku' | 'address'>>) => Promise<void>;
-  saveOwners: (owners: Omit<CompanyOwner, 'id' | 'companyId'>[]) => Promise<void>;
+  updateCompany: (patch: Partial<Pick<CompanyProfile, 'name' | 'entityType' | 'accountingStandard' | 'taxRegime' | 'npwp' | 'nitku' | 'address' | 'equityRatioMode'>>) => Promise<void>;
+  saveOwners: (owners: OwnerDraftInput[]) => Promise<void>;
   addInventoryItem: (payload: CreateItemPayload) => Promise<void>;
   updateInventoryItem: (itemId: string, patch: Partial<Pick<InventoryItem, 'name' | 'unit' | 'defaultSellingPrice' | 'reorderPoint'>>) => Promise<void>;
   submitStockMovement: (payload: CreateStockMovementPayload) => Promise<void>;
   submitPurchase: (payload: CreatePurchasePayload) => Promise<void>;
   submitSale: (payload: CreateSalePayload) => Promise<void>;
   submitExpense: (payload: CreateExpensePayload) => Promise<void>;
+  submitCapitalContribution: (payload: CreateCapitalContributionPayload) => Promise<void>;
   submitProfitClosing: (params: {
     retainedEarningsPct: number;
     reinvestDividendInId: boolean;
@@ -378,16 +434,50 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [paywallOpen, setPaywallOpen] = useState(false);
   const [paywallFeature, setPaywallFeature] = useState<string | null>(null);
   const [midtransFlowDocOpen, setMidtransFlowDocOpen] = useState(false);
+  const [hasMoreItems, setHasMoreItems] = useState(false);
+  const [loadingMoreItems, setLoadingMoreItems] = useState(false);
+  const [hasMoreBatches, setHasMoreBatches] = useState(false);
   const [hasMoreJournals, setHasMoreJournals] = useState(false);
   const [loadingMoreJournals, setLoadingMoreJournals] = useState(false);
   const [hasMoreStockMovements, setHasMoreStockMovements] = useState(false);
   const [loadingMoreStockMovements, setLoadingMoreStockMovements] = useState(false);
+  const [hasMoreClosings, setHasMoreClosings] = useState(false);
+  const [loadingMoreClosings, setLoadingMoreClosings] = useState(false);
+
+  const [loadingOwners, setLoadingOwners] = useState(false);
+  const [loadingStockMovements, setLoadingStockMovements] = useState(false);
+  const [loadingClosings, setLoadingClosings] = useState(false);
 
   const ensuredProfileUidRef = useRef<string | null>(null);
   const cloudCompaniesRef = useRef<CompanyProfile[]>([]);
   cloudCompaniesRef.current = cloudCompanies;
+  const itemsCursorRef = useRef<FirestoreCursor>(null);
+  const batchesCursorRef = useRef<FirestoreCursor>(null);
   const journalsCursorRef = useRef<FirestoreCursor>(null);
   const stockMovementsCursorRef = useRef<FirestoreCursor>(null);
+  const closingsCursorRef = useRef<FirestoreCursor>(null);
+
+  const lazyLoadedRef = useRef<{
+    companyId: string;
+    owners: boolean;
+    stockMovements: boolean;
+    closings: boolean;
+    allJournals: boolean;
+    allBatches: boolean;
+  }>({
+    companyId: '',
+    owners: false,
+    stockMovements: false,
+    closings: false,
+    allJournals: false,
+    allBatches: false,
+  });
+
+  const inFlightOwnersRef = useRef<Promise<CompanyOwner[]> | null>(null);
+  const inFlightMovementsRef = useRef<Promise<StockMovementRecord[]> | null>(null);
+  const inFlightClosingsRef = useRef<Promise<ClosingHistoryRecord[]> | null>(null);
+  const inFlightAllJournalsRef = useRef<Promise<void> | null>(null);
+  const inFlightAllBatchesRef = useRef<Promise<InventoryBatch[]> | null>(null);
 
   const mode: 'landing' | 'demo' | 'auth' = !workspaceEntered
     ? 'landing'
@@ -438,20 +528,48 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (!user) return;
       setLoading(true);
       setError(null);
+      setCloudOwners([]);
+      setCloudStockMovements([]);
+      setCloudClosingHistory([]);
+      itemsCursorRef.current = null;
+      batchesCursorRef.current = null;
+      journalsCursorRef.current = null;
+      stockMovementsCursorRef.current = null;
+      closingsCursorRef.current = null;
+      setHasMoreItems(false);
+      setHasMoreBatches(false);
+      setHasMoreJournals(false);
+      setHasMoreStockMovements(false);
+      setHasMoreClosings(false);
+      lazyLoadedRef.current = {
+        companyId,
+        owners: false,
+        stockMovements: false,
+        closings: false,
+        allJournals: false,
+        allBatches: false,
+      };
+      inFlightOwnersRef.current = null;
+      inFlightMovementsRef.current = null;
+      inFlightClosingsRef.current = null;
+      inFlightAllJournalsRef.current = null;
+      inFlightAllBatchesRef.current = null;
+
       try {
         const existingCompany = cloudCompaniesRef.current.find((c) => c.id === companyId);
         const ws = await fsLoadCompanyWorkspace(user.uid, companyId, { existingCompany });
         setCloudAccounts(ws.accounts);
-        setCloudOwners(ws.owners);
         setCloudItems(ws.items);
         setCloudBatches(ws.batches);
-        setCloudStockMovements(ws.stockMovements);
         setCloudJournals(ws.journals);
-        setCloudClosingHistory(ws.closingHistory);
+        itemsCursorRef.current = ws.itemsCursor;
+        setHasMoreItems(ws.hasMoreItems);
+        batchesCursorRef.current = ws.batchesCursor;
+        setHasMoreBatches(ws.hasMoreBatches);
         journalsCursorRef.current = ws.journalsCursor;
         setHasMoreJournals(ws.hasMoreJournals);
-        stockMovementsCursorRef.current = ws.stockMovementsCursor;
-        setHasMoreStockMovements(ws.hasMoreStockMovements);
+        if (!ws.hasMoreJournals) lazyLoadedRef.current.allJournals = true;
+        if (!ws.hasMoreBatches) lazyLoadedRef.current.allBatches = true;
         if (!existingCompany) {
           setCloudCompanies((prev) =>
             prev.map((c) => (c.id === companyId ? ws.company : c)),
@@ -466,6 +584,220 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [user],
   );
 
+  const ensureOwnersLoaded = useCallback(async (): Promise<CompanyOwner[]> => {
+    if (mode !== 'auth' || !user || !cloudActiveId) {
+      return demoStore.ownersByCompany[demoStore.activeCompanyId] ?? [];
+    }
+    if (lazyLoadedRef.current.companyId === cloudActiveId && lazyLoadedRef.current.owners) {
+      return cloudOwners;
+    }
+    if (inFlightOwnersRef.current) {
+      return inFlightOwnersRef.current;
+    }
+    const targetCompanyId = cloudActiveId;
+    setLoadingOwners(true);
+    const promise = fsLoadOwners(user.uid, targetCompanyId)
+      .then((list) => {
+        if (lazyLoadedRef.current.companyId === targetCompanyId) {
+          setCloudOwners(list);
+          lazyLoadedRef.current.owners = true;
+        }
+        return list;
+      })
+      .catch((err) => {
+        notify('error', formatCloudError(err, 'Gagal memuat daftar pemilik / sekutu.'));
+        return [];
+      })
+      .finally(() => {
+        inFlightOwnersRef.current = null;
+        setLoadingOwners(false);
+      });
+    inFlightOwnersRef.current = promise;
+    return promise;
+  }, [mode, user, cloudActiveId, cloudOwners, demoStore, notify]);
+
+  const ensureStockMovementsLoaded = useCallback(async (): Promise<StockMovementRecord[]> => {
+    if (mode !== 'auth' || !user || !cloudActiveId) {
+      return demoStore.stockMovementsByCompany?.[demoStore.activeCompanyId] ?? [];
+    }
+    if (lazyLoadedRef.current.companyId === cloudActiveId && lazyLoadedRef.current.stockMovements) {
+      return cloudStockMovements;
+    }
+    if (inFlightMovementsRef.current) {
+      return inFlightMovementsRef.current;
+    }
+    const targetCompanyId = cloudActiveId;
+    setLoadingStockMovements(true);
+    const promise = fsLoadStockMovements(user.uid, targetCompanyId, null)
+      .then((page) => {
+        if (lazyLoadedRef.current.companyId === targetCompanyId) {
+          setCloudStockMovements((prev) => mergePaginatedById(page.items, prev));
+          stockMovementsCursorRef.current = page.nextCursor;
+          setHasMoreStockMovements(page.hasMore);
+          lazyLoadedRef.current.stockMovements = true;
+        }
+        return page.items;
+      })
+      .catch((err) => {
+        notify('error', formatCloudError(err, 'Gagal memuat riwayat mutasi stok.'));
+        return [];
+      })
+      .finally(() => {
+        inFlightMovementsRef.current = null;
+        setLoadingStockMovements(false);
+      });
+    inFlightMovementsRef.current = promise;
+    return promise;
+  }, [mode, user, cloudActiveId, cloudStockMovements, demoStore, notify]);
+
+  const ensureClosingsLoaded = useCallback(async (): Promise<ClosingHistoryRecord[]> => {
+    if (mode !== 'auth' || !user || !cloudActiveId) {
+      return demoStore.closingByCompany[demoStore.activeCompanyId] ?? [];
+    }
+    if (lazyLoadedRef.current.companyId === cloudActiveId && lazyLoadedRef.current.closings) {
+      return cloudClosingHistory;
+    }
+    if (inFlightClosingsRef.current) {
+      return inFlightClosingsRef.current;
+    }
+    const targetCompanyId = cloudActiveId;
+    setLoadingClosings(true);
+    const promise = fsLoadClosings(user.uid, targetCompanyId, null)
+      .then((page) => {
+        if (lazyLoadedRef.current.companyId === targetCompanyId) {
+          setCloudClosingHistory((prev) => mergePaginatedById(page.items, prev));
+          closingsCursorRef.current = page.nextCursor;
+          setHasMoreClosings(page.hasMore);
+          lazyLoadedRef.current.closings = true;
+        }
+        return page.items;
+      })
+      .catch((err) => {
+        notify('error', formatCloudError(err, 'Gagal memuat riwayat tutup buku.'));
+        return [];
+      })
+      .finally(() => {
+        inFlightClosingsRef.current = null;
+        setLoadingClosings(false);
+      });
+    inFlightClosingsRef.current = promise;
+    return promise;
+  }, [mode, user, cloudActiveId, cloudClosingHistory, demoStore, notify]);
+
+  const ensureAllJournalsLoaded = useCallback(async () => {
+    if (mode !== 'auth' || !user || !cloudActiveId) return;
+    if (lazyLoadedRef.current.companyId === cloudActiveId && lazyLoadedRef.current.allJournals) return;
+    if (!journalsCursorRef.current) {
+      lazyLoadedRef.current.allJournals = true;
+      return;
+    }
+    if (inFlightAllJournalsRef.current) {
+      return inFlightAllJournalsRef.current;
+    }
+    const targetCompanyId = cloudActiveId;
+    setLoadingMoreJournals(true);
+    const promise = (async () => {
+      try {
+        let cursor: FirestoreCursor = journalsCursorRef.current;
+        let hasMore = true;
+        let pages = 0;
+        const collected: JournalEntry[] = [];
+        while (cursor && hasMore && pages < 20) {
+          const page = await fsLoadMoreJournals(user.uid, targetCompanyId, cursor);
+          if (lazyLoadedRef.current.companyId !== targetCompanyId) return;
+          collected.push(...page.items);
+          cursor = page.nextCursor;
+          hasMore = page.hasMore;
+          pages += 1;
+        }
+        if (lazyLoadedRef.current.companyId === targetCompanyId) {
+          if (collected.length > 0) {
+            setCloudJournals((prev) => {
+              const merged = mergePaginatedById(prev, collected);
+              journalsRef.current = merged;
+              return merged;
+            });
+          }
+          journalsCursorRef.current = cursor;
+          setHasMoreJournals(hasMore);
+          if (!hasMore) lazyLoadedRef.current.allJournals = true;
+        }
+      } catch (err) {
+        notify('error', formatCloudError(err, 'Gagal memuat seluruh jurnal tahun berjalan.'));
+      } finally {
+        inFlightAllJournalsRef.current = null;
+        setLoadingMoreJournals(false);
+      }
+    })();
+    inFlightAllJournalsRef.current = promise;
+    return promise;
+  }, [mode, user, cloudActiveId, notify]);
+
+  const ensureAllActiveBatchesLoaded = useCallback(async (): Promise<InventoryBatch[]> => {
+    if (mode !== 'auth' || !user || !cloudActiveId) return cloudBatches;
+    if (lazyLoadedRef.current.companyId === cloudActiveId && lazyLoadedRef.current.allBatches) {
+      return cloudBatches;
+    }
+    if (!batchesCursorRef.current) {
+      lazyLoadedRef.current.allBatches = true;
+      return cloudBatches;
+    }
+    if (inFlightAllBatchesRef.current) {
+      return inFlightAllBatchesRef.current;
+    }
+    const targetCompanyId = cloudActiveId;
+    const promise = (async () => {
+      try {
+        let cursor: FirestoreCursor = batchesCursorRef.current;
+        let hasMore = true;
+        let pages = 0;
+        const collected: InventoryBatch[] = [];
+        while (cursor && hasMore && pages < 10) {
+          const page = await fsLoadMoreBatches(user.uid, targetCompanyId, cursor);
+          if (lazyLoadedRef.current.companyId !== targetCompanyId) return cloudBatches;
+          collected.push(...page.items);
+          cursor = page.nextCursor;
+          hasMore = page.hasMore;
+          pages += 1;
+        }
+        const merged = mergePaginatedById(cloudBatches, collected);
+        if (lazyLoadedRef.current.companyId === targetCompanyId) {
+          if (collected.length > 0) {
+            setCloudBatches(merged);
+          }
+          batchesCursorRef.current = cursor;
+          setHasMoreBatches(hasMore);
+          if (!hasMore) lazyLoadedRef.current.allBatches = true;
+        }
+        return merged;
+      } catch (err) {
+        notify('error', formatCloudError(err, 'Gagal memuat layer batch FIFO berikutnya.'));
+        return cloudBatches;
+      } finally {
+        inFlightAllBatchesRef.current = null;
+      }
+    })();
+    inFlightAllBatchesRef.current = promise;
+    return promise;
+  }, [mode, user, cloudActiveId, cloudBatches, notify]);
+
+  const loadMoreItems = useCallback(async () => {
+    if (mode !== 'auth' || !user || !cloudActiveId || !itemsCursorRef.current || loadingMoreItems) {
+      return;
+    }
+    setLoadingMoreItems(true);
+    try {
+      const page = await fsLoadMoreItems(user.uid, cloudActiveId, itemsCursorRef.current);
+      itemsCursorRef.current = page.nextCursor;
+      setHasMoreItems(page.hasMore);
+      setCloudItems((prev) => mergePaginatedById(prev, page.items));
+    } catch (err) {
+      notify('error', formatCloudError(err, 'Gagal memuat daftar SKU berikutnya.'));
+    } finally {
+      setLoadingMoreItems(false);
+    }
+  }, [mode, user, cloudActiveId, loadingMoreItems, notify]);
+
   const loadMoreJournals = useCallback(async () => {
     if (mode !== 'auth' || !user || !cloudActiveId || !journalsCursorRef.current || loadingMoreJournals) {
       return;
@@ -475,6 +807,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const page = await fsLoadMoreJournals(user.uid, cloudActiveId, journalsCursorRef.current);
       journalsCursorRef.current = page.nextCursor;
       setHasMoreJournals(page.hasMore);
+      if (!page.hasMore) lazyLoadedRef.current.allJournals = true;
       setCloudJournals((prev) => mergePaginatedById(prev, page.items));
     } catch (err) {
       notify('error', formatCloudError(err, 'Gagal memuat halaman jurnal berikutnya.'));
@@ -510,6 +843,94 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, [mode, user, cloudActiveId, loadingMoreStockMovements, notify]);
 
+  const ensureAllStockMovementsLoaded = useCallback(async () => {
+    if (mode !== 'auth' || !user || !cloudActiveId) return;
+    if (!stockMovementsCursorRef.current) return;
+    const targetCompanyId = cloudActiveId;
+    setLoadingMoreStockMovements(true);
+    try {
+      let cursor: FirestoreCursor = stockMovementsCursorRef.current;
+      let hasMore = true;
+      let pages = 0;
+      const collected: StockMovementRecord[] = [];
+      while (cursor && hasMore && pages < 20) {
+        const page = await fsLoadMoreStockMovements(user.uid, targetCompanyId, cursor);
+        if (lazyLoadedRef.current.companyId !== targetCompanyId) return;
+        collected.push(...page.items);
+        cursor = page.nextCursor;
+        hasMore = page.hasMore;
+        pages += 1;
+      }
+      if (lazyLoadedRef.current.companyId === targetCompanyId) {
+        if (collected.length > 0) {
+          setCloudStockMovements((prev) => mergePaginatedById(prev, collected));
+        }
+        stockMovementsCursorRef.current = cursor;
+        setHasMoreStockMovements(hasMore);
+      }
+    } catch (err) {
+      notify('error', formatCloudError(err, 'Gagal memuat seluruh riwayat mutasi stok.'));
+    } finally {
+      setLoadingMoreStockMovements(false);
+    }
+  }, [mode, user, cloudActiveId, notify]);
+
+  const queryJournalsPage = useCallback(
+    async (options: {
+      referenceType?: JournalEntry['referenceType'] | 'ALL';
+      startDate?: string;
+      endDate?: string;
+      cursor?: FirestoreCursor;
+      pageSize?: number;
+    }) => {
+      if (mode !== 'auth' || !user || !cloudActiveId) {
+        return { items: [], nextCursor: null, hasMore: false };
+      }
+      return fsQueryJournalsPage(user.uid, cloudActiveId, options);
+    },
+    [mode, user, cloudActiveId],
+  );
+
+  const queryStockMovementsPage = useCallback(
+    async (options: {
+      itemId?: string;
+      direction?: 'ALL' | StockMovementDirection;
+      startDate?: string;
+      endDate?: string;
+      cursor?: FirestoreCursor;
+      pageSize?: number;
+    }) => {
+      if (mode !== 'auth' || !user || !cloudActiveId) {
+        return { items: [], nextCursor: null, hasMore: false };
+      }
+      return fsQueryStockMovementsPage(user.uid, cloudActiveId, options);
+    },
+    [mode, user, cloudActiveId],
+  );
+
+  const loadMoreClosings = useCallback(async () => {
+    if (
+      mode !== 'auth' ||
+      !user ||
+      !cloudActiveId ||
+      !closingsCursorRef.current ||
+      loadingMoreClosings
+    ) {
+      return;
+    }
+    setLoadingMoreClosings(true);
+    try {
+      const page = await fsLoadClosings(user.uid, cloudActiveId, closingsCursorRef.current);
+      closingsCursorRef.current = page.nextCursor;
+      setHasMoreClosings(page.hasMore);
+      setCloudClosingHistory((prev) => mergePaginatedById(prev, page.items));
+    } catch (err) {
+      notify('error', formatCloudError(err, 'Gagal memuat riwayat tutup buku berikutnya.'));
+    } finally {
+      setLoadingMoreClosings(false);
+    }
+  }, [mode, user, cloudActiveId, loadingMoreClosings, notify]);
+
   const bootstrapAuthUser = useCallback(async () => {
     if (!user) return;
     setLoading(true);
@@ -536,10 +957,16 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       void bootstrapAuthUser();
     } else {
       ensuredProfileUidRef.current = null;
+      itemsCursorRef.current = null;
+      batchesCursorRef.current = null;
       journalsCursorRef.current = null;
       stockMovementsCursorRef.current = null;
+      closingsCursorRef.current = null;
+      setHasMoreItems(false);
+      setHasMoreBatches(false);
       setHasMoreJournals(false);
       setHasMoreStockMovements(false);
+      setHasMoreClosings(false);
     }
   }, [user, bootstrapAuthUser]);
 
@@ -548,6 +975,38 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       void loadCloudWorkspace(cloudActiveId);
     }
   }, [user, cloudActiveId, loadCloudWorkspace]);
+
+  // Lazy-load secondary subcollections and complete paginated datasets only when the active section needs them
+  useEffect(() => {
+    if (mode !== 'auth' || !user || !cloudActiveId || loading) return;
+    if (activeNav === 'inventory') {
+      void ensureStockMovementsLoaded();
+      if (hasMoreBatches) void ensureAllActiveBatchesLoaded();
+    } else if (activeNav === 'sales' && hasMoreBatches) {
+      void ensureAllActiveBatchesLoaded();
+    } else if (activeNav === 'settings') {
+      void ensureOwnersLoaded();
+    } else if (activeNav === 'equity') {
+      void ensureOwnersLoaded();
+      void ensureClosingsLoaded();
+      if (hasMoreJournals) void ensureAllJournalsLoaded();
+    } else if ((activeNav === 'reports' || activeNav === 'tax') && hasMoreJournals) {
+      void ensureAllJournalsLoaded();
+    }
+  }, [
+    mode,
+    user,
+    cloudActiveId,
+    loading,
+    activeNav,
+    hasMoreBatches,
+    hasMoreJournals,
+    ensureStockMovementsLoaded,
+    ensureOwnersLoaded,
+    ensureClosingsLoaded,
+    ensureAllJournalsLoaded,
+    ensureAllActiveBatchesLoaded,
+  ]);
 
   const companies = mode === 'demo' ? demoStore.companies : cloudCompanies;
   const activeCompanyId = mode === 'demo' ? demoStore.activeCompanyId : cloudActiveId;
@@ -617,6 +1076,20 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ? demoStore.journalsByCompany[activeCompany.id] ?? []
         : cloudJournals,
     [mode, activeCompany, demoStore.journalsByCompany, cloudJournals],
+  );
+  const journalsRef = useRef<JournalEntry[]>(journals);
+  journalsRef.current = journals;
+
+  const equityRatioMode = resolveEquityRatioMode(activeCompany?.equityRatioMode);
+
+  const capitalSummary = useMemo(
+    () => summarizeCapitalContributionsByOwner(journals, owners),
+    [journals, owners],
+  );
+
+  const effectiveOwners = useMemo(
+    () => computeEffectiveOwners(owners, equityRatioMode, capitalSummary.byOwnerId),
+    [owners, equityRatioMode, capitalSummary.byOwnerId],
   );
 
   const closingHistory = useMemo(
@@ -1163,20 +1636,30 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const saveOwners = useCallback(
-    async (newOwners: Omit<CompanyOwner, 'id' | 'companyId'>[]) => {
+    async (newOwners: OwnerDraftInput[]) => {
       if (!activeCompany) return;
       if (!guardProAction('Ubah Komposisi Pemilik / Sekutu')) {
         throw new Error('Masa aktif Paket Pro berakhir. Silakan aktifkan Paket Pro untuk melanjutkan.');
       }
+      if (newOwners.length === 0) {
+        throw new Error('Minimal wajib terdapat 1 pemilik / sekutu.');
+      }
+      const activeRatioMode = resolveEquityRatioMode(activeCompany.equityRatioMode);
+      const skipPctValidation = activeRatioMode === 'AUTO_FROM_CAPITAL';
       const totalPct = round2(newOwners.reduce((s, o) => s + o.profitSharePercentage, 0));
-      if (Math.abs(totalPct - 100) > 0.05) {
+      if (!skipPctValidation && Math.abs(totalPct - 100) > 0.05) {
         throw new Error(`Total porsi bagi hasil pemilik harus 100% (saat ini ${totalPct}%).`);
       }
       if (mode === 'demo') {
         const mapped = newOwners.map((o, idx) => ({
-          id: `demo-owner-${Date.now()}-${idx}`,
+          id: o.id || `demo-owner-${Date.now()}-${idx}`,
           companyId: activeCompany.id,
-          ...o,
+          ownerName: o.ownerName,
+          ownerTaxType: o.ownerTaxType,
+          npwpOrNik: o.npwpOrNik,
+          role: o.role,
+          profitSharePercentage: o.profitSharePercentage,
+          capitalContribution: o.capitalContribution,
         }));
         setDemoStore((prev) => ({
           ...prev,
@@ -1187,14 +1670,25 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       if (!user) throw new Error('Silakan masuk dengan Google terlebih dahulu.');
       try {
-        const createdOwners = await fsReplaceOwners(user.uid, activeCompany.id, owners, newOwners);
-        setCloudOwners(createdOwners);
+        const currentOwners =
+          lazyLoadedRef.current.companyId === activeCompany.id && lazyLoadedRef.current.owners
+            ? owners
+            : await ensureOwnersLoaded();
+        const syncedOwners = await fsReplaceOwners(
+          user.uid,
+          activeCompany.id,
+          currentOwners,
+          newOwners,
+          { skipPctValidation },
+        );
+        setCloudOwners(syncedOwners);
+        lazyLoadedRef.current.owners = true;
         notify('success', 'Komposisi pemilik / sekutu tersimpan di Firebase Firestore.');
       } catch (err) {
         throw new Error(formatCloudError(err, 'Gagal menyimpan pemilik.'));
       }
     },
-    [activeCompany, mode, user, owners, guardProAction, notify],
+    [activeCompany, mode, user, owners, ensureOwnersLoaded, guardProAction, notify],
   );
 
   const addInventoryItem = useCallback(
@@ -1393,7 +1887,16 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       if (!user) throw new Error('Silakan masuk dengan Google terlebih dahulu.');
       try {
-        const res = await fsRecordStockMovement(user.uid, activeCompany.id, items, batches, payload);
+        const activeBatches = hasMoreBatches
+          ? await ensureAllActiveBatchesLoaded()
+          : batches;
+        const res = await fsRecordStockMovement(
+          user.uid,
+          activeCompany.id,
+          items,
+          activeBatches,
+          payload,
+        );
         if (res.newBatch) {
           setCloudBatches((prev) => [...prev, res.newBatch!]);
         } else if (res.updatedBatches.length > 0) {
@@ -1416,7 +1919,17 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         throw new Error(formatCloudError(err, 'Gagal mencatat mutasi stok.'));
       }
     },
-    [activeCompany, mode, user, items, batches, guardProAction, notify],
+    [
+      activeCompany,
+      mode,
+      user,
+      items,
+      batches,
+      hasMoreBatches,
+      ensureAllActiveBatchesLoaded,
+      guardProAction,
+      notify,
+    ],
   );
 
   const submitPurchase = useCallback(
@@ -1495,7 +2008,16 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       if (!user) throw new Error('Silakan masuk dengan Google terlebih dahulu.');
       try {
-        const res = await fsRecordPurchase(user.uid, activeCompany.id, items, batches, payload);
+        const activeBatches = hasMoreBatches
+          ? await ensureAllActiveBatchesLoaded()
+          : batches;
+        const res = await fsRecordPurchase(
+          user.uid,
+          activeCompany.id,
+          items,
+          activeBatches,
+          payload,
+        );
         setCloudBatches((prev) => [...prev, res.newBatch]);
         setCloudJournals((prev) => [res.newJournal, ...prev]);
         setCloudStockMovements((prev) => [res.newMovement, ...prev]);
@@ -1504,7 +2026,17 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         throw new Error(formatCloudError(err, 'Gagal mencatat pembelian.'));
       }
     },
-    [activeCompany, mode, user, items, batches, guardProAction, notify],
+    [
+      activeCompany,
+      mode,
+      user,
+      items,
+      batches,
+      hasMoreBatches,
+      ensureAllActiveBatchesLoaded,
+      guardProAction,
+      notify,
+    ],
   );
 
   const submitSale = useCallback(
@@ -1586,7 +2118,10 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       if (!user) throw new Error('Silakan masuk dengan Google terlebih dahulu.');
       try {
-        const res = await fsRecordSale(user.uid, activeCompany.id, items, batches, payload);
+        const activeBatches = hasMoreBatches
+          ? await ensureAllActiveBatchesLoaded()
+          : batches;
+        const res = await fsRecordSale(user.uid, activeCompany.id, items, activeBatches, payload);
         const updMap = new Map(res.updatedBatches.map((u) => [u.id, u.qtyRemaining]));
         setCloudBatches((prev) =>
           prev
@@ -1603,7 +2138,17 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         throw new Error(formatCloudError(err, 'Gagal mencatat penjualan.'));
       }
     },
-    [activeCompany, mode, user, batches, items, guardProAction, notify],
+    [
+      activeCompany,
+      mode,
+      user,
+      batches,
+      items,
+      hasMoreBatches,
+      ensureAllActiveBatchesLoaded,
+      guardProAction,
+      notify,
+    ],
   );
 
   const submitExpense = useCallback(
@@ -1660,6 +2205,79 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [activeCompany, mode, user, accounts, guardProAction, notify],
   );
 
+  const submitCapitalContribution = useCallback(
+    async (payload: CreateCapitalContributionPayload) => {
+      if (!activeCompany) return;
+      if (!guardProAction('Catat Saldo Awal & Setoran Modal')) {
+        throw new Error('Masa aktif Paket Pro berakhir. Silakan aktifkan Paket Pro untuk melanjutkan.');
+      }
+      const matchedOwner = payload.ownerId
+        ? owners.find((o) => o.id === payload.ownerId)
+        : undefined;
+      const capitalOwnerId = matchedOwner?.id || payload.ownerId || undefined;
+      const capitalOwnerName = matchedOwner?.ownerName || payload.ownerName || undefined;
+
+      if (mode === 'demo') {
+        const capitalAccountName =
+          accounts.find((a) => a.code === '3101')?.name ?? 'Modal Disetor Pemegang Saham';
+        const rawLines = buildCapitalContributionJournalLines({
+          cashAmount: payload.cashAmount,
+          bankAmount: payload.bankAmount,
+          capitalAccountName,
+        });
+        const entry: JournalEntry = {
+          id: `demo-jrn-${Date.now()}`,
+          companyId: activeCompany.id,
+          entryDate: payload.entryDate,
+          referenceType: payload.referenceType,
+          referenceNo: payload.referenceNo,
+          description: payload.description,
+          lines: rawLines.map((l, idx) => ({ id: `dl-${Date.now()}-${idx}`, ...l })),
+          capitalOwnerId,
+          capitalOwnerName,
+        };
+        setDemoStore((prev) => ({
+          ...prev,
+          journalsByCompany: {
+            ...prev.journalsByCompany,
+            [activeCompany.id]: [entry, ...(prev.journalsByCompany[activeCompany.id] ?? [])],
+          },
+        }));
+        notify(
+          'success',
+          `${payload.referenceType === 'OPENING' ? 'Saldo awal' : 'Tambahan modal disetor'} ${payload.referenceNo} berhasil diposting ke Buku Besar.`,
+        );
+        return;
+      }
+
+      if (!user) throw new Error('Silakan masuk dengan Google terlebih dahulu.');
+      try {
+        const newJournal = await fsRecordCapitalContribution(
+          user.uid,
+          activeCompany.id,
+          accounts,
+          {
+            ...payload,
+            ownerId: capitalOwnerId,
+            ownerName: capitalOwnerName,
+          },
+        );
+        setCloudJournals((prev) => {
+          const next = [newJournal, ...prev];
+          journalsRef.current = next;
+          return next;
+        });
+        notify(
+          'success',
+          `${payload.referenceType === 'OPENING' ? 'Saldo awal' : 'Tambahan modal disetor'} ${payload.referenceNo} berhasil diposting ke Buku Besar.`,
+        );
+      } catch (err) {
+        throw new Error(formatCloudError(err, 'Gagal mencatat setoran modal.'));
+      }
+    },
+    [activeCompany, mode, user, accounts, owners, guardProAction, notify],
+  );
+
   const submitProfitClosing = useCallback(
     async (params: {
       retainedEarningsPct: number;
@@ -1679,7 +2297,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           netProfitAfterTax: fiscalReconciliation.netProfitAfterTaxForDividend,
           retainedEarningsPct: params.retainedEarningsPct,
           reinvestDividendInId: params.reinvestDividendInId,
-          owners,
+          owners: effectiveOwners,
         });
         const nowSuffix = Date.now().toString().slice(-4);
         const refNo = `CLS-${fiscalYear}-${nowSuffix}`;
@@ -1806,19 +2424,42 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       if (!user) throw new Error('Silakan masuk dengan Google terlebih dahulu.');
       try {
-        const res = await fsExecuteProfitClosing(user.uid, activeCompany, accounts, owners, {
-          fiscalYear,
-          netProfitAfterTax: fiscalReconciliation.netProfitAfterTaxForDividend,
-          retainedEarningsPct: params.retainedEarningsPct,
-          reinvestDividendInId: params.reinvestDividendInId,
-          corporateTaxPayable: fiscalReconciliation.taxPayable,
-          pph29Underpayment: fiscalReconciliation.pph29Underpayment,
-          disburseImmediately: params.disburseImmediately,
-          paymentMethod: params.paymentMethod,
-          paidDate: params.paidDate,
-        });
+        if (hasMoreJournals) {
+          await ensureAllJournalsLoaded();
+        }
+        const currentOwners =
+          lazyLoadedRef.current.companyId === activeCompany.id && lazyLoadedRef.current.owners
+            ? owners
+            : await ensureOwnersLoaded();
+        const freshSummary = summarizeCapitalContributionsByOwner(journalsRef.current, currentOwners);
+        const resolvedEffectiveOwners = computeEffectiveOwners(
+          currentOwners,
+          activeCompany.equityRatioMode,
+          freshSummary.byOwnerId,
+        );
+        const res = await fsExecuteProfitClosing(
+          user.uid,
+          activeCompany,
+          accounts,
+          resolvedEffectiveOwners,
+          {
+            fiscalYear,
+            netProfitAfterTax: fiscalReconciliation.netProfitAfterTaxForDividend,
+            retainedEarningsPct: params.retainedEarningsPct,
+            reinvestDividendInId: params.reinvestDividendInId,
+            corporateTaxPayable: fiscalReconciliation.taxPayable,
+            pph29Underpayment: fiscalReconciliation.pph29Underpayment,
+            disburseImmediately: params.disburseImmediately,
+            paymentMethod: params.paymentMethod,
+            paidDate: params.paidDate,
+          },
+        );
         if (res.newJournals.length > 0) {
-          setCloudJournals((prev) => [...res.newJournals, ...prev]);
+          setCloudJournals((prev) => {
+            const next = [...res.newJournals, ...prev];
+            journalsRef.current = next;
+            return next;
+          });
         }
         setCloudClosingHistory((prev) => [res.record, ...prev]);
         notify(
@@ -1837,7 +2478,11 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       user,
       fiscalYear,
       owners,
+      effectiveOwners,
       accounts,
+      hasMoreJournals,
+      ensureAllJournalsLoaded,
+      ensureOwnersLoaded,
       guardProAction,
       notify,
     ],
@@ -2136,6 +2781,9 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     switchCompany,
     accounts,
     owners,
+    effectiveOwners,
+    equityRatioMode,
+    capitalSummary,
     items,
     batches,
     stockMovements,
@@ -2143,12 +2791,26 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     lowStockCount,
     journals,
     closingHistory,
+    hasMoreItems: mode === 'auth' ? hasMoreItems : false,
+    loadingMoreItems,
+    loadMoreItems,
     hasMoreJournals: mode === 'auth' ? hasMoreJournals : false,
     loadingMoreJournals,
     loadMoreJournals,
     hasMoreStockMovements: mode === 'auth' ? hasMoreStockMovements : false,
     loadingMoreStockMovements,
     loadMoreStockMovements,
+    hasMoreClosings: mode === 'auth' ? hasMoreClosings : false,
+    loadingMoreClosings,
+    loadMoreClosings,
+    loadingOwners: mode === 'auth' ? loadingOwners : false,
+    loadingStockMovements: mode === 'auth' ? loadingStockMovements : false,
+    loadingClosings: mode === 'auth' ? loadingClosings : false,
+    ensureStockMovementsLoaded,
+    ensureAllJournalsLoaded,
+    ensureAllStockMovementsLoaded,
+    queryJournalsPage,
+    queryStockMovementsPage,
     incomeStatement,
     balanceSheet,
     fiscalReconciliation,
@@ -2171,6 +2833,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     submitPurchase,
     submitSale,
     submitExpense,
+    submitCapitalContribution,
     submitProfitClosing,
     settleClosingDividend,
     settleClosingTax,

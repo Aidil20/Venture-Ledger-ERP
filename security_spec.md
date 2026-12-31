@@ -2,12 +2,12 @@
 
 ## 1. Data Invariants
 1. **Strict Multi-Tenant Isolation**: Every document lives under `/users/{uid}/...` and carries `ownerUid` matching `request.auth.uid`. Cross-user reads, lists, or writes are denied.
-2. **Cryptographic UID Identity**: Every authenticated read/write requires `request.auth != null && request.auth.uid == uid`. Rules never authorize based on `request.auth.token.email`, preventing email spoofing while allowing legitimate Google Sign-In accounts whose provider omits `email_verified: true`.
-3. **Parent Integrity (Master Gate)**: Subcollection records under `/companies/{companyId}` require the parent company document to exist and belong to `request.auth.uid`, and `data.companyId == companyId`.
-4. **Immutable Audit Fields**: `ownerUid`, `companyId`, and `createdAt` cannot be modified after creation.
+2. **Verified Cryptographic UID Identity**: Every authenticated read requires `request.auth != null && request.auth.uid == uid`, and every client write requires `request.auth.token.email_verified == true` (`isVerifiedOwner`). Rules never authorize based on `request.auth.token.email`, preventing email spoofing.
+3. **Parent Integrity (Master Gate)**: Subcollection records under `/companies/{companyId}` require the parent company document to exist and belong to `request.auth.uid` (consolidated via single `companyOwnedAndActive` `getAfter()` lookup), and `data.companyId == companyId`.
+4. **Immutable Audit Fields**: `ownerUid`, `companyId`, and `createdAt` cannot be modified after creation. `allow get` checks `(resource == null || existing().ownerUid == request.auth.uid)` and `allow delete` on `owners` checks `existing().ownerUid == request.auth.uid`.
 5. **Temporal Integrity**: `createdAt` must equal `request.time` on creation; `updatedAt` (where applicable) must equal `request.time` on create and update.
-6. **Bounded Payloads**: Every string enforces `.size()` limits matching `firebase-blueprint.json`; `journal.lines` is bounded to `2..50` items and `closing.allocations` to `1..20` items.
-7. **Immutable Accounting Ledger**: `journals`, `stockMovements`, and `closings` cannot be overwritten or deleted from client SDKs (append-only ledger integrity).
+6. **Bounded Payloads**: Every string enforces `.size()` limits matching `firebase-blueprint.json`; `journal.lines` (`2..50` items, validated via `isValidJournalLine`) and `closing.allocations` (`1..20` items, validated via `isValidClosingAllocation`) are strictly typed.
+7. **Immutable Accounting Ledger**: `journals`, `stockMovements`, and `closings` cannot be overwritten or deleted from client SDKs (append-only ledger integrity, except explicit `dividendPayoutStatus`/`taxPaymentStatus` settlement transitions on `closings`).
 8. **Pro Subscription Tamper Protection**: Client company creation only permits `subscription.status == 'TRIAL'` bounded within 15 days; clients are strictly forbidden from modifying `subscription`, and subcollection writes require an active (`TRIAL` or `ACTIVE`) subscription whose `expiresAt > request.time` (expired companies remain readable in Read-Only Grace Mode).
 
 ## 2. The "Dirty Dozen" Attack Payloads (All Must Return `PERMISSION_DENIED`)
