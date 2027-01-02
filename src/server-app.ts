@@ -31,6 +31,7 @@ import {
   validateMidtransConfig,
   verifyMidtransSignature,
 } from './lib/midtrans-service.ts';
+import { executeAiFinancialAnalysis } from './lib/ai-analysis-service.ts';
 
 dotenv.config();
 
@@ -365,6 +366,23 @@ app.post('/api/v1/billing/midtrans-webhook', (req, res) => {
     });
   } catch (error) {
     handleRouteError(res, error, 'Gagal memproses notifikasi webhook Midtrans.');
+  }
+});
+
+// ---- Asisten Analisis AI (Server-Side Gemini REST, UU PDP Anonymous Payload) ----
+app.post('/api/v1/ai/analyze', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const rawBody =
+      typeof req.body === 'object' && req.body !== null && !Array.isArray(req.body)
+        ? (req.body as Record<string, unknown>)
+        : {};
+    const result = await executeAiFinancialAnalysis({
+      uid: req.user!.uid,
+      rawBody,
+    });
+    res.status(result.status).json(result.body);
+  } catch (error) {
+    handleRouteError(res, error, 'Gagal memproses analisis keuangan AI.');
   }
 });
 

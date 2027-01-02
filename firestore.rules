@@ -388,6 +388,8 @@ service cloud.firestore {
         && data.lines is list && data.lines.size() >= 2 && data.lines.size() <= 50
         && isValidJournalLine(data.lines[0])
         && isValidJournalLine(data.lines[1])
+        && (data.lines.size() < 3 || isValidJournalLine(data.lines[2]))
+        && (data.lines.size() < 4 || isValidJournalLine(data.lines[3]))
         && (!('lineItems' in data) || (
           data.lineItems is list && data.lineItems.size() <= 50
           && (data.lineItems.size() == 0 || isValidJournalSaleLineItem(data.lineItems[0]))
@@ -477,8 +479,11 @@ service cloud.firestore {
     }
 
     function isPeriodUnlocked(uid, companyId, dateStr) {
-      return !exists(/databases/$(database)/documents/users/$(uid)/companies/$(companyId)/lockedPeriods/$('Y-' + dateStr[0:4]))
-        && !exists(/databases/$(database)/documents/users/$(uid)/companies/$(companyId)/lockedPeriods/$('M-' + dateStr[0:7]));
+      let yearLockId = 'Y-' + dateStr[0:4];
+      let monthLockId = 'M-' + dateStr[0:7];
+      return isDateString(dateStr)
+        && !exists(/databases/$(database)/documents/users/$(uid)/companies/$(companyId)/lockedPeriods/$(yearLockId))
+        && !exists(/databases/$(database)/documents/users/$(uid)/companies/$(companyId)/lockedPeriods/$(monthLockId));
     }
 
     function isValidLockedPeriod(data, companyId, uid, periodId) {
@@ -550,6 +555,27 @@ service cloud.firestore {
         && (!('createdByRole' in data) || data.createdByRole in ['owner', 'akuntan', 'kasir'])
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidAiUsage(data, companyId, uid, dateKey) {
+      return data.keys().hasAll(['ownerUid', 'companyId', 'dateKey', 'count', 'updatedAt'])
+        && data.keys().hasOnly(['ownerUid', 'companyId', 'dateKey', 'count', 'updatedAt'])
+        && data.ownerUid is string && data.ownerUid == uid && isValidId(data.ownerUid)
+        && data.companyId is string && data.companyId == companyId && isValidId(data.companyId)
+        && data.dateKey is string && data.dateKey == dateKey && isDateString(data.dateKey)
+        && data.count is int && data.count >= 0 && data.count <= 10
+        && data.updatedAt is timestamp;
+    }
+
+    function getAiQuotaLimitForActiveCompany(uid, companyId) {
+      let companyDoc = get(/databases/$(database)/documents/users/$(uid)/companies/$(companyId));
+      return (companyDoc != null
+        && companyDoc.data.ownerUid == uid
+        && companyDoc.data.subscription is map
+        && companyDoc.data.subscription.expiresAt is timestamp
+        && companyDoc.data.subscription.expiresAt > request.time)
+        ? (companyDoc.data.subscription.status == 'ACTIVE' ? 10 : (companyDoc.data.subscription.status == 'TRIAL' ? 3 : 0))
+        : 0;
     }
 
     // ---- Email Membership Lookup Index (PII-Restricted) ----
@@ -678,6 +704,15 @@ service cloud.firestore {
                 )
               )
             )
+            ||
+            (
+              !('subscription' in existing())
+              && incoming().diff(existing()).affectedKeys().hasOnly(['subscription', 'updatedAt'])
+              && incoming().subscription.status == 'TRIAL'
+              && incoming().subscription.lastOrderId == ''
+              && incoming().subscription.expiresAt > request.time
+              && incoming().subscription.expiresAt <= request.time + duration.value(15, 'd')
+            )
           );
         allow delete: if false;
 
@@ -726,7 +761,7 @@ service cloud.firestore {
             && (
               (
                 isVerifiedOwner(uid)
-                && exists(/databases/$(database)/documents/users/$(uid)/companies/$(companyId))
+                && existsAfter(/databases/$(database)/documents/users/$(uid)/companies/$(companyId))
                 && (
                   (memberId == uid && incoming().uid == uid && incoming().role == 'owner' && incoming().status == 'active') ||
                   (incoming().role in ['akuntan', 'kasir'] && incoming().status == 'invited' && incoming().uid == null)
@@ -1015,6 +1050,32 @@ service cloud.firestore {
             && incoming().updatedAt == request.time
             && hasTenantRole(uid, companyId, ['owner', 'akuntan'])
             && companyIsActive(uid, companyId);
+          allow delete: if false;
+        }
+
+        // ---- Daily AI Financial Analysis Quota (Owner & Akuntan only; reset 00:00 WIB) ----
+        match /aiUsage/{dateKey} {
+          allow get: if isValidId(companyId) && isDateString(dateKey)
+            && (resource == null
+              ? hasTenantRole(uid, companyId, ['owner', 'akuntan'])
+              : (existing().ownerUid == uid && hasTenantRole(uid, companyId, ['owner', 'akuntan'])));
+          allow list: if false;
+          allow create: if isValidId(companyId) && isDateString(dateKey)
+            && isValidAiUsage(incoming(), companyId, uid, dateKey)
+            && incoming().count == 1
+            && incoming().updatedAt == request.time
+            && hasTenantRole(uid, companyId, ['owner', 'akuntan'])
+            && getAiQuotaLimitForActiveCompany(uid, companyId) >= 1;
+          allow update: if isValidId(companyId) && isDateString(dateKey)
+            && isValidAiUsage(incoming(), companyId, uid, dateKey)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['count', 'updatedAt'])
+            && incoming().ownerUid == existing().ownerUid
+            && incoming().companyId == existing().companyId
+            && incoming().dateKey == existing().dateKey
+            && incoming().count == existing().count + 1
+            && incoming().count <= getAiQuotaLimitForActiveCompany(uid, companyId)
+            && incoming().updatedAt == request.time
+            && hasTenantRole(uid, companyId, ['owner', 'akuntan']);
           allow delete: if false;
         }
       }

@@ -18,7 +18,11 @@ import {
   computeExtendedExpiresAt,
   isValidMidtransOrderId,
 } from '../shared/subscription';
-import { mapFirebaseAuthError, needsEmailVerification } from '../shared/auth-helpers';
+import {
+  formatFirestoreCloudError,
+  mapFirebaseAuthError,
+  needsEmailVerification,
+} from '../shared/auth-helpers';
 import {
   type AppModule,
   type ModuleAction,
@@ -36,6 +40,7 @@ import {
   ensureUserProfileDoc,
   fsActivateProSubscriptionIdempotent,
   fsAddInventoryItem,
+  fsBackfillLegacyTrialSubscription,
   fsCreateFixedAsset,
   fsDeleteInventoryItem,
   fsExecuteProfitClosing,
@@ -441,29 +446,7 @@ function loadDemoStore(): DemoStoreShape {
   };
 }
 
-function formatCloudError(err: unknown, fallback: string): string {
-  const raw = err instanceof Error ? err.message : String(err ?? '');
-  if (raw.includes('Quota exceeded')) {
-    return 'Kuota akses database Firebase Firestore sedang penuh. Silakan coba beberapa saat lagi.';
-  }
-  try {
-    const parsed = JSON.parse(raw) as {
-      error?: string;
-      operationType?: string;
-      path?: string | null;
-      authInfo?: { emailVerified?: boolean | null };
-    };
-    if (parsed && typeof parsed.error === 'string') {
-      if (parsed.error.toLowerCase().includes('permission')) {
-        return `Akses ke Firebase Firestore ditolak (${parsed.operationType ?? 'akses'}${parsed.path ? ` pada ${parsed.path}` : ''}). Silakan muat ulang halaman atau login ulang dengan Google lalu coba lagi.`;
-      }
-      return parsed.error;
-    }
-  } catch {
-    // not JSON-serialized FirestoreErrorInfo
-  }
-  return raw || fallback;
-}
+const formatCloudError = formatFirestoreCloudError;
 
 interface ErpContextValue {
   mode: 'landing' | 'demo' | 'auth' | 'auth-unverified';
@@ -1530,6 +1513,44 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     },
   );
 
+  const backfilledSubCompanyIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (
+      mode !== 'auth' ||
+      !user ||
+      requiresEmailVerification ||
+      userRole !== 'owner' ||
+      !effectiveTenantUid ||
+      !activeCompany?.id ||
+      !subscription.missingField
+    ) {
+      return;
+    }
+    const targetCompanyId = activeCompany.id;
+    if (backfilledSubCompanyIdsRef.current.has(targetCompanyId)) return;
+    backfilledSubCompanyIdsRef.current.add(targetCompanyId);
+
+    void fsBackfillLegacyTrialSubscription(effectiveTenantUid, targetCompanyId)
+      .then((nextSub) => {
+        setCloudCompanies((prev) =>
+          prev.map((c) => (c.id === targetCompanyId ? { ...c, subscription: nextSub } : c)),
+        );
+      })
+      .catch((err) => {
+        console.warn('Gagal melakukan inisialisasi trial langganan legacy:', err);
+        // Allow retry later if transient error occurred
+        backfilledSubCompanyIdsRef.current.delete(targetCompanyId);
+      });
+  }, [
+    mode,
+    user,
+    requiresEmailVerification,
+    userRole,
+    effectiveTenantUid,
+    activeCompany?.id,
+    subscription.missingField,
+  ]);
+
   const members = useMemo(() => {
     if (mode === 'demo' && activeCompany) {
       return demoStore.membersByCompany?.[activeCompany.id] ?? buildDemoSeedMembers(activeCompany.id);
@@ -1800,6 +1821,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             'Email Anda belum terverifikasi. Periksa kotak masuk atau folder Spam untuk email dari VentureLedger ERP.',
           );
         } else {
+          await cred.user.getIdToken(true).catch(() => undefined);
           notify('success', 'Berhasil masuk ke VentureLedger ERP.');
         }
       } catch (err) {
@@ -3163,20 +3185,23 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
         const reasonLabel = STOCK_OPNAME_REASON_LABELS[payload.opnameReason];
         const noteText = payload.notes?.trim() || '';
-        const newJournal: JournalEntry = {
-          id: `demo-jrn-${Date.now()}`,
-          companyId: activeCompany.id,
-          entryDate: payload.opnameDate,
-          referenceType: 'OPNAME',
-          referenceNo: refNo,
-          description: `Stok Opname (${reasonLabel}) — ${item.sku} ${item.name}: Sistem ${plan.systemQty} → Fisik ${plan.physicalQty} ${item.unit} (${plan.varianceQty > 0 ? '+' : ''}${plan.varianceQty})${noteText ? ` · ${noteText}` : ''}`,
-          lines: plan.journalLines.map((l, idx) => ({ id: `dl-${Date.now()}-${idx}`, ...l })),
-          createdByUid: currentActor?.uid,
-          createdByEmail: currentActor?.email,
-          createdByName: currentActor?.displayName,
-          createdByRole: currentActor?.role,
-          createdAt: new Date().toISOString(),
-        };
+        const hasDemoJournal = plan.journalLines.length >= 2;
+        const newJournal: JournalEntry | null = hasDemoJournal
+          ? {
+              id: `demo-jrn-${Date.now()}`,
+              companyId: activeCompany.id,
+              entryDate: payload.opnameDate,
+              referenceType: 'OPNAME',
+              referenceNo: refNo,
+              description: `Stok Opname (${reasonLabel}) — ${item.sku} ${item.name}: Sistem ${plan.systemQty} → Fisik ${plan.physicalQty} ${item.unit} (${plan.varianceQty > 0 ? '+' : ''}${plan.varianceQty})${noteText ? ` · ${noteText}` : ''}`,
+              lines: plan.journalLines.map((l, idx) => ({ id: `dl-${Date.now()}-${idx}`, ...l })),
+              createdByUid: currentActor?.uid,
+              createdByEmail: currentActor?.email,
+              createdByName: currentActor?.displayName,
+              createdByRole: currentActor?.role,
+              createdAt: new Date().toISOString(),
+            }
+          : null;
         const newMovement: StockMovementRecord = {
           id: `demo-mov-${Date.now()}`,
           companyId: activeCompany.id,
@@ -3193,7 +3218,7 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           totalValue: plan.totalValue,
           balanceAfter: plan.balanceAfter,
           notes: `${reasonLabel}${noteText ? ` — ${noteText}` : ''}`,
-          journalEntryId: newJournal.id,
+          journalEntryId: newJournal?.id ?? '',
           createdByUid: currentActor?.uid,
           createdByEmail: currentActor?.email,
           createdByName: currentActor?.displayName,
@@ -3203,17 +3228,24 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setDemoStore((prev) => ({
           ...prev,
           batchesByCompany: { ...prev.batchesByCompany, [activeCompany.id]: workingBatches },
-          journalsByCompany: {
-            ...prev.journalsByCompany,
-            [activeCompany.id]: [newJournal, ...(prev.journalsByCompany[activeCompany.id] ?? [])],
-          },
+          journalsByCompany: newJournal
+            ? {
+                ...prev.journalsByCompany,
+                [activeCompany.id]: [newJournal, ...(prev.journalsByCompany[activeCompany.id] ?? [])],
+              }
+            : prev.journalsByCompany,
           stockMovementsByCompany: {
             ...(prev.stockMovementsByCompany ?? {}),
             [activeCompany.id]: [newMovement, ...(prev.stockMovementsByCompany?.[activeCompany.id] ?? [])],
           },
         }));
         autoSyncFiscalYearForDate(payload.opnameDate);
-        notify('success', `Stok Opname ${refNo} (${plan.varianceQty > 0 ? '+' : ''}${plan.varianceQty} ${item.unit} ${item.sku}) tercatat & jurnal otomatis diposting.`);
+        notify(
+          'success',
+          newJournal
+            ? `Stok Opname ${refNo} (${plan.varianceQty > 0 ? '+' : ''}${plan.varianceQty} ${item.unit} ${item.sku}) tercatat & jurnal otomatis diposting.`
+            : `Stok Opname ${refNo} (${plan.varianceQty > 0 ? '+' : ''}${plan.varianceQty} ${item.unit} ${item.sku}) tercatat tanpa jurnal (nilai Rp 0).`,
+        );
         return;
       }
 
@@ -3238,12 +3270,19 @@ export const ErpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               .filter((b) => b.qtyRemaining > 0),
           );
         }
-        setCloudJournals((prev) =>
-          [res.newJournal, ...prev].sort((a, b) => b.entryDate.localeCompare(a.entryDate)),
-        );
+        if (res.newJournal) {
+          setCloudJournals((prev) =>
+            [res.newJournal!, ...prev].sort((a, b) => b.entryDate.localeCompare(a.entryDate)),
+          );
+        }
         setCloudStockMovements((prev) => [res.newMovement, ...prev]);
         autoSyncFiscalYearForDate(payload.opnameDate);
-        notify('success', `Stok Opname ${res.newJournal.referenceNo} berhasil disimpan ke Firestore & jurnal diposting.`);
+        notify(
+          'success',
+          res.newJournal
+            ? `Stok Opname ${res.newJournal.referenceNo} berhasil disimpan ke Firestore & jurnal diposting.`
+            : `Stok Opname ${res.newMovement.referenceNo} berhasil disimpan ke Firestore (tanpa jurnal karena nilai Rp 0).`,
+        );
       } catch (err) {
         throw new Error(formatCloudError(err, 'Gagal mencatat Stok Opname.'));
       }

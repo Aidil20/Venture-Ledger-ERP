@@ -332,7 +332,7 @@ export function computeFifoConsumption(
     });
     updatedBatches.push({
       id: batch.id,
-      qtyRemaining: round2(batch.qtyRemaining - takeQty),
+      qtyRemaining: Math.min(batch.qtyRemaining, Math.max(0, round2(batch.qtyRemaining - takeQty))),
     });
     totalCogs += subtotalCost;
     remainingToAllocate = round2(remainingToAllocate - takeQty);

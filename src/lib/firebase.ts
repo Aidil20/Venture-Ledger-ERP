@@ -65,8 +65,40 @@ export async function resendVerificationEmail(): Promise<void> {
 export async function reloadCurrentUser(): Promise<boolean> {
   if (!auth.currentUser) return false;
   await auth.currentUser.reload();
+  if (auth.currentUser.emailVerified) {
+    await auth.currentUser.getIdToken(true);
+  }
   return Boolean(auth.currentUser.emailVerified);
 }
+
+export async function ensureVerifiedUserToken(): Promise<void> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error('Sesi login tidak ditemukan. Silakan masuk kembali.');
+  }
+  if (!currentUser.emailVerified) {
+    await currentUser.reload();
+    if (!currentUser.emailVerified) {
+      throw new Error(
+        'Email akun Anda belum terverifikasi (emailVerified = false). Periksa kotak masuk atau folder Spam untuk email dari VentureLedger ERP, lalu klik "Sudah Verifikasi".',
+      );
+    }
+    await currentUser.getIdToken(true);
+  }
+}
+
+export async function refreshAuthTokenAfterPermissionDenied(): Promise<{
+  emailVerified: boolean;
+}> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    return { emailVerified: false };
+  }
+  await currentUser.reload();
+  await currentUser.getIdToken(true);
+  return { emailVerified: Boolean(currentUser.emailVerified) };
+}
+
 
 async function testConnection() {
   try {

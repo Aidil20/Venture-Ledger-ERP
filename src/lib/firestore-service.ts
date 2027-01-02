@@ -23,7 +23,12 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import type { User } from 'firebase/auth';
-import { db } from './firebase';
+import {
+  auth,
+  db,
+  ensureVerifiedUserToken,
+  refreshAuthTokenAfterPermissionDenied,
+} from './firebase';
 import { OperationType, handleFirestoreError } from './firestore-errors';
 import {
   PRO_MONTHLY_PRICE_IDR,
@@ -102,7 +107,12 @@ import {
   sortLockedPeriods,
   validateLockedPeriodInput,
 } from '../shared/period-lock';
-import { normalizeEmail } from '../shared/auth-helpers';
+import {
+  inspectSaleBatchRuleMismatch,
+  isPermissionDeniedError,
+  normalizeEmail,
+  sanitizeJournalReferenceNo,
+} from '../shared/auth-helpers';
 import type {
   MemberStatus,
   TenantMember,
@@ -126,16 +136,53 @@ function applyAuditActorFields(
   createdByName?: string;
   createdByRole?: UserRole;
 } {
-  if (!actor || !actor.uid) return {};
-  const createdByUid = clampStr(actor.uid, 128);
-  const createdByEmail = clampStr(actor.email, 180) || undefined;
-  const createdByName = clampStr(actor.displayName, 120) || undefined;
-  const createdByRole = actor.role;
+  const effectiveActorUid = auth.currentUser?.uid || actor?.uid || '';
+  if (!effectiveActorUid) return {};
+  const createdByUid = clampStr(effectiveActorUid, 128);
+  const createdByEmail = clampStr(actor?.email || auth.currentUser?.email, 180) || undefined;
+  const createdByName = clampStr(actor?.displayName || auth.currentUser?.displayName, 120) || undefined;
+  const createdByRole = actor?.role;
   target.createdByUid = createdByUid;
   if (createdByEmail) target.createdByEmail = createdByEmail;
   if (createdByName) target.createdByName = createdByName;
-  target.createdByRole = createdByRole;
+  if (createdByRole) target.createdByRole = createdByRole;
   return { createdByUid, createdByEmail, createdByName, createdByRole };
+}
+
+async function runVerifiedFirestoreWrite<T>(
+  operation: () => Promise<T>,
+  opType: OperationType,
+  path: string,
+  onPermissionDeniedDiagnose?: () => Promise<string | null>,
+): Promise<T> {
+  await ensureVerifiedUserToken();
+  try {
+    return await operation();
+  } catch (error) {
+    if (isPermissionDeniedError(error)) {
+      const { emailVerified } = await refreshAuthTokenAfterPermissionDenied();
+      if (!emailVerified) {
+        handleFirestoreError(
+          new Error('Email akun Anda belum terverifikasi (emailVerified = false).'),
+          opType,
+          path,
+        );
+      }
+      try {
+        return await operation();
+      } catch (retryError) {
+        if (onPermissionDeniedDiagnose) {
+          const detail = await onPermissionDeniedDiagnose().catch(() => null);
+          if (detail) {
+            const baseMsg = retryError instanceof Error ? retryError.message : String(retryError);
+            handleFirestoreError(new Error(`${baseMsg} | Detail: ${detail}`), opType, path);
+          }
+        }
+        handleFirestoreError(retryError, opType, path);
+      }
+    }
+    handleFirestoreError(error, opType, path);
+  }
 }
 
 function parseCompanySubscription(raw: unknown): CompanySubscription | undefined {
@@ -175,6 +222,12 @@ function safeDateStr(val: string): string {
 
 function companyBasePath(uid: string, companyId: string): string {
   return `users/${uid}/companies/${companyId}`;
+}
+
+function describeBatchTargets(base: string, targets: string[]): string {
+  const unique = Array.from(new Set(targets.filter(Boolean)));
+  if (unique.length === 0) return base;
+  return `${base} [batch: ${unique.join(', ')}]`;
 }
 
 // Firestore rules limit total exists()/get()/existsAfter()/getAfter() calls to 20 per writeBatch.
@@ -272,31 +325,33 @@ async function commitSubcollectionChunks(
 export async function ensureUserProfileDoc(user: User): Promise<void> {
   const path = `users/${user.uid}`;
   const ref = doc(db, path);
-  try {
-    const snap = await getDoc(ref);
-    if (!snap.exists()) {
-      await setDoc(ref, {
-        uid: user.uid,
-        email: clampStr(user.email || 'user@example.com', 180),
-        displayName: clampStr(user.displayName || user.email?.split('@')[0] || '', 120),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      const data = snap.data();
-      const nextEmail = clampStr(user.email || String(data.email || ''), 180);
-      const nextName = clampStr(user.displayName || String(data.displayName || ''), 120);
-      if (nextEmail !== data.email || nextName !== data.displayName) {
-        await updateDoc(ref, {
-          email: nextEmail,
-          displayName: nextName,
+  await runVerifiedFirestoreWrite(
+    async () => {
+      const snap = await getDoc(ref);
+      if (!snap.exists()) {
+        await setDoc(ref, {
+          uid: user.uid,
+          email: clampStr(user.email || 'user@example.com', 180),
+          displayName: clampStr(user.displayName || user.email?.split('@')[0] || '', 120),
+          createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
+      } else {
+        const data = snap.data();
+        const nextEmail = clampStr(user.email || String(data.email || ''), 180);
+        const nextName = clampStr(user.displayName || String(data.displayName || ''), 120);
+        if (nextEmail !== data.email || nextName !== data.displayName) {
+          await updateDoc(ref, {
+            email: nextEmail,
+            displayName: nextName,
+            updatedAt: serverTimestamp(),
+          });
+        }
       }
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
+    },
+    OperationType.WRITE,
+    path,
+  );
 }
 
 function mapCompanyDoc(id: string, data: DocumentData): CompanyProfile {
@@ -649,14 +704,20 @@ export async function fsLoadCompanyWorkspace(
           where('ownerUid', '==', uid),
           limit(200),
         ),
-      ).catch(() => null),
+      ).catch((err) => {
+        console.warn('Gagal memuat daftar periode terkunci:', err);
+        return null;
+      }),
       getDocs(
         query(
           collection(db, `${base}/fixedAssets`),
           where('ownerUid', '==', uid),
           limit(500),
         ),
-      ).catch(() => null),
+      ).catch((err) => {
+        console.warn('Gagal memuat daftar aset tetap:', err);
+        return null;
+      }),
     ]);
 
     let company: CompanyProfile;
@@ -1214,35 +1275,42 @@ export async function fsSetupCompany(
     );
   }
 
-  try {
-    await commitSubcollectionChunks(subOps, initialBatch);
-    return {
-      id: companyId,
-      name: clampStr(payload.name, 180),
-      entityType: payload.entityType,
-      accountingStandard: payload.accountingStandard,
-      inventoryMethod: 'FIFO',
-      taxRegime: payload.taxRegime,
-      npwp: clampStr(payload.npwp, 40),
-      nitku: clampStr(payload.nitku, 40),
-      address: clampStr(payload.address, 300),
-      phone: clampStr(payload.phone, 40),
-      email: clampStr(payload.email, 180),
-      bankName: clampStr(payload.bankName, 80),
-      bankAccountNo: clampStr(payload.bankAccountNo, 60),
-      bankAccountHolder: clampStr(payload.bankAccountHolder, 120),
-      invoiceFooter: clampStr(payload.invoiceFooter, 300),
-      fiscalYearStartMonth: 1,
-      subscription: {
-        plan: 'PRO',
-        status: 'TRIAL',
-        expiresAt: trialExpiresAt.toISOString(),
-        lastOrderId: '',
-      },
-    };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, base);
-  }
+  const batchTargets = [
+    base,
+    `${base}/members/${uid}`,
+    `${base}/owners`,
+    ...(totalOpening > 0 ? [`${base}/journals`] : []),
+    `${base}/accounts`,
+  ];
+  await runVerifiedFirestoreWrite(
+    () => commitSubcollectionChunks(subOps, initialBatch),
+    OperationType.WRITE,
+    describeBatchTargets(base, batchTargets.map((t) => t.replace(`${base}/`, ''))),
+  );
+  return {
+    id: companyId,
+    name: clampStr(payload.name, 180),
+    entityType: payload.entityType,
+    accountingStandard: payload.accountingStandard,
+    inventoryMethod: 'FIFO',
+    taxRegime: payload.taxRegime,
+    npwp: clampStr(payload.npwp, 40),
+    nitku: clampStr(payload.nitku, 40),
+    address: clampStr(payload.address, 300),
+    phone: clampStr(payload.phone, 40),
+    email: clampStr(payload.email, 180),
+    bankName: clampStr(payload.bankName, 80),
+    bankAccountNo: clampStr(payload.bankAccountNo, 60),
+    bankAccountHolder: clampStr(payload.bankAccountHolder, 120),
+    invoiceFooter: clampStr(payload.invoiceFooter, 300),
+    fiscalYearStartMonth: 1,
+    subscription: {
+      plan: 'PRO',
+      status: 'TRIAL',
+      expiresAt: trialExpiresAt.toISOString(),
+      lastOrderId: '',
+    },
+  };
 }
 
 export async function fsUpdateCompany(
@@ -1297,11 +1365,39 @@ export async function fsUpdateCompany(
     updateData.equityRatioMode = resolveEquityRatioMode(patch.equityRatioMode);
   }
 
-  try {
-    await updateDoc(doc(db, path), updateData);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
+  await runVerifiedFirestoreWrite(
+    () => updateDoc(doc(db, path), updateData),
+    OperationType.UPDATE,
+    path,
+  );
+}
+
+export async function fsBackfillLegacyTrialSubscription(
+  uid: string,
+  companyId: string,
+): Promise<CompanySubscription> {
+  const path = companyBasePath(uid, companyId);
+  const trialExpiresAt = buildTrialExpiryDate();
+  await runVerifiedFirestoreWrite(
+    () =>
+      updateDoc(doc(db, path), {
+        subscription: {
+          plan: 'PRO',
+          status: 'TRIAL',
+          expiresAt: Timestamp.fromDate(trialExpiresAt),
+          lastOrderId: '',
+        },
+        updatedAt: serverTimestamp(),
+      }),
+    OperationType.UPDATE,
+    path,
+  );
+  return {
+    plan: 'PRO',
+    status: 'TRIAL',
+    expiresAt: trialExpiresAt.toISOString(),
+    lastOrderId: '',
+  };
 }
 
 export async function fsReplaceOwners(
@@ -1359,12 +1455,12 @@ export async function fsReplaceOwners(
     return plan.resultingOwners;
   }
 
-  try {
-    await commitSubcollectionChunks(ops);
-    return plan.resultingOwners;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, base);
-  }
+  await runVerifiedFirestoreWrite(
+    () => commitSubcollectionChunks(ops),
+    OperationType.WRITE,
+    describeBatchTargets(base, ['owners']),
+  );
+  return plan.resultingOwners;
 }
 
 export async function fsAddInventoryItem(
@@ -1389,23 +1485,24 @@ export async function fsAddInventoryItem(
     reorderPoint: round2(Math.max(0, payload.reorderPoint)),
     isActive: payload.isActive !== false,
   };
-  try {
-    await setDoc(doc(db, path), {
-      ownerUid: uid,
-      companyId,
-      sku: createdItem.sku,
-      name: createdItem.name,
-      unit: createdItem.unit,
-      defaultSellingPrice: createdItem.defaultSellingPrice,
-      reorderPoint: createdItem.reorderPoint,
-      isActive: createdItem.isActive,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    return createdItem;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
-  }
+  await runVerifiedFirestoreWrite(
+    () =>
+      setDoc(doc(db, path), {
+        ownerUid: uid,
+        companyId,
+        sku: createdItem.sku,
+        name: createdItem.name,
+        unit: createdItem.unit,
+        defaultSellingPrice: createdItem.defaultSellingPrice,
+        reorderPoint: createdItem.reorderPoint,
+        isActive: createdItem.isActive,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }),
+    OperationType.CREATE,
+    path,
+  );
+  return createdItem;
 }
 
 export async function fsUpdateInventoryItem(
@@ -1427,11 +1524,11 @@ export async function fsUpdateInventoryItem(
   if (patch.isActive !== undefined) {
     updateData.isActive = Boolean(patch.isActive);
   }
-  try {
-    await updateDoc(doc(db, path), updateData);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
+  await runVerifiedFirestoreWrite(
+    () => updateDoc(doc(db, path), updateData),
+    OperationType.UPDATE,
+    path,
+  );
 }
 
 export async function fsDeleteInventoryItem(
@@ -1465,9 +1562,13 @@ export async function fsDeleteInventoryItem(
         'SKU sudah memiliki riwayat mutasi atau layer stok FIFO sehingga tidak dapat dihapus. Ubah batas stok minimum ke 0 jika tidak ingin memicu peringatan.',
       );
     }
-    await deleteDoc(doc(db, itemPath));
+    await runVerifiedFirestoreWrite(
+      () => deleteDoc(doc(db, itemPath)),
+      OperationType.DELETE,
+      itemPath,
+    );
   } catch (error) {
-    if (error instanceof Error && error.message.includes('riwayat mutasi')) {
+    if (error instanceof Error && (error.message.includes('riwayat mutasi') || error.message.includes('emailVerified = false') || error.message.includes('Sesi login'))) {
       throw error;
     }
     handleFirestoreError(error, OperationType.DELETE, itemPath);
@@ -1503,7 +1604,7 @@ export async function fsRecordPurchase(
   }
   const base = companyBasePath(uid, companyId);
   const entryDate = safeDateStr(payload.entryDate);
-  const refNo = clampStr(payload.referenceNo, 60);
+  const refNo = sanitizeJournalReferenceNo(payload.referenceNo, 'PUR');
   const totalCost = round2(payload.qty * payload.unitCost);
   const beforeQty = round2(
     batches.filter((b) => b.itemId === item.id).reduce((s, b) => s + b.qtyRemaining, 0),
@@ -1524,6 +1625,9 @@ export async function fsRecordPurchase(
   const movNotes = clampStr(payload.description || `Pembelian stok ${item.name}`, 300);
   const qtyRounded = round2(payload.qty);
   const unitCostRounded = round2(payload.unitCost);
+  if (qtyRounded <= 0 || unitCostRounded <= 0) {
+    throw new Error('Kuantitas dan harga beli satuan minimal 0,01 setelah pembulatan.');
+  }
   const nowIso = new Date().toISOString();
 
   const journalDoc: Record<string, unknown> = {
@@ -1574,56 +1678,60 @@ export async function fsRecordPurchase(
     createdAt: serverTimestamp(),
   });
 
-  try {
-    await wb.commit();
-    return {
-      newBatch: {
-        id: batchId,
-        companyId,
-        itemId: item.id,
-        batchCode,
-        receivedDate: entryDate,
-        qtyReceived: qtyRounded,
-        qtyRemaining: qtyRounded,
-        unitCost: unitCostRounded,
-        referenceNo: refNo,
-      },
-      newJournal: {
-        id: journalId,
-        companyId,
-        entryDate,
-        referenceType: 'PURCHASE',
-        referenceNo: refNo,
-        description: jrnDesc,
-        lines: jrnLines,
-        counterpartyName,
-        dueDate,
-        ...auditMeta,
-        createdAt: nowIso,
-      },
-      newMovement: {
-        id: movementId,
-        companyId,
-        itemId: item.id,
-        sku: clampStr(item.sku, 40),
-        itemName: clampStr(item.name, 160),
-        unit: clampStr(item.unit, 24),
-        movementDate: entryDate,
-        direction: 'IN',
-        reason: 'PURCHASE',
-        referenceNo: refNo,
-        qty: qtyRounded,
-        unitCost: unitCostRounded,
-        totalValue: totalCost,
-        balanceAfter: round2(beforeQty + payload.qty),
-        notes: movNotes,
-        journalEntryId: journalId,
-        createdAt: nowIso,
-      },
-    };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, base);
-  }
+  await runVerifiedFirestoreWrite(
+    () => wb.commit(),
+    OperationType.WRITE,
+    describeBatchTargets(base, [
+      `batches/${batchId}`,
+      `journals/${journalId}`,
+      `stockMovements/${movementId}`,
+    ]),
+  );
+  return {
+    newBatch: {
+      id: batchId,
+      companyId,
+      itemId: item.id,
+      batchCode,
+      receivedDate: entryDate,
+      qtyReceived: qtyRounded,
+      qtyRemaining: qtyRounded,
+      unitCost: unitCostRounded,
+      referenceNo: refNo,
+    },
+    newJournal: {
+      id: journalId,
+      companyId,
+      entryDate,
+      referenceType: 'PURCHASE',
+      referenceNo: refNo,
+      description: jrnDesc,
+      lines: jrnLines,
+      counterpartyName,
+      dueDate,
+      ...auditMeta,
+      createdAt: nowIso,
+    },
+    newMovement: {
+      id: movementId,
+      companyId,
+      itemId: item.id,
+      sku: clampStr(item.sku, 40),
+      itemName: clampStr(item.name, 160),
+      unit: clampStr(item.unit, 24),
+      movementDate: entryDate,
+      direction: 'IN',
+      reason: 'PURCHASE',
+      referenceNo: refNo,
+      qty: qtyRounded,
+      unitCost: unitCostRounded,
+      totalValue: totalCost,
+      balanceAfter: round2(beforeQty + payload.qty),
+      notes: movNotes,
+      journalEntryId: journalId,
+      createdAt: nowIso,
+    },
+  };
 }
 
 export async function fsRecordSale(
@@ -1652,7 +1760,7 @@ export async function fsRecordSale(
   if (payload.items.length === 0) throw new Error('Daftar barang penjualan tidak boleh kosong.');
   const base = companyBasePath(uid, companyId);
   const entryDate = safeDateStr(payload.entryDate);
-  const invoiceNo = clampStr(payload.invoiceNo, 60);
+  const invoiceNo = sanitizeJournalReferenceNo(payload.invoiceNo, 'INV');
   const workingBatches = batches.map((b) => ({ ...b }));
   const journalId = makeId('jrn');
   const nowIso = new Date().toISOString();
@@ -1680,10 +1788,14 @@ export async function fsRecordSale(
     totalRev += round2(reqItem.qty * reqItem.unitPrice);
     totalCogs += fifo.totalCogs;
     names.push(`${item.name} (${reqItem.qty} ${item.unit})`);
+    const reqQtyRounded = round2(reqItem.qty);
+    if (reqQtyRounded <= 0) {
+      throw new Error(`Kuantitas penjualan untuk ${item.sku} minimal 0,01 setelah pembulatan.`);
+    }
     lineItems.push({
       sku: clampStr(item.sku, 40),
       itemName: clampStr(item.name, 160),
-      qty: round2(reqItem.qty),
+      qty: reqQtyRounded,
       unit: clampStr(item.unit, 24),
       unitPrice: round2(Math.max(0, reqItem.unitPrice)),
     });
@@ -1700,10 +1812,10 @@ export async function fsRecordSale(
       direction: 'OUT',
       reason: 'SALE',
       referenceNo: invoiceNo,
-      qty: round2(reqItem.qty),
-      unitCost: reqItem.qty > 0 ? round2(fifo.totalCogs / reqItem.qty) : 0,
+      qty: reqQtyRounded,
+      unitCost: reqQtyRounded > 0 ? round2(fifo.totalCogs / reqQtyRounded) : 0,
       totalValue: round2(fifo.totalCogs),
-      balanceAfter: round2(Math.max(0, beforeQty - reqItem.qty)),
+      balanceAfter: round2(Math.max(0, beforeQty - reqQtyRounded)),
       notes: clampStr(payload.description || 'Penjualan stok (POS / Faktur)', 300),
       journalEntryId: journalId,
       createdAt: nowIso,
@@ -1782,36 +1894,85 @@ export async function fsRecordSale(
     wb.set(doc(db, `${base}/journals/${journalId}`), journalDoc),
   );
 
-  try {
-    await commitSubcollectionChunks([...batchOps, ...ledgerOps]);
-    return {
-      totalCogs: round2(totalCogs),
-      updatedBatches: Array.from(batchUpdates.entries()).map(([id, qtyRemaining]) => ({
-        id,
-        qtyRemaining,
-      })),
-      newMovements,
-      newJournal: {
-        id: journalId,
+  const saleBatchTargets = [
+    ...Array.from(batchUpdates.keys()).map((id) => `batches/${id}`),
+    ...newMovements.map((m) => `stockMovements/${m.id}`),
+    `journals/${journalId}`,
+  ];
+  await runVerifiedFirestoreWrite(
+    () => commitSubcollectionChunks([...batchOps, ...ledgerOps]),
+    OperationType.WRITE,
+    describeBatchTargets(base, saleBatchTargets),
+    async () => {
+      const yearId = `Y-${entryDate.slice(0, 4)}`;
+      const monthId = `M-${entryDate.slice(0, 7)}`;
+      const [coSnap, yearSnap, monthSnap, ...batchSnaps] = await Promise.all([
+        getDoc(doc(db, base)).catch(() => null),
+        getDoc(doc(db, `${base}/lockedPeriods/${yearId}`)).catch(() => null),
+        getDoc(doc(db, `${base}/lockedPeriods/${monthId}`)).catch(() => null),
+        ...Array.from(batchUpdates.keys()).map((bId) =>
+          getDoc(doc(db, `${base}/batches/${bId}`)).catch(() => null),
+        ),
+      ]);
+      const coData = coSnap?.exists() ? coSnap.data() : null;
+      const rawExp = (coData?.subscription as { expiresAt?: { toMillis?: () => number; toDate?: () => Date } | string } | undefined)?.expiresAt;
+      const expMs =
+        rawExp && typeof rawExp === 'object' && typeof rawExp.toMillis === 'function'
+          ? rawExp.toMillis()
+          : rawExp && typeof rawExp === 'object' && typeof rawExp.toDate === 'function'
+          ? rawExp.toDate().getTime()
+          : typeof rawExp === 'string'
+          ? new Date(rawExp).getTime()
+          : null;
+      const batchEntries = Array.from(batchUpdates.entries());
+      const issues = inspectSaleBatchRuleMismatch({
+        uid,
         companyId,
         entryDate,
-        referenceType: 'SALE',
-        referenceNo: invoiceNo,
-        description: jrnDesc,
-        lines: jrnLines,
-        lineItems,
-        counterpartyName,
-        counterpartyPhone,
-        dueDate,
-        cashReceived,
-        changeAmount,
-        ...auditMeta,
-        createdAt: nowIso,
-      },
-    };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, base);
-  }
+        companyExists: Boolean(coSnap?.exists()),
+        companyData: coData,
+        companyExpiresAtMs: expMs,
+        yearLocked: Boolean(yearSnap?.exists()),
+        monthLocked: Boolean(monthSnap?.exists()),
+        batchChecks: batchEntries.map(([bId, nextQty], idx) => ({
+          batchId: bId,
+          exists: Boolean(batchSnaps[idx]?.exists()),
+          data: batchSnaps[idx]?.exists() ? batchSnaps[idx]!.data() : null,
+          incomingQtyRemaining: nextQty,
+        })),
+        journalDoc,
+      });
+      if (issues.length === 0) {
+        return `no_client_rule_mismatch(uid=${auth.currentUser?.uid ?? 'none'},role=${actor?.role ?? 'none'},batches=${batchEntries.length},lines=${jrnLines.length},lineItems=${lineItems.length})`;
+      }
+      return issues.join('; ');
+    },
+  );
+  return {
+    totalCogs: round2(totalCogs),
+    updatedBatches: Array.from(batchUpdates.entries()).map(([id, qtyRemaining]) => ({
+      id,
+      qtyRemaining,
+    })),
+    newMovements,
+    newJournal: {
+      id: journalId,
+      companyId,
+      entryDate,
+      referenceType: 'SALE',
+      referenceNo: invoiceNo,
+      description: jrnDesc,
+      lines: jrnLines,
+      lineItems,
+      counterpartyName,
+      counterpartyPhone,
+      dueDate,
+      cashReceived,
+      changeAmount,
+      ...auditMeta,
+      createdAt: nowIso,
+    },
+  };
 }
 
 export async function fsRecordStockMovement(
@@ -1846,7 +2007,7 @@ export async function fsRecordStockMovement(
 
   const base = companyBasePath(uid, companyId);
   const movementDate = safeDateStr(payload.movementDate);
-  const refNo = clampStr(payload.referenceNo, 60);
+  const refNo = sanitizeJournalReferenceNo(payload.referenceNo, 'MOV');
   const beforeQty = round2(
     batches.filter((b) => b.itemId === item.id).reduce((s, b) => s + b.qtyRemaining, 0),
   );
@@ -1863,10 +2024,13 @@ export async function fsRecordStockMovement(
 
   if (payload.direction === 'IN') {
     if (unitCost <= 0) throw new Error('Harga pokok satuan barang masuk wajib lebih besar dari 0.');
-    totalValue = round2(payload.qty * unitCost);
+    const qtyRounded = round2(payload.qty);
+    if (qtyRounded <= 0) {
+      throw new Error('Kuantitas mutasi stok minimal 0,01 setelah pembulatan.');
+    }
+    totalValue = round2(qtyRounded * unitCost);
     const batchId = makeId('bch');
     const batchCode = clampStr(`BCH-${item.sku.replace(/[^A-Z0-9]/g, '').slice(-4)}-${Date.now().toString().slice(-4)}`, 60);
-    const qtyRounded = round2(payload.qty);
     newBatch = {
       id: batchId,
       companyId,
@@ -2028,12 +2192,17 @@ export async function fsRecordStockMovement(
     }),
   );
 
-  try {
-    await commitSubcollectionChunks(ops);
-    return { newBatch, updatedBatches, newJournal, newMovement };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, base);
-  }
+  const movTargets = [
+    ...(newBatch ? [`batches/${newBatch.id}`] : updatedBatches.map((u) => `batches/${u.id}`)),
+    ...(journalEntryId ? [`journals/${journalEntryId}`] : []),
+    `stockMovements/${movId}`,
+  ];
+  await runVerifiedFirestoreWrite(
+    () => commitSubcollectionChunks(ops),
+    OperationType.WRITE,
+    describeBatchTargets(base, movTargets),
+  );
+  return { newBatch, updatedBatches, newJournal, newMovement };
 }
 
 export async function fsRecordExpense(
@@ -2071,8 +2240,8 @@ export async function fsRecordExpense(
   const path = `${companyBasePath(uid, companyId)}/journals/${journalId}`;
   const entryDate = safeDateStr(payload.entryDate);
   const referenceType = isRev ? 'OTHER_INCOME' : 'EXPENSE';
-  const referenceNo = clampStr(payload.referenceNo, 60);
-  const description = clampStr(payload.description, 300);
+  const referenceNo = sanitizeJournalReferenceNo(payload.referenceNo, isRev ? 'INC' : 'EXP');
+  const description = clampStr(payload.description || target.name, 300);
   const jrnLines: JournalLine[] = rawLines.map((l, idx) => ({ id: `l-${idx}`, ...l }));
   const docData: Record<string, unknown> = {
     ownerUid: uid,
@@ -2086,22 +2255,18 @@ export async function fsRecordExpense(
   };
   const auditMeta = applyAuditActorFields(docData, actor);
 
-  try {
-    await setDoc(doc(db, path), docData);
-    return {
-      id: journalId,
-      companyId,
-      entryDate,
-      referenceType,
-      referenceNo,
-      description,
-      lines: jrnLines,
-      ...auditMeta,
-      createdAt: new Date().toISOString(),
-    };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
-  }
+  await runVerifiedFirestoreWrite(() => setDoc(doc(db, path), docData), OperationType.CREATE, path);
+  return {
+    id: journalId,
+    companyId,
+    entryDate,
+    referenceType,
+    referenceNo,
+    description,
+    lines: jrnLines,
+    ...auditMeta,
+    createdAt: new Date().toISOString(),
+  };
 }
 
 export async function fsRecordCapitalContribution(
@@ -2132,8 +2297,11 @@ export async function fsRecordCapitalContribution(
   const path = `${companyBasePath(uid, companyId)}/journals/${journalId}`;
   const entryDate = safeDateStr(payload.entryDate);
   const referenceType = payload.referenceType;
-  const referenceNo = clampStr(payload.referenceNo, 60);
-  const description = clampStr(payload.description, 300);
+  const referenceNo = sanitizeJournalReferenceNo(payload.referenceNo, 'MOD');
+  const description = clampStr(
+    payload.description || `${referenceType === 'OPENING' ? 'Saldo awal modal' : 'Setoran modal'} (${referenceNo})`,
+    300,
+  );
   const jrnLines: JournalLine[] = rawLines.map((l, idx) => ({ id: `l-${idx}`, ...l }));
   const capitalOwnerId = payload.ownerId ? clampStr(payload.ownerId, 128) : undefined;
   const capitalOwnerName = payload.ownerName ? clampStr(payload.ownerName, 120) : undefined;
@@ -2156,24 +2324,20 @@ export async function fsRecordCapitalContribution(
   }
   const auditMeta = applyAuditActorFields(docData, actor);
 
-  try {
-    await setDoc(doc(db, path), docData);
-    return {
-      id: journalId,
-      companyId,
-      entryDate,
-      referenceType,
-      referenceNo,
-      description,
-      lines: jrnLines,
-      capitalOwnerId,
-      capitalOwnerName,
-      ...auditMeta,
-      createdAt: new Date().toISOString(),
-    };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
-  }
+  await runVerifiedFirestoreWrite(() => setDoc(doc(db, path), docData), OperationType.CREATE, path);
+  return {
+    id: journalId,
+    companyId,
+    entryDate,
+    referenceType,
+    referenceNo,
+    description,
+    lines: jrnLines,
+    capitalOwnerId,
+    capitalOwnerName,
+    ...auditMeta,
+    createdAt: new Date().toISOString(),
+  };
 }
 
 export async function fsExecuteProfitClosing(
@@ -2344,42 +2508,46 @@ export async function fsExecuteProfitClosing(
     updatedAt: serverTimestamp(),
   });
 
-  try {
-    await wb.commit();
-    return {
-      record: normalizeClosingRecord({
-        id: closingId,
-        companyId: company.id,
-        fiscalYear: params.fiscalYear,
-        closingDate,
-        netProfitAfterTax: dist.netProfitAfterTax,
-        retainedEarningsPct: dist.retainedEarningsPct,
-        retainedEarningsAmount: dist.retainedEarningsAmount,
-        distributableProfit: dist.distributableProfit,
-        reinvestDividendInId: dist.reinvestDividendInId,
-        totalPphWithheld: dist.totalPphWithheld,
-        totalNetDistributed: dist.totalNetDistributed,
-        corporateTaxPayable,
-        pph29Underpayment,
-        journalReferenceNo: refNo,
-        allocations: dist.allocations,
-        dividendPayoutStatus,
-        dividendPaidDate: paidDate,
-        dividendPaymentMethod: shouldPayNow ? payMethod : '',
-        dividendSettlementRefNo: payRefNo,
-        taxPaymentStatus,
-        taxPaidDate: '',
-        taxPaymentMethod: '',
-        taxNtpn: '',
-        taxSettlementRefNo: '',
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      }),
-      newJournals,
-    };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, base);
-  }
+  const closingTargets = [
+    ...newJournals.map((j) => `journals/${j.id}`),
+    `closings/${closingId}`,
+  ];
+  await runVerifiedFirestoreWrite(
+    () => wb.commit(),
+    OperationType.WRITE,
+    describeBatchTargets(base, closingTargets),
+  );
+  return {
+    record: normalizeClosingRecord({
+      id: closingId,
+      companyId: company.id,
+      fiscalYear: params.fiscalYear,
+      closingDate,
+      netProfitAfterTax: dist.netProfitAfterTax,
+      retainedEarningsPct: dist.retainedEarningsPct,
+      retainedEarningsAmount: dist.retainedEarningsAmount,
+      distributableProfit: dist.distributableProfit,
+      reinvestDividendInId: dist.reinvestDividendInId,
+      totalPphWithheld: dist.totalPphWithheld,
+      totalNetDistributed: dist.totalNetDistributed,
+      corporateTaxPayable,
+      pph29Underpayment,
+      journalReferenceNo: refNo,
+      allocations: dist.allocations,
+      dividendPayoutStatus,
+      dividendPaidDate: paidDate,
+      dividendPaymentMethod: shouldPayNow ? payMethod : '',
+      dividendSettlementRefNo: payRefNo,
+      taxPaymentStatus,
+      taxPaidDate: '',
+      taxPaymentMethod: '',
+      taxNtpn: '',
+      taxSettlementRefNo: '',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    }),
+    newJournals,
+  };
 }
 
 export async function fsSettleClosingDividend(
@@ -2428,24 +2596,24 @@ export async function fsSettleClosingDividend(
     createdAt: serverTimestamp(),
   });
 
-  try {
-    await wb.commit();
-    return {
-      settlementRefNo: settleRef,
-      newJournal: {
-        id: jrnId,
-        companyId,
-        entryDate: paidDate,
-        referenceType: 'CLOSING',
-        referenceNo: settleRef,
-        description: desc,
-        lines: jrnLines,
-        createdAt: new Date().toISOString(),
-      },
-    };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `${base}/closings/${norm.id}`);
-  }
+  await runVerifiedFirestoreWrite(
+    () => wb.commit(),
+    OperationType.UPDATE,
+    `${base}/closings/${norm.id}`,
+  );
+  return {
+    settlementRefNo: settleRef,
+    newJournal: {
+      id: jrnId,
+      companyId,
+      entryDate: paidDate,
+      referenceType: 'CLOSING',
+      referenceNo: settleRef,
+      description: desc,
+      lines: jrnLines,
+      createdAt: new Date().toISOString(),
+    },
+  };
 }
 
 export async function fsSettleClosingTax(
@@ -2498,24 +2666,24 @@ export async function fsSettleClosingTax(
     createdAt: serverTimestamp(),
   });
 
-  try {
-    await wb.commit();
-    return {
-      settlementRefNo: settleRef,
-      newJournal: {
-        id: jrnId,
-        companyId,
-        entryDate: paidDate,
-        referenceType: 'CLOSING',
-        referenceNo: settleRef,
-        description: desc,
-        lines: jrnLines,
-        createdAt: new Date().toISOString(),
-      },
-    };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `${base}/closings/${norm.id}`);
-  }
+  await runVerifiedFirestoreWrite(
+    () => wb.commit(),
+    OperationType.UPDATE,
+    `${base}/closings/${norm.id}`,
+  );
+  return {
+    settlementRefNo: settleRef,
+    newJournal: {
+      id: jrnId,
+      companyId,
+      entryDate: paidDate,
+      referenceType: 'CLOSING',
+      referenceNo: settleRef,
+      description: desc,
+      lines: jrnLines,
+      createdAt: new Date().toISOString(),
+    },
+  };
 }
 
 export async function fsRecordSubLedgerSettlement(
@@ -2564,7 +2732,10 @@ export async function fsRecordSubLedgerSettlement(
   const entryDate = safeDateStr(payload.entryDate);
   const referenceType: JournalEntry['referenceType'] =
     payload.type === 'PAYABLE' ? 'AP_PAYMENT' : 'AR_PAYMENT';
-  const referenceNo = clampStr(payload.referenceNo, 60);
+  const referenceNo = sanitizeJournalReferenceNo(
+    payload.referenceNo,
+    payload.type === 'PAYABLE' ? 'AP' : 'AR',
+  );
   const counterpartyName = clampStr(payload.counterpartyName, 120) || undefined;
   const settlementTargetId = clampStr(payload.targetJournalId, 128) || undefined;
   const defaultDesc =
@@ -2588,24 +2759,20 @@ export async function fsRecordSubLedgerSettlement(
   if (settlementTargetId) docData.settlementTargetId = settlementTargetId;
   const auditMeta = applyAuditActorFields(docData, actor);
 
-  try {
-    await setDoc(doc(db, path), docData);
-    return {
-      id: journalId,
-      companyId,
-      entryDate,
-      referenceType,
-      referenceNo,
-      description,
-      lines: jrnLines,
-      counterpartyName,
-      settlementTargetId,
-      ...auditMeta,
-      createdAt: new Date().toISOString(),
-    };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
-  }
+  await runVerifiedFirestoreWrite(() => setDoc(doc(db, path), docData), OperationType.CREATE, path);
+  return {
+    id: journalId,
+    companyId,
+    entryDate,
+    referenceType,
+    referenceNo,
+    description,
+    lines: jrnLines,
+    counterpartyName,
+    settlementTargetId,
+    ...auditMeta,
+    createdAt: new Date().toISOString(),
+  };
 }
 
 export async function fsUpdateJournalCounterpartyPhone(
@@ -2616,12 +2783,12 @@ export async function fsUpdateJournalCounterpartyPhone(
 ): Promise<string> {
   const path = `${companyBasePath(uid, companyId)}/journals/${journalId}`;
   const cleaned = clampStr(counterpartyPhone, 32);
-  try {
-    await updateDoc(doc(db, path), { counterpartyPhone: cleaned });
-    return cleaned;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
+  await runVerifiedFirestoreWrite(
+    () => updateDoc(doc(db, path), { counterpartyPhone: cleaned }),
+    OperationType.UPDATE,
+    path,
+  );
+  return cleaned;
 }
 
 function mapMemberDoc(d: QueryDocumentSnapshot<DocumentData>): TenantMember {
@@ -3146,7 +3313,7 @@ export async function fsRecordStockOpname(
 ): Promise<{
   newBatch: InventoryBatch | null;
   updatedBatches: Array<{ id: string; qtyRemaining: number }>;
-  newJournal: JournalEntry;
+  newJournal: JournalEntry | null;
   newMovement: StockMovementRecord;
 }> {
   const item = items.find((i) => i.id === payload.itemId);
@@ -3166,9 +3333,9 @@ export async function fsRecordStockOpname(
 
   const base = companyBasePath(uid, companyId);
   const opnameDate = safeDateStr(payload.opnameDate);
-  const refNo = clampStr(
+  const refNo = sanitizeJournalReferenceNo(
     payload.referenceNo?.trim() || `OPN-${opnameDate.replace(/-/g, '')}-${Date.now().toString().slice(-4)}`,
-    60,
+    'OPN',
   );
   const nowIso = new Date().toISOString();
   const journalId = makeId('jrn');
@@ -3227,18 +3394,34 @@ export async function fsRecordStockOpname(
     300,
   );
   const jrnLines: JournalLine[] = plan.journalLines.map((l, idx) => ({ id: `l-${idx}`, ...l }));
-  const journalDoc: Record<string, unknown> = {
-    ownerUid: uid,
-    companyId,
-    entryDate: opnameDate,
-    referenceType: 'OPNAME',
-    referenceNo: refNo,
-    description: desc,
-    lines: jrnLines,
-    createdAt: serverTimestamp(),
-  };
-  const auditMeta = applyAuditActorFields(journalDoc, actor);
-  ops.push((wb) => wb.set(doc(db, `${base}/journals/${journalId}`), journalDoc));
+  const shouldPostJournal = jrnLines.length >= 2;
+  const effectiveJournalId = shouldPostJournal ? journalId : '';
+  let newJournal: JournalEntry | null = null;
+  if (shouldPostJournal) {
+    const journalDoc: Record<string, unknown> = {
+      ownerUid: uid,
+      companyId,
+      entryDate: opnameDate,
+      referenceType: 'OPNAME',
+      referenceNo: refNo,
+      description: desc,
+      lines: jrnLines,
+      createdAt: serverTimestamp(),
+    };
+    const auditMeta = applyAuditActorFields(journalDoc, actor);
+    ops.push((wb) => wb.set(doc(db, `${base}/journals/${journalId}`), journalDoc));
+    newJournal = {
+      id: journalId,
+      companyId,
+      entryDate: opnameDate,
+      referenceType: 'OPNAME',
+      referenceNo: refNo,
+      description: desc,
+      lines: jrnLines,
+      ...auditMeta,
+      createdAt: nowIso,
+    };
+  }
 
   const movDoc: Record<string, unknown> = {
     ownerUid: uid,
@@ -3256,23 +3439,11 @@ export async function fsRecordStockOpname(
     totalValue: plan.totalValue,
     balanceAfter: plan.balanceAfter,
     notes: clampStr(`${reasonLabel}${noteText ? ` — ${noteText}` : ''}`, 300),
-    journalEntryId: journalId,
+    journalEntryId: effectiveJournalId,
     createdAt: serverTimestamp(),
   };
   const movAudit = applyAuditActorFields(movDoc, actor);
   ops.push((wb) => wb.set(doc(db, `${base}/stockMovements/${movId}`), movDoc));
-
-  const newJournal: JournalEntry = {
-    id: journalId,
-    companyId,
-    entryDate: opnameDate,
-    referenceType: 'OPNAME',
-    referenceNo: refNo,
-    description: desc,
-    lines: jrnLines,
-    ...auditMeta,
-    createdAt: nowIso,
-  };
 
   const newMovement: StockMovementRecord = {
     id: movId,
@@ -3290,17 +3461,22 @@ export async function fsRecordStockOpname(
     totalValue: plan.totalValue,
     balanceAfter: plan.balanceAfter,
     notes: String(movDoc.notes),
-    journalEntryId: journalId,
+    journalEntryId: effectiveJournalId,
     ...movAudit,
     createdAt: nowIso,
   };
 
-  try {
-    await commitSubcollectionChunks(ops);
-    return { newBatch, updatedBatches, newJournal, newMovement };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, base);
-  }
+  const opnameTargets = [
+    ...(newBatch ? [`batches/${newBatch.id}`] : updatedBatches.map((u) => `batches/${u.id}`)),
+    ...(shouldPostJournal ? [`journals/${journalId}`] : []),
+    `stockMovements/${movId}`,
+  ];
+  await runVerifiedFirestoreWrite(
+    () => commitSubcollectionChunks(ops),
+    OperationType.WRITE,
+    describeBatchTargets(base, opnameTargets),
+  );
+  return { newBatch, updatedBatches, newJournal, newMovement };
 }
 
 export async function fsRecordSalesReturn(
@@ -3335,9 +3511,9 @@ export async function fsRecordSalesReturn(
 
   const base = companyBasePath(uid, companyId);
   const returnDate = safeDateStr(payload.returnDate);
-  const refNo = clampStr(
+  const refNo = sanitizeJournalReferenceNo(
     payload.referenceNo?.trim() || `RJL-${returnDate.replace(/-/g, '')}-${Date.now().toString().slice(-4)}`,
-    60,
+    'RJL',
   );
   const nowIso = new Date().toISOString();
   const journalId = makeId('jrn');
@@ -3493,12 +3669,17 @@ export async function fsRecordSalesReturn(
     createdAt: nowIso,
   };
 
-  try {
-    await commitSubcollectionChunks(ops);
-    return { newBatches, newMovements, newJournal };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, base);
-  }
+  const salesReturnTargets = [
+    ...newBatches.map((b) => `batches/${b.id}`),
+    ...newMovements.map((m) => `stockMovements/${m.id}`),
+    `journals/${journalId}`,
+  ];
+  await runVerifiedFirestoreWrite(
+    () => commitSubcollectionChunks(ops),
+    OperationType.WRITE,
+    describeBatchTargets(base, salesReturnTargets),
+  );
+  return { newBatches, newMovements, newJournal };
 }
 
 export async function fsRecordPurchaseReturn(
@@ -3532,15 +3713,18 @@ export async function fsRecordPurchaseReturn(
 
   const base = companyBasePath(uid, companyId);
   const returnDate = safeDateStr(payload.returnDate);
-  const refNo = clampStr(
+  const refNo = sanitizeJournalReferenceNo(
     payload.referenceNo?.trim() || `RBL-${returnDate.replace(/-/g, '')}-${Date.now().toString().slice(-4)}`,
-    60,
+    'RBL',
   );
   const nowIso = new Date().toISOString();
   const journalId = makeId('jrn');
   const movId = makeId('mov');
-  const nextQtyRemaining = round2(Math.max(0, batch.qtyRemaining - qtyRounded));
+  const nextQtyRemaining = Math.min(batch.qtyRemaining, Math.max(0, round2(batch.qtyRemaining - qtyRounded)));
   const totalCost = round2(qtyRounded * batch.unitCost);
+  if (totalCost <= 0) {
+    throw new Error('Nilai retur pembelian harus lebih besar dari 0 setelah pembulatan.');
+  }
   const beforeTotalStock = round2(
     batches.filter((b) => b.itemId === item.id).reduce((s, b) => s + b.qtyRemaining, 0),
   );
@@ -3644,16 +3828,20 @@ export async function fsRecordPurchaseReturn(
     createdAt: nowIso,
   };
 
-  try {
-    await commitSubcollectionChunks(ops);
-    return {
-      updatedBatch: { id: batch.id, qtyRemaining: nextQtyRemaining },
-      newMovement,
-      newJournal,
-    };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, base);
-  }
+  await runVerifiedFirestoreWrite(
+    () => commitSubcollectionChunks(ops),
+    OperationType.WRITE,
+    describeBatchTargets(base, [
+      `batches/${batch.id}`,
+      `journals/${journalId}`,
+      `stockMovements/${movId}`,
+    ]),
+  );
+  return {
+    updatedBatch: { id: batch.id, qtyRemaining: nextQtyRemaining },
+    newMovement,
+    newJournal,
+  };
 }
 
 function mapLockedPeriodDoc(
@@ -3726,24 +3914,24 @@ export async function fsLockPeriod(
     lockedByRole,
     lockedAt: serverTimestamp(),
   };
-  try {
-    await setDoc(doc(db, path), docPayload);
-    return {
-      id: periodId,
-      companyId,
-      scope: input.scope,
-      year: Math.trunc(input.year),
-      month: Math.trunc(safeMonth),
-      label,
-      reason: reason || undefined,
-      lockedByUid: actor.uid,
-      lockedByName: clampStr(actor.displayName || actor.email || '', 120) || undefined,
-      lockedByRole,
-      lockedAt: new Date().toISOString(),
-    };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
+  await runVerifiedFirestoreWrite(
+    () => setDoc(doc(db, path), docPayload),
+    OperationType.WRITE,
+    path,
+  );
+  return {
+    id: periodId,
+    companyId,
+    scope: input.scope,
+    year: Math.trunc(input.year),
+    month: Math.trunc(safeMonth),
+    label,
+    reason: reason || undefined,
+    lockedByUid: actor.uid,
+    lockedByName: clampStr(actor.displayName || actor.email || '', 120) || undefined,
+    lockedByRole,
+    lockedAt: new Date().toISOString(),
+  };
 }
 
 export async function fsUnlockPeriod(
@@ -3752,11 +3940,7 @@ export async function fsUnlockPeriod(
   periodId: string,
 ): Promise<void> {
   const path = `${companyBasePath(uid, companyId)}/lockedPeriods/${periodId}`;
-  try {
-    await deleteDoc(doc(db, path));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
-  }
+  await runVerifiedFirestoreWrite(() => deleteDoc(doc(db, path)), OperationType.DELETE, path);
 }
 
 async function fetchAllDocsByOwner(path: string, uid: string, maxDocs = 5000): Promise<QueryDocumentSnapshot<DocumentData>[]> {
@@ -3928,12 +4112,16 @@ export async function fsCreateFixedAsset(
     updatedAt: nowIso,
   };
 
-  try {
-    await wb.commit();
-    return { fixedAsset, newJournal };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, base);
-  }
+  const assetTargets = [
+    ...(acquisitionJournalId ? [`journals/${acquisitionJournalId}`] : []),
+    `fixedAssets/${assetId}`,
+  ];
+  await runVerifiedFirestoreWrite(
+    () => wb.commit(),
+    OperationType.WRITE,
+    describeBatchTargets(base, assetTargets),
+  );
+  return { fixedAsset, newJournal };
 }
 
 export async function fsRunMonthlyDepreciation(
@@ -4035,32 +4223,36 @@ export async function fsRunMonthlyDepreciation(
   }
   ops.push((wb) => wb.set(doc(db, `${base}/journals/${journalDocId}`), jrnDoc));
 
-  try {
-    await commitSubcollectionChunks(ops);
-    const newJournal: JournalEntry = {
-      id: journalDocId,
-      companyId,
-      entryDate: plan.postingDate,
-      referenceType: 'DEPRECIATION',
-      referenceNo: plan.referenceNo,
-      description,
-      lines: jrnLines,
-      ...auditMeta,
-      createdAt: nowIso,
-    };
-    return {
-      updatedAssets: plan.eligibleItems.map((item) => ({
-        id: item.assetId,
-        accumulatedDepreciation: item.newAccumulated,
-        lastDepreciatedPeriod: periodKey,
-        depreciatedPeriods: item.nextDepreciatedPeriods,
-      })),
-      newJournal,
-      totalDepreciation: plan.totalDepreciation,
-    };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, base);
-  }
+  const depTargets = [
+    ...plan.eligibleItems.map((item) => `fixedAssets/${item.assetId}`),
+    `journals/${journalDocId}`,
+  ];
+  await runVerifiedFirestoreWrite(
+    () => commitSubcollectionChunks(ops),
+    OperationType.WRITE,
+    describeBatchTargets(base, depTargets),
+  );
+  const newJournal: JournalEntry = {
+    id: journalDocId,
+    companyId,
+    entryDate: plan.postingDate,
+    referenceType: 'DEPRECIATION',
+    referenceNo: plan.referenceNo,
+    description,
+    lines: jrnLines,
+    ...auditMeta,
+    createdAt: nowIso,
+  };
+  return {
+    updatedAssets: plan.eligibleItems.map((item) => ({
+      id: item.assetId,
+      accumulatedDepreciation: item.newAccumulated,
+      lastDepreciatedPeriod: periodKey,
+      depreciatedPeriods: item.nextDepreciatedPeriods,
+    })),
+    newJournal,
+    totalDepreciation: plan.totalDepreciation,
+  };
 }
 
 export async function fsFetchFullTenantBackupData(
@@ -4114,3 +4306,63 @@ export async function fsFetchFullTenantBackupData(
     handleFirestoreError(error, OperationType.LIST, base);
   }
 }
+
+export async function fsLoadAiUsageToday(
+  uid: string,
+  companyId: string,
+  dateKey: string,
+): Promise<number> {
+  const path = `${companyBasePath(uid, companyId)}/aiUsage/${dateKey}`;
+  try {
+    const snap = await getDoc(doc(db, path));
+    if (!snap.exists()) return 0;
+    const rawCount = snap.data().count;
+    return typeof rawCount === 'number' && Number.isFinite(rawCount)
+      ? Math.max(0, Math.floor(rawCount))
+      : 0;
+  } catch (error) {
+    if (isPermissionDeniedError(error)) {
+      return 0;
+    }
+    console.warn('Gagal membaca kuota analisis AI hari ini:', error);
+    return 0;
+  }
+}
+
+export async function fsIncrementAiUsageToday(
+  uid: string,
+  companyId: string,
+  dateKey: string,
+): Promise<number> {
+  const path = `${companyBasePath(uid, companyId)}/aiUsage/${dateKey}`;
+  const ref = doc(db, path);
+  try {
+    const nextCount = await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) {
+        tx.set(ref, {
+          ownerUid: uid,
+          companyId,
+          dateKey,
+          count: 1,
+          updatedAt: serverTimestamp(),
+        });
+        return 1;
+      }
+      const prev =
+        typeof snap.data().count === 'number' && Number.isFinite(snap.data().count)
+          ? Math.max(0, Math.floor(snap.data().count))
+          : 0;
+      const updated = prev + 1;
+      tx.update(ref, {
+        count: updated,
+        updatedAt: serverTimestamp(),
+      });
+      return updated;
+    });
+    return nextCount;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+

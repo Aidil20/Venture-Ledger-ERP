@@ -24,6 +24,7 @@ import { VEquityView, VTaxView } from './components/views/TaxAndEquityViews';
 import { CompanySettingsView } from './components/views/CompanySettingsView';
 import { TeamManagementView } from './components/views/TeamManagementView';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { SupportAutobotWidget } from './components/SupportAutobotWidget';
 import type { AccountingStandard } from './shared/erp-types';
 
 const SECTION_TITLES: Record<NavSection, string> = {
@@ -71,6 +72,7 @@ const WorkspaceShell: React.FC = () => {
     return (
       <>
         <EmailVerificationGate />
+        <SupportAutobotWidget />
         <ToastStack toasts={toasts} onDismiss={dismissToast} />
       </>
     );
@@ -80,6 +82,7 @@ const WorkspaceShell: React.FC = () => {
     return (
       <>
         <LandingGate />
+        <SupportAutobotWidget />
         <ToastStack toasts={toasts} onDismiss={dismissToast} />
       </>
     );
@@ -89,6 +92,7 @@ const WorkspaceShell: React.FC = () => {
     return (
       <>
         <DisabledAccessGate />
+        <SupportAutobotWidget />
         <ToastStack toasts={toasts} onDismiss={dismissToast} />
       </>
     );
@@ -166,7 +170,7 @@ const WorkspaceShell: React.FC = () => {
           </div>
         </header>
 
-        <main className="flex-1 p-4 lg:p-8 max-w-[1400px] w-full mx-auto">
+        <main className="flex-1 p-4 pb-20 sm:pb-8 lg:p-8 lg:pb-10 max-w-[1400px] w-full mx-auto">
           <SubscriptionBanner />
           {error && (
             <div className="mb-5 px-4 py-3 text-xs text-red-700 bg-red-50 border border-red-200 rounded-md">
@@ -213,6 +217,7 @@ const WorkspaceShell: React.FC = () => {
       <ProPaywallModal />
       <MidtransFlowDocModal />
 
+      <SupportAutobotWidget />
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
     </div>
   );
@@ -227,7 +232,7 @@ const ToastStack: React.FC<ToastStackProps> = ({ toasts, onDismiss }) => {
   if (toasts.length === 0) return null;
   return (
     <div
-      className="fixed bottom-4 right-4 z-[60] flex flex-col gap-2 max-w-sm w-full px-4 sm:px-0 no-print"
+      className="fixed bottom-20 right-4 z-[60] flex flex-col gap-2 max-w-sm w-full px-4 sm:px-0 no-print print:hidden"
       aria-live="polite"
     >
       {toasts.map((t) => (

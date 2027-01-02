@@ -11,6 +11,7 @@ import {
 } from '../../shared/erp-engine';
 import { CashFlowTrendChart } from '../CashFlowTrendChart';
 import { QuickStartGuideCard } from '../QuickStartGuideCard';
+import { AiFinancialAssistantCard } from '../AiFinancialAssistantCard';
 import type { PaymentMethod } from '../../shared/erp-types';
 
 type QuickTxType = 'SALE' | 'PURCHASE' | 'EXPENSE';
@@ -254,6 +255,9 @@ export const DashboardView: React.FC = () => {
           }
         }}
       />
+
+      {/* Asisten Analisis AI (khusus Owner & Akuntan) */}
+      <AiFinancialAssistantCard />
 
       {/* Form Input Cepat Transaksi */}
       <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">

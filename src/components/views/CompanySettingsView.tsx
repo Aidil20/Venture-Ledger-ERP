@@ -130,6 +130,11 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
       notify('error', 'Masukkan nominal setoran Kas (1101) atau Bank (1102) lebih dari Rp 0.');
       return;
     }
+    const cleanRef = capRefNo.trim();
+    if (cleanRef && cleanRef.length < 2) {
+      notify('error', 'No. Bukti minimal 2 karakter.');
+      return;
+    }
     if (!guardProAction('Catat Saldo Awal & Setoran Modal')) return;
     setCapSubmitting(true);
     try {
@@ -964,6 +969,8 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
                 id="cap-ref"
                 type="text"
                 required
+                minLength={2}
+                maxLength={60}
                 value={capRefNo}
                 onChange={(e) => setCapRefNo(e.target.value)}
                 className="w-full min-h-[40px] px-3 py-2 text-sm font-mono text-slate-900 border border-slate-300 rounded-md"

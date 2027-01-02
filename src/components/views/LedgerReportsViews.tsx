@@ -30,6 +30,7 @@ import { CalkEditModal } from '../CalkEditModal';
 import { CalkReportSection } from '../CalkReportSection';
 import { PaginationBar } from '../PaginationBar';
 import { PeriodLockPanel } from '../PeriodLockPanel';
+import { AiFinancialAssistantCard } from '../AiFinancialAssistantCard';
 import { FinancialRatioCards } from './FinancialRatioCards';
 
 export const JournalLedgerView: React.FC = () => {
@@ -787,6 +788,8 @@ export const FinancialReportsView: React.FC = () => {
       </div>
 
       <PeriodLockPanel />
+
+      <AiFinancialAssistantCard accountingStandardOverride={effectiveStandard} compact />
 
       {financialRatios && (
         <FinancialRatioCards ratios={financialRatios} periodLabel={resolvedPeriod.label} />

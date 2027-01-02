@@ -15,6 +15,7 @@ import {
   PRO_MONTHLY_PRICE_IDR,
   evaluateBillingVerificationResult,
 } from '../src/shared/subscription.js';
+import { executeAiFinancialAnalysis } from '../src/lib/ai-analysis-service.js';
 
 const MAX_BODY_BYTES = 1_048_576; // 1MB
 
@@ -333,6 +334,28 @@ export default async function handler(req: VercelRequest, res: ServerResponse): 
         transactionStatus,
         note: 'Webhook Midtrans terverifikasi secara kriptografis.',
       });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/v1/ai/analyze') {
+      let user: VerifiedFirebaseTokenUser | null;
+      try {
+        user = await authenticateRequest(req);
+      } catch {
+        sendJson(res, 401, { error: 'Akses ditolak: sesi tidak valid atau kedaluwarsa.' });
+        return;
+      }
+      if (!user) {
+        sendJson(res, 401, { error: 'Akses ditolak: token autentikasi tidak ditemukan.' });
+        return;
+      }
+
+      const body = await readJsonBody(req);
+      const result = await executeAiFinancialAnalysis({
+        uid: user.uid,
+        rawBody: body,
+      });
+      sendJson(res, result.status, result.body);
       return;
     }
 
