@@ -30,6 +30,7 @@ import type {
   FinancialReportLine,
   FiscalReconciliationResult,
   FiscalRuleDef,
+  FixedAssetRecord,
   IncomeStatementReport,
   InventoryBatch,
   InventoryItem,
@@ -42,10 +43,17 @@ import type {
   RatioHealthStatus,
   ReportPeriodType,
   ResolvedReportPeriod,
+  SaleReturnableLine,
   StockAlertStatus,
   StockMovementDirection,
   StockMovementReason,
   StockMovementRecord,
+  StockOpnamePlan,
+  StockOpnameReason,
+  SubLedgerItem,
+  SubLedgerPaymentRecord,
+  SubLedgerReport,
+  SubLedgerType,
   TaxRegime,
   TaxWorksheetRow,
 } from './erp-types.js';
@@ -177,9 +185,11 @@ export function buildCoaTemplate(entityType: EntityType): CoaTemplateItem[] {
     { code: '1102', name: 'Bank Operasional', category: 'ASSET', normalBalance: 'DEBIT', fiscalRuleCode: 'NON_TAX_BS' },
     { code: '1201', name: 'Piutang Usaha', category: 'ASSET', normalBalance: 'DEBIT', fiscalRuleCode: 'NON_TAX_BS' },
     { code: '1301', name: 'Persediaan Barang Dagang (FIFO)', category: 'ASSET', normalBalance: 'DEBIT', fiscalRuleCode: 'NON_TAX_BS' },
-    { code: '1501', name: 'PPN Masukan', category: 'ASSET', normalBalance: 'DEBIT', fiscalRuleCode: 'NON_TAX_BS' },
-    { code: '1502', name: 'Kredit Pajak (PPh 22/23/24/25)', category: 'ASSET', normalBalance: 'DEBIT', fiscalRuleCode: 'NON_TAX_BS' },
-    { code: '1601', name: 'Aset Tetap (Peralatan & Kendaraan)', category: 'ASSET', normalBalance: 'DEBIT', fiscalRuleCode: 'NON_TAX_BS' },
+    { code: '1401', name: 'PPN Masukan', category: 'ASSET', normalBalance: 'DEBIT', fiscalRuleCode: 'NON_TAX_BS' },
+    { code: '1402', name: 'Kredit Pajak (PPh 22/23/24/25)', category: 'ASSET', normalBalance: 'DEBIT', fiscalRuleCode: 'NON_TAX_BS' },
+    { code: '1501', name: 'Aset Tetap', category: 'ASSET', normalBalance: 'DEBIT', fiscalRuleCode: 'NON_TAX_BS' },
+    { code: '1502', name: 'Akumulasi Penyusutan Aset Tetap', category: 'ASSET', normalBalance: 'DEBIT', fiscalRuleCode: 'NON_TAX_BS' },
+    { code: '1601', name: 'Aset Tetap Lainnya', category: 'ASSET', normalBalance: 'DEBIT', fiscalRuleCode: 'NON_TAX_BS' },
     { code: '2101', name: 'Utang Usaha', category: 'LIABILITY', normalBalance: 'CREDIT', fiscalRuleCode: 'NON_TAX_BS' },
     { code: '2201', name: 'Utang PPN', category: 'LIABILITY', normalBalance: 'CREDIT', fiscalRuleCode: 'NON_TAX_BS' },
     { code: '2202', name: 'Utang PPh', category: 'LIABILITY', normalBalance: 'CREDIT', fiscalRuleCode: 'NON_TAX_BS' },
@@ -192,15 +202,62 @@ export function buildCoaTemplate(entityType: EntityType): CoaTemplateItem[] {
     { code: '4102', name: 'Retur & Potongan Penjualan', category: 'REVENUE', normalBalance: 'CREDIT', fiscalRuleCode: 'REVENUE_NON_FINAL' },
     { code: '4201', name: 'Pendapatan Bunga Deposito / Giro', category: 'REVENUE', normalBalance: 'CREDIT', fiscalRuleCode: 'INCOME_FINAL_INTEREST' },
     { code: '4202', name: 'Pendapatan Dividen Saham DN', category: 'REVENUE', normalBalance: 'CREDIT', fiscalRuleCode: 'INCOME_NON_OBJECT_DIVIDEND' },
+    { code: '4203', name: 'Pendapatan / Koreksi Selisih Stok', category: 'REVENUE', normalBalance: 'CREDIT', fiscalRuleCode: 'REVENUE_NON_FINAL' },
     { code: '5101', name: 'Beban Pokok Penjualan (HPP FIFO)', category: 'COGS', normalBalance: 'DEBIT', fiscalRuleCode: 'DEDUCTIBLE_COGS' },
     { code: '6101', name: 'Beban Gaji & Tunjangan', category: 'EXPENSE', normalBalance: 'DEBIT', fiscalRuleCode: 'DEDUCTIBLE_OPEX' },
     { code: '6102', name: 'Beban Sewa Kantor & Gudang', category: 'EXPENSE', normalBalance: 'DEBIT', fiscalRuleCode: 'DEDUCTIBLE_OPEX' },
     { code: '6103', name: 'Beban Listrik, Internet & Pemasaran', category: 'EXPENSE', normalBalance: 'DEBIT', fiscalRuleCode: 'DEDUCTIBLE_OPEX' },
-    { code: '6104', name: 'Beban Penyusutan Aset Tetap', category: 'EXPENSE', normalBalance: 'DEBIT', fiscalRuleCode: 'DEPRECIATION_FISCAL' },
-    { code: '6105', name: 'Beban Sanksi & Denda Pajak', category: 'EXPENSE', normalBalance: 'DEBIT', fiscalRuleCode: 'NON_DEDUCTIBLE_PENALTY' },
+    { code: '6104', name: 'Beban Administrasi Bank & Umum', category: 'EXPENSE', normalBalance: 'DEBIT', fiscalRuleCode: 'DEDUCTIBLE_OPEX' },
+    { code: '6105', name: 'Beban Penyusutan Aset Tetap', category: 'EXPENSE', normalBalance: 'DEBIT', fiscalRuleCode: 'DEPRECIATION_FISCAL' },
     { code: '6106', name: 'Beban Kenikmatan / Pribadi Pemilik', category: 'EXPENSE', normalBalance: 'DEBIT', fiscalRuleCode: 'NON_DEDUCTIBLE_BENEFIT' },
+    { code: '6107', name: 'Beban Selisih & Kerusakan Persediaan', category: 'EXPENSE', normalBalance: 'DEBIT', fiscalRuleCode: 'DEDUCTIBLE_OPEX' },
+    { code: '6108', name: 'Beban Sanksi & Denda Pajak', category: 'EXPENSE', normalBalance: 'DEBIT', fiscalRuleCode: 'NON_DEDUCTIBLE_PENALTY' },
     { code: '6201', name: 'Beban Pajak Penghasilan', category: 'EXPENSE', normalBalance: 'DEBIT', fiscalRuleCode: 'NON_DEDUCTIBLE_TAX' },
   ];
+}
+
+/**
+ * Ensures older tenant COA lists include newly added standard template accounts
+ * (e.g. 1401/1402, 4203, 6107, 6108) and standard Fixed Asset / Depreciation codes
+ * (1501 Aset Tetap, 1502 Akumulasi Penyusutan, 6105 Beban Penyusutan)
+ * so financial statements and tax reconciliations always stay accurate.
+ */
+export function ensureTemplateAccounts(
+  accounts: ChartOfAccount[],
+  entityType: EntityType,
+  companyId: string,
+): ChartOfAccount[] {
+  const normalized = accounts.map((acc) => {
+    if (acc.code === '1501' && acc.name === 'PPN Masukan') {
+      return { ...acc, name: 'Aset Tetap', normalBalance: 'DEBIT' as const };
+    }
+    if (acc.code === '1502' && acc.name === 'Kredit Pajak (PPh 22/23/24/25)') {
+      return { ...acc, name: 'Akumulasi Penyusutan Aset Tetap', normalBalance: 'DEBIT' as const };
+    }
+    if (acc.code === '6105' && acc.name === 'Beban Sanksi & Denda Pajak') {
+      return {
+        ...acc,
+        name: 'Beban Penyusutan Aset Tetap',
+        fiscalRuleCode: 'DEPRECIATION_FISCAL',
+      };
+    }
+    return acc;
+  });
+
+  const existingCodes = new Set(normalized.map((a) => a.code));
+  const missing = buildCoaTemplate(entityType)
+    .filter((tpl) => !existingCodes.has(tpl.code))
+    .map((tpl) => ({
+      id: `tpl-${companyId}-${tpl.code}`,
+      companyId,
+      code: tpl.code,
+      name: tpl.name,
+      category: tpl.category,
+      normalBalance: tpl.normalBalance,
+      fiscalRuleCode: tpl.fiscalRuleCode,
+    }));
+  if (missing.length === 0) return normalized;
+  return [...normalized, ...missing].sort((a, b) => a.code.localeCompare(b.code));
 }
 
 export function assertBalancedJournal(lines: Array<{ debit: number; credit: number }>): {
@@ -447,6 +504,12 @@ export function generateBalanceSheet(
   asOfDate: string,
 ): BalanceSheetReport {
   const balances = buildAccountActivityMap(accounts, entries, undefined, asOfDate);
+  const priorEntries = entries.filter((e) => e.entryDate < fiscalYearStart);
+  const priorPl =
+    priorEntries.length > 0
+      ? generateIncomeStatement(accounts, priorEntries, 'SAK_EP', '0000-01-01', fiscalYearStart)
+      : null;
+  const priorPeriodEarnings = priorPl ? round2(priorPl.netProfitAfterTax) : 0;
   const pl = generateIncomeStatement(accounts, entries, 'SAK_EP', fiscalYearStart, asOfDate);
   const currentYearEarnings = round2(pl.netProfitAfterTax);
 
@@ -464,10 +527,10 @@ export function generateBalanceSheet(
     let reportCode = code;
     let lineItem = name;
     if (standard === 'SAK_EMKM') {
-      if (code.startsWith('11') || code.startsWith('12') || code.startsWith('13') || code.startsWith('15')) {
+      if (code.startsWith('11') || code.startsWith('12') || code.startsWith('13') || code.startsWith('14')) {
         reportCode = '1100';
         lineItem = 'Kas, Piutang & Persediaan Lancar';
-      } else if (code.startsWith('16')) {
+      } else if (code.startsWith('15') || code.startsWith('16')) {
         reportCode = '1600';
         lineItem = 'Aset Tetap (Neto)';
       } else if (code.startsWith('21')) {
@@ -499,6 +562,16 @@ export function generateBalanceSheet(
     if (Math.abs(val) > 0.001) {
       addLine(acc.code, acc.name, acc.category, val);
     }
+  }
+
+  if (Math.abs(priorPeriodEarnings) > 0.001) {
+    const retainedAcc = accounts.find((a) => a.code === '3301');
+    addLine(
+      '3301',
+      retainedAcc?.name ?? 'Laba Ditahan (Retained Earnings)',
+      'EQUITY',
+      priorPeriodEarnings,
+    );
   }
 
   if (Math.abs(currentYearEarnings) > 0.001) {
@@ -540,7 +613,7 @@ function classifyCashFlowActivity(
   accountCode: string,
   referenceType: JournalEntry['referenceType'],
 ): CashFlowActivityCategory {
-  if (accountCode.startsWith('16') || accountCode === '4202') {
+  if (accountCode.startsWith('15') || accountCode.startsWith('16') || accountCode === '4202') {
     return 'INVESTING';
   }
   if (
@@ -573,7 +646,7 @@ function formatCashFlowLineMeta(
       if (accountCode.startsWith('13') || accountCode.startsWith('21') || accountCode.startsWith('51')) {
         return { reportCode: 'AK-OP-02', lineItem: 'Pembayaran Kas kepada Pemasok Persediaan' };
       }
-      if (accountCode.startsWith('62') || accountCode === '2201' || accountCode === '2202' || accountCode.startsWith('15')) {
+      if (accountCode.startsWith('62') || accountCode === '2201' || accountCode === '2202' || accountCode.startsWith('14')) {
         return { reportCode: 'AK-OP-04', lineItem: 'Pembayaran Pajak Penghasilan & PPN' };
       }
       return { reportCode: 'AK-OP-03', lineItem: 'Pembayaran Kas untuk Beban Usaha & Gaji' };
@@ -610,13 +683,19 @@ function formatCashFlowLineMeta(
       lineItem: direction === 'OUTFLOW' ? 'Pembayaran Utang Usaha kepada Pemasok' : 'Penerimaan Kas Terkait Utang Usaha',
     };
   }
+  if (accountCode === '4102') {
+    return { reportCode: accountCode, lineItem: 'Pengembalian Dana Retur Penjualan' };
+  }
   if (accountCode === '4201') {
     return { reportCode: accountCode, lineItem: 'Penerimaan Bunga Deposito / Jasa Giro Bank' };
   }
   if (accountCode === '4202') {
     return { reportCode: accountCode, lineItem: 'Penerimaan Dividen Investasi Saham DN' };
   }
-  if (accountCode.startsWith('16')) {
+  if (accountCode === '1301' && direction === 'INFLOW') {
+    return { reportCode: accountCode, lineItem: 'Pengembalian Dana Retur Pembelian' };
+  }
+  if (accountCode.startsWith('15') || accountCode.startsWith('16')) {
     return {
       reportCode: accountCode,
       lineItem: direction === 'OUTFLOW' ? `Perolehan ${accountName}` : `Pelepasan ${accountName}`,
@@ -1494,7 +1573,7 @@ export function computeFinancialRatios(params: {
         acc.code.startsWith('11') ||
         acc.code.startsWith('12') ||
         acc.code.startsWith('13') ||
-        acc.code.startsWith('15')
+        acc.code.startsWith('14')
       ) {
         currentAssets = round2(currentAssets + val);
       }
@@ -2068,14 +2147,18 @@ export function computeStockSummaryAndAlerts(
       itemBatches.reduce((s, b) => s + b.qtyRemaining * b.unitCost, 0),
     );
     const avgUnitCost = currentStock > 0 ? round2(fifoValue / currentStock) : 0;
+    const minStock = Number(item.reorderPoint ?? 0);
+    const isItemActive = item.isActive !== false;
 
     let status: StockAlertStatus = 'SAFE';
-    if (currentStock <= 0) {
-      status = 'OUT_OF_STOCK';
-    } else if (currentStock <= item.reorderPoint) {
-      status = 'LOW_STOCK';
+    if (isItemActive && Number.isFinite(minStock) && minStock > 0) {
+      if (currentStock <= 0) {
+        status = 'OUT_OF_STOCK';
+      } else if (currentStock <= minStock) {
+        status = 'LOW_STOCK';
+      }
     }
-    const shortageQty = status === 'SAFE' ? 0 : round2(Math.max(0, item.reorderPoint - currentStock));
+    const shortageQty = status === 'SAFE' ? 0 : round2(Math.max(0, minStock - currentStock));
 
     return {
       item,
@@ -2099,6 +2182,31 @@ export function computeStockSummaryAndAlerts(
     if (sev !== 0) return sev;
     return a.item.sku.localeCompare(b.item.sku);
   });
+}
+
+export function countLowStockAlerts(summaries: ItemStockSummary[]): number {
+  return summaries.filter(
+    (s) =>
+      s.item.isActive !== false &&
+      Number(s.item.reorderPoint) > 0 &&
+      s.currentStock <= Number(s.item.reorderPoint),
+  ).length;
+}
+
+export function canDeleteInventoryItem(
+  itemId: string,
+  batches: InventoryBatch[],
+  movements: StockMovementRecord[],
+): { canDelete: boolean; reason?: string } {
+  const hasBatches = batches.some((b) => b.itemId === itemId);
+  const hasMovements = movements.some((m) => m.itemId === itemId);
+  if (hasBatches || hasMovements) {
+    return {
+      canDelete: false,
+      reason: 'SKU sudah memiliki riwayat mutasi atau layer FIFO. Ubah batas stok minimum ke 0 jika tidak ingin memicu peringatan.',
+    };
+  }
+  return { canDelete: true };
 }
 
 export function computeDailyStockMutationReport(
@@ -2305,6 +2413,7 @@ export interface DemoWorkspaceState {
   journals: JournalEntry[];
   closingHistory: ClosingHistoryRecord[];
   stockMovements: StockMovementRecord[];
+  fixedAssets: FixedAssetRecord[];
 }
 
 export function createDemoWorkspace(): DemoWorkspaceState {
@@ -2437,7 +2546,7 @@ export function createDemoWorkspace(): DemoWorkspaceState {
       capitalOwnerName: 'Rendra Pratama',
       lines: [
         { id: 'dl-1', accountCode: '1102', accountName: 'Bank Operasional', debit: 400_000_000, credit: 0 },
-        { id: 'dl-3', accountCode: '1601', accountName: 'Aset Tetap (Peralatan & Kendaraan)', debit: 80_000_000, credit: 0 },
+        { id: 'dl-3', accountCode: '1501', accountName: 'Aset Tetap', debit: 80_000_000, credit: 0 },
         { id: 'dl-4', accountCode: '3101', accountName: 'Modal Disetor Pemegang Saham', debit: 0, credit: 480_000_000 },
       ],
     },
@@ -2463,6 +2572,8 @@ export function createDemoWorkspace(): DemoWorkspaceState {
       referenceType: 'PURCHASE',
       referenceNo: 'PO-2026-001',
       description: 'Pembelian batch awal Kopi Arabika Gayo, Robusta & Kemasan',
+      counterpartyName: 'PT Roastery Gayo Sejahtera',
+      dueDate: '2026-02-11',
       lines: [
         { id: 'dl-5', accountCode: '1301', accountName: 'Persediaan Barang Dagang (FIFO)', debit: 435_480_000, credit: 0 },
         { id: 'dl-6', accountCode: '1102', accountName: 'Bank Operasional', debit: 0, credit: 365_480_000 },
@@ -2476,6 +2587,7 @@ export function createDemoWorkspace(): DemoWorkspaceState {
       referenceType: 'SALE',
       referenceNo: 'INV-2026-018',
       description: 'Penjualan grosir Kopi Arabika Gayo & Robusta ke jaringan kedai Jakarta',
+      counterpartyName: 'Jaringan Kedai Kopi Jakarta',
       lines: [
         { id: 'dl-8', accountCode: '1102', accountName: 'Bank Operasional', debit: 460_000_000, credit: 0 },
         { id: 'dl-9', accountCode: '4101', accountName: 'Penjualan Barang Dagang', debit: 0, credit: 460_000_000 },
@@ -2490,6 +2602,8 @@ export function createDemoWorkspace(): DemoWorkspaceState {
       referenceType: 'PURCHASE',
       referenceNo: 'PO-2026-014',
       description: 'Restok layer ke-2 Kopi Arabika Gayo 900 Kg @ Rp 92.000',
+      counterpartyName: 'Koperasi Tani Arabika Aceh',
+      dueDate: '2026-04-13',
       lines: [
         { id: 'dl-12', accountCode: '1301', accountName: 'Persediaan Barang Dagang (FIFO)', debit: 250_000_000, credit: 0 },
         { id: 'dl-13', accountCode: '1102', accountName: 'Bank Operasional', debit: 0, credit: 200_000_000 },
@@ -2503,6 +2617,8 @@ export function createDemoWorkspace(): DemoWorkspaceState {
       referenceType: 'SALE',
       referenceNo: 'INV-2026-074',
       description: 'Penjualan B2B Horeca Q2 & Kemasan Valve Premium',
+      counterpartyName: 'Hotel & Cafe Nusantara Group',
+      dueDate: '2026-07-25',
       lines: [
         { id: 'dl-15', accountCode: '1102', accountName: 'Bank Operasional', debit: 340_000_000, credit: 0 },
         { id: 'dl-16', accountCode: '1201', accountName: 'Piutang Usaha', debit: 50_000_000, credit: 0 },
@@ -2545,7 +2661,7 @@ export function createDemoWorkspace(): DemoWorkspaceState {
       referenceNo: 'EXP-2026-052',
       description: 'Denda keterlambatan pelaporan SPT Masa (koreksi fiskal positif)',
       lines: [
-        { id: 'dl-26', accountCode: '6105', accountName: 'Beban Sanksi & Denda Pajak', debit: 3_000_000, credit: 0 },
+        { id: 'dl-26', accountCode: '6108', accountName: 'Beban Sanksi & Denda Pajak', debit: 3_000_000, credit: 0 },
         { id: 'dl-27', accountCode: '1101', accountName: 'Kas Operasional', debit: 0, credit: 3_000_000 },
       ],
     },
@@ -2711,6 +2827,28 @@ export function createDemoWorkspace(): DemoWorkspaceState {
     },
   ];
 
+  const fixedAssets: FixedAssetRecord[] = [
+    {
+      id: 'demo-asset-1',
+      companyId,
+      assetName: 'Mesin Roasting Kopi Probat 25Kg',
+      category: 'MESIN',
+      acquisitionDate: '2026-01-02',
+      acquisitionCost: 80_000_000,
+      residualValue: 8_000_000,
+      usefulLifeMonths: 60,
+      depreciationMethod: 'STRAIGHT_LINE',
+      purchaseSource: 'OPENING',
+      notes: 'Aset mesin roastery utama setoran awal entitas (umur ekonomis 5 tahun)',
+      accumulatedDepreciation: 0,
+      lastDepreciatedPeriod: null,
+      depreciatedPeriods: [],
+      acquisitionJournalId: 'demo-jrn-1',
+      acquisitionReferenceNo: 'OPN-2026-001',
+      createdAt: '2026-01-02T08:00:00.000Z',
+    },
+  ];
+
   return {
     company,
     accounts,
@@ -2720,6 +2858,7 @@ export function createDemoWorkspace(): DemoWorkspaceState {
     journals: [...journals].reverse(),
     closingHistory: [],
     stockMovements,
+    fixedAssets,
   };
 }
 
@@ -3083,6 +3222,7 @@ export function filterAndSummarizeSalesInvoices(
       const matches =
         j.referenceNo.toLowerCase().includes(q) ||
         j.description.toLowerCase().includes(q) ||
+        (j.counterpartyName ?? '').toLowerCase().includes(q) ||
         j.entryDate.includes(q) ||
         paymentLabel.includes(q) ||
         String(Math.round(revenue)).includes(q);
@@ -3322,4 +3462,712 @@ export function computeEffectiveOwners(
     profitSharePercentage: percentages[idx] ?? 0,
   }));
 }
+
+export function resolveDefaultFiscalYear(
+  journals: readonly Pick<JournalEntry, 'entryDate'>[],
+  currentYear: number = new Date().getFullYear(),
+): number {
+  let maxYear = 0;
+  for (const j of journals) {
+    if (typeof j.entryDate === 'string' && /^\d{4}-/.test(j.entryDate)) {
+      const y = Number(j.entryDate.slice(0, 4));
+      if (Number.isInteger(y) && y >= 2000 && y <= 2100 && y > maxYear) {
+        maxYear = y;
+      }
+    }
+  }
+  return maxYear > 0 ? maxYear : currentYear;
+}
+
+export function getAvailableFiscalYears(
+  journals: readonly Pick<JournalEntry, 'entryDate'>[],
+  closings: readonly Pick<ClosingHistoryRecord, 'fiscalYear'>[] = [],
+  currentYear: number = new Date().getFullYear(),
+): number[] {
+  const years = new Set<number>([currentYear - 1, currentYear, currentYear + 1]);
+  for (const j of journals) {
+    if (typeof j.entryDate === 'string' && /^\d{4}-/.test(j.entryDate)) {
+      const y = Number(j.entryDate.slice(0, 4));
+      if (Number.isInteger(y) && y >= 2000 && y <= 2100) {
+        years.add(y);
+      }
+    }
+  }
+  for (const c of closings) {
+    const y = Number(c.fiscalYear);
+    if (Number.isInteger(y) && y >= 2000 && y <= 2100) {
+      years.add(y);
+    }
+  }
+  return Array.from(years).sort((a, b) => a - b);
+}
+
+export function buildPayablesSettlementJournalLines(params: {
+  amount: number;
+  paymentMethod: 'CASH' | 'BANK';
+  payableAccountName?: string;
+  cashBankAccountName?: string;
+}): Array<{ accountCode: string; accountName: string; debit: number; credit: number }> {
+  const amount = round2(Number(params.amount) || 0);
+  if (amount <= 0) {
+    throw new Error('Nominal pembayaran utang harus lebih besar dari 0.');
+  }
+  const cashCode = params.paymentMethod === 'CASH' ? '1101' : '1102';
+  const defaultCashName = params.paymentMethod === 'CASH' ? 'Kas Operasional' : 'Bank Operasional';
+  const lines = [
+    {
+      accountCode: '2101',
+      accountName: params.payableAccountName?.trim() || 'Utang Usaha',
+      debit: amount,
+      credit: 0,
+    },
+    {
+      accountCode: cashCode,
+      accountName: params.cashBankAccountName?.trim() || defaultCashName,
+      debit: 0,
+      credit: amount,
+    },
+  ];
+  assertBalancedJournal(lines);
+  return lines;
+}
+
+export function buildReceivablesSettlementJournalLines(params: {
+  amount: number;
+  paymentMethod: 'CASH' | 'BANK';
+  receivableAccountName?: string;
+  cashBankAccountName?: string;
+}): Array<{ accountCode: string; accountName: string; debit: number; credit: number }> {
+  const amount = round2(Number(params.amount) || 0);
+  if (amount <= 0) {
+    throw new Error('Nominal pelunasan piutang harus lebih besar dari 0.');
+  }
+  const cashCode = params.paymentMethod === 'CASH' ? '1101' : '1102';
+  const defaultCashName = params.paymentMethod === 'CASH' ? 'Kas Operasional' : 'Bank Operasional';
+  const lines = [
+    {
+      accountCode: cashCode,
+      accountName: params.cashBankAccountName?.trim() || defaultCashName,
+      debit: amount,
+      credit: 0,
+    },
+    {
+      accountCode: '1201',
+      accountName: params.receivableAccountName?.trim() || 'Piutang Usaha',
+      debit: 0,
+      credit: amount,
+    },
+  ];
+  assertBalancedJournal(lines);
+  return lines;
+}
+
+function parseIsoDateUtcMs(dateStr: string): number | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return null;
+  const [y, m, d] = dateStr.split('-').map(Number);
+  return Date.UTC(y, m - 1, d);
+}
+
+export function buildSubLedgerReport(
+  journals: readonly JournalEntry[],
+  type: SubLedgerType,
+  referenceDate?: string,
+): SubLedgerReport {
+  const accountCode: '2101' | '1201' = type === 'PAYABLE' ? '2101' : '1201';
+  const refDate =
+    referenceDate && /^\d{4}-\d{2}-\d{2}$/.test(referenceDate)
+      ? referenceDate
+      : new Date().toISOString().slice(0, 10);
+  const refUtcMs = parseIsoDateUtcMs(refDate);
+
+  const chronological = [...journals].sort((a, b) => {
+    const byDate = a.entryDate.localeCompare(b.entryDate);
+    if (byDate !== 0) return byDate;
+    const aIsSettlement =
+      a.referenceType === 'AP_PAYMENT' ||
+      a.referenceType === 'AR_PAYMENT' ||
+      a.referenceType === 'PURCHASE_RETURN' ||
+      a.referenceType === 'SALES_RETURN'
+        ? 1
+        : 0;
+    const bIsSettlement =
+      b.referenceType === 'AP_PAYMENT' ||
+      b.referenceType === 'AR_PAYMENT' ||
+      b.referenceType === 'PURCHASE_RETURN' ||
+      b.referenceType === 'SALES_RETURN'
+        ? 1
+        : 0;
+    if (aIsSettlement !== bIsSettlement) return aIsSettlement - bIsSettlement;
+    const byCreated = (a.createdAt ?? '').localeCompare(b.createdAt ?? '');
+    if (byCreated !== 0) return byCreated;
+    return a.id.localeCompare(b.id);
+  });
+
+  const items: SubLedgerItem[] = [];
+  const itemById = new Map<string, SubLedgerItem>();
+  let glBalance = 0;
+
+  const applyPaymentToItem = (
+    target: SubLedgerItem,
+    entry: JournalEntry,
+    payAmount: number,
+    isAutoMatched: boolean,
+  ) => {
+    const cashLine = entry.lines.find((l) => CASH_EQUIVALENT_SET.has(l.accountCode));
+    const paymentRecord: SubLedgerPaymentRecord = {
+      journalId: entry.id,
+      entryDate: entry.entryDate,
+      referenceNo: entry.referenceNo,
+      description: entry.description,
+      amount: round2(payAmount),
+      paymentAccountCode: cashLine?.accountCode ?? '',
+      paymentAccountName: cashLine?.accountName ?? 'Penyesuaian Jurnal',
+      isAutoMatched,
+    };
+    target.payments.push(paymentRecord);
+    target.paidAmount = round2(target.paidAmount + payAmount);
+    target.remainingAmount = round2(Math.max(0, target.originalAmount - target.paidAmount));
+  };
+
+  for (const entry of chronological) {
+    let debit = 0;
+    let credit = 0;
+    for (const line of entry.lines) {
+      if (line.accountCode === accountCode) {
+        debit += Number(line.debit) || 0;
+        credit += Number(line.credit) || 0;
+      }
+    }
+    const delta = round2(type === 'PAYABLE' ? credit - debit : debit - credit);
+    if (Math.abs(delta) < 0.005) continue;
+
+    glBalance = round2(glBalance + delta);
+
+    if (delta > 0) {
+      const defaultCounterparty =
+        type === 'PAYABLE' ? 'Pemasok / Kreditur Umum' : 'Pelanggan Umum';
+      const item: SubLedgerItem = {
+        journalId: entry.id,
+        type,
+        accountCode,
+        entryDate: entry.entryDate,
+        dueDate: entry.dueDate?.trim() || '',
+        referenceNo: entry.referenceNo,
+        referenceType: entry.referenceType,
+        counterpartyName: entry.counterpartyName?.trim() || defaultCounterparty,
+        counterpartyPhone: entry.counterpartyPhone?.trim() || undefined,
+        description: entry.description,
+        originalAmount: delta,
+        paidAmount: 0,
+        remainingAmount: delta,
+        status: 'UNPAID',
+        daysUntilDue: null,
+        isOverdue: false,
+        isDueWithin7Days: false,
+        payments: [],
+      };
+      items.push(item);
+      itemById.set(item.journalId, item);
+    } else {
+      let remainingToApply = round2(-delta);
+      const targetId = (entry.settlementTargetId ?? '').trim();
+      if (targetId && itemById.has(targetId)) {
+        const target = itemById.get(targetId)!;
+        if (target.remainingAmount > 0.005) {
+          const applied = round2(Math.min(remainingToApply, target.remainingAmount));
+          if (applied > 0) {
+            applyPaymentToItem(target, entry, applied, false);
+            remainingToApply = round2(remainingToApply - applied);
+          }
+        }
+      }
+
+      if (remainingToApply > 0.005) {
+        for (const candidate of items) {
+          if (remainingToApply <= 0.005) break;
+          if (candidate.remainingAmount <= 0.005) continue;
+          const applied = round2(Math.min(remainingToApply, candidate.remainingAmount));
+          if (applied > 0) {
+            applyPaymentToItem(candidate, entry, applied, true);
+            remainingToApply = round2(remainingToApply - applied);
+          }
+        }
+      }
+    }
+  }
+
+  let totalOriginal = 0;
+  let totalPaid = 0;
+  let totalRemaining = 0;
+  let openCount = 0;
+  let overdueCount = 0;
+  let dueSoonCount = 0;
+
+  for (const item of items) {
+    item.paidAmount = round2(item.paidAmount);
+    item.remainingAmount = round2(Math.max(0, item.originalAmount - item.paidAmount));
+    if (item.remainingAmount <= 0.005) {
+      item.remainingAmount = 0;
+      item.status = 'PAID';
+    } else if (item.paidAmount > 0.005) {
+      item.status = 'PARTIAL';
+    } else {
+      item.status = 'UNPAID';
+    }
+
+    if (item.remainingAmount > 0) {
+      openCount += 1;
+      const dueUtcMs = item.dueDate ? parseIsoDateUtcMs(item.dueDate) : null;
+      if (dueUtcMs !== null && refUtcMs !== null) {
+        const diffDays = Math.round((dueUtcMs - refUtcMs) / 86_400_000);
+        item.daysUntilDue = diffDays;
+        item.isOverdue = diffDays < 0;
+        item.isDueWithin7Days = diffDays >= 0 && diffDays <= 7;
+        if (item.isOverdue) overdueCount += 1;
+        else if (item.isDueWithin7Days) dueSoonCount += 1;
+      }
+    }
+
+    item.payments.sort((a, b) => {
+      const byDate = b.entryDate.localeCompare(a.entryDate);
+      return byDate !== 0 ? byDate : b.referenceNo.localeCompare(a.referenceNo);
+    });
+
+    totalOriginal = round2(totalOriginal + item.originalAmount);
+    totalPaid = round2(totalPaid + item.paidAmount);
+    totalRemaining = round2(totalRemaining + item.remainingAmount);
+  }
+
+  items.sort((a, b) => {
+    const aOpen = a.status !== 'PAID' ? 0 : 1;
+    const bOpen = b.status !== 'PAID' ? 0 : 1;
+    if (aOpen !== bOpen) return aOpen - bOpen;
+    if (aOpen === 0) {
+      const aUrgent = a.isOverdue ? 0 : a.isDueWithin7Days ? 1 : 2;
+      const bUrgent = b.isOverdue ? 0 : b.isDueWithin7Days ? 1 : 2;
+      if (aUrgent !== bUrgent) return aUrgent - bUrgent;
+    }
+    const byDate = b.entryDate.localeCompare(a.entryDate);
+    return byDate !== 0 ? byDate : b.referenceNo.localeCompare(a.referenceNo);
+  });
+
+  const difference = round2(totalRemaining - glBalance);
+  return {
+    type,
+    accountCode,
+    referenceDate: refDate,
+    items,
+    totalOriginal,
+    totalPaid,
+    totalRemaining,
+    glBalance,
+    isReconciled: Math.abs(difference) < 0.01,
+    difference,
+    openCount,
+    overdueCount,
+    dueSoonCount,
+    dueAlertCount: overdueCount + dueSoonCount,
+  };
+}
+
+export const STOCK_OPNAME_REASON_LABELS: Record<StockOpnameReason, string> = {
+  DAMAGED: 'Barang Rusak',
+  LOST_VARIANCE: 'Hilang / Selisih Kurang',
+  EXPIRED: 'Kadaluarsa',
+  SURPLUS_CORRECTION: 'Koreksi Lebih',
+};
+
+export function getLastBatchUnitCost(
+  batches: InventoryBatch[],
+  itemId: string,
+): number {
+  const itemBatches = batches
+    .filter((b) => b.itemId === itemId && b.unitCost > 0)
+    .sort((a, b) => {
+      const byDate = b.receivedDate.localeCompare(a.receivedDate);
+      if (byDate !== 0) return byDate;
+      return b.batchCode.localeCompare(a.batchCode);
+    });
+  return itemBatches[0]?.unitCost ?? 0;
+}
+
+export function buildStockOpnameJournalLines(
+  direction: StockMovementDirection,
+  totalValue: number,
+): Omit<JournalLine, 'id'>[] {
+  const amount = round2(totalValue);
+  if (amount <= 0) {
+    throw new Error('Nilai penyesuaian stok opname harus lebih besar dari 0.');
+  }
+  const lines =
+    direction === 'OUT'
+      ? [
+          {
+            accountCode: '6107',
+            accountName: 'Beban Selisih & Kerusakan Persediaan',
+            debit: amount,
+            credit: 0,
+          },
+          {
+            accountCode: '1301',
+            accountName: 'Persediaan Barang Dagang (FIFO)',
+            debit: 0,
+            credit: amount,
+          },
+        ]
+      : [
+          {
+            accountCode: '1301',
+            accountName: 'Persediaan Barang Dagang (FIFO)',
+            debit: amount,
+            credit: 0,
+          },
+          {
+            accountCode: '4203',
+            accountName: 'Pendapatan / Koreksi Selisih Stok',
+            debit: 0,
+            credit: amount,
+          },
+        ];
+  assertBalancedJournal(lines);
+  return lines;
+}
+
+export function computeStockOpnamePlan(params: {
+  item: InventoryItem;
+  batches: InventoryBatch[];
+  physicalQty: number;
+  opnameReason: StockOpnameReason;
+  estimatedUnitCost?: number;
+}): StockOpnamePlan {
+  const { item, batches, opnameReason } = params;
+  const itemBatches = batches.filter((b) => b.itemId === item.id);
+  const systemQty = round2(itemBatches.reduce((s, b) => s + b.qtyRemaining, 0));
+  const physicalQty = Number.isFinite(params.physicalQty) ? round2(params.physicalQty) : NaN;
+
+  if (!Number.isFinite(physicalQty) || physicalQty < 0) {
+    return {
+      item,
+      systemQty,
+      physicalQty: 0,
+      varianceQty: 0,
+      direction: null,
+      movementReason: null,
+      unitCost: 0,
+      totalValue: 0,
+      balanceAfter: systemQty,
+      allocations: [],
+      updatedBatches: [],
+      journalLines: [],
+      noChange: false,
+      error: 'Stok fisik aktual harus berupa angka >= 0.',
+    };
+  }
+
+  const varianceQty = round2(physicalQty - systemQty);
+
+  if (Math.abs(varianceQty) < 0.0001) {
+    return {
+      item,
+      systemQty,
+      physicalQty,
+      varianceQty: 0,
+      direction: null,
+      movementReason: null,
+      unitCost: 0,
+      totalValue: 0,
+      balanceAfter: systemQty,
+      allocations: [],
+      updatedBatches: [],
+      journalLines: [],
+      noChange: true,
+      error: null,
+    };
+  }
+
+  if (varianceQty < 0) {
+    const shortageQty = round2(-varianceQty);
+    try {
+      const fifo = computeFifoConsumption(itemBatches, shortageQty);
+      const totalValue = round2(fifo.totalCogs);
+      const unitCost = shortageQty > 0 ? round2(totalValue / shortageQty) : 0;
+      const movementReason: StockMovementReason =
+        opnameReason === 'DAMAGED' || opnameReason === 'EXPIRED' ? 'DAMAGED' : 'ADJUSTMENT_OUT';
+      const journalLines = totalValue > 0 ? buildStockOpnameJournalLines('OUT', totalValue) : [];
+      return {
+        item,
+        systemQty,
+        physicalQty,
+        varianceQty,
+        direction: 'OUT',
+        movementReason,
+        unitCost,
+        totalValue,
+        balanceAfter: round2(Math.max(0, systemQty - shortageQty)),
+        allocations: fifo.allocations,
+        updatedBatches: fifo.updatedBatches,
+        journalLines,
+        noChange: false,
+        error: null,
+      };
+    } catch (err) {
+      return {
+        item,
+        systemQty,
+        physicalQty,
+        varianceQty,
+        direction: 'OUT',
+        movementReason: 'ADJUSTMENT_OUT',
+        unitCost: 0,
+        totalValue: 0,
+        balanceAfter: systemQty,
+        allocations: [],
+        updatedBatches: [],
+        journalLines: [],
+        noChange: false,
+        error: err instanceof Error ? err.message : 'Gagal menghitung pengurangan layer FIFO.',
+      };
+    }
+  }
+
+  // Surplus (physical > system)
+  const surplusQty = round2(varianceQty);
+  const lastCost = getLastBatchUnitCost(batches, item.id);
+  const candidateCost =
+    params.estimatedUnitCost !== undefined &&
+    Number.isFinite(params.estimatedUnitCost) &&
+    params.estimatedUnitCost > 0
+      ? round2(params.estimatedUnitCost)
+      : round2(lastCost);
+
+  if (candidateCost <= 0) {
+    return {
+      item,
+      systemQty,
+      physicalQty,
+      varianceQty,
+      direction: 'IN',
+      movementReason: 'ADJUSTMENT_IN',
+      unitCost: 0,
+      totalValue: 0,
+      balanceAfter: systemQty,
+      allocations: [],
+      updatedBatches: [],
+      journalLines: [],
+      noChange: false,
+      error: 'Masukkan harga satuan estimasi (HPP > 0) untuk menambah layer FIFO selisih lebih.',
+    };
+  }
+
+  const totalValue = round2(surplusQty * candidateCost);
+  const journalLines = buildStockOpnameJournalLines('IN', totalValue);
+  return {
+    item,
+    systemQty,
+    physicalQty,
+    varianceQty,
+    direction: 'IN',
+    movementReason: 'ADJUSTMENT_IN',
+    unitCost: candidateCost,
+    totalValue,
+    balanceAfter: round2(systemQty + surplusQty),
+    allocations: [],
+    updatedBatches: [],
+    journalLines,
+    noChange: false,
+    error: null,
+  };
+}
+
+export function buildSalesReturnJournalLines(
+  totalReturnRevenue: number,
+  totalReturnCogs: number,
+  paymentMethod: PaymentMethod,
+): Omit<JournalLine, 'id'>[] {
+  const rev = round2(totalReturnRevenue);
+  const cogs = round2(totalReturnCogs);
+  if (rev <= 0) {
+    throw new Error('Nilai retur penjualan harus lebih besar dari 0.');
+  }
+  const settlement = getSettlementAccount(paymentMethod, 'SALE');
+  const lines: Omit<JournalLine, 'id'>[] = [
+    {
+      accountCode: '4102',
+      accountName: 'Retur & Potongan Penjualan',
+      debit: rev,
+      credit: 0,
+    },
+    {
+      accountCode: settlement.code,
+      accountName: settlement.name,
+      debit: 0,
+      credit: rev,
+    },
+  ];
+  if (cogs > 0) {
+    lines.push(
+      {
+        accountCode: '1301',
+        accountName: 'Persediaan Barang Dagang (FIFO)',
+        debit: cogs,
+        credit: 0,
+      },
+      {
+        accountCode: '5101',
+        accountName: 'Beban Pokok Penjualan (HPP FIFO)',
+        debit: 0,
+        credit: cogs,
+      },
+    );
+  }
+  assertBalancedJournal(lines);
+  return lines;
+}
+
+export function buildPurchaseReturnJournalLines(
+  totalReturnCost: number,
+  paymentMethod: PaymentMethod,
+): Omit<JournalLine, 'id'>[] {
+  const amount = round2(totalReturnCost);
+  if (amount <= 0) {
+    throw new Error('Nilai retur pembelian harus lebih besar dari 0.');
+  }
+  const settlement = getSettlementAccount(paymentMethod, 'PURCHASE');
+  const lines: Omit<JournalLine, 'id'>[] = [
+    {
+      accountCode: settlement.code,
+      accountName: settlement.name,
+      debit: amount,
+      credit: 0,
+    },
+    {
+      accountCode: '1301',
+      accountName: 'Persediaan Barang Dagang (FIFO)',
+      debit: 0,
+      credit: amount,
+    },
+  ];
+  assertBalancedJournal(lines);
+  return lines;
+}
+
+export function buildSaleReturnableLines(
+  saleJournal: JournalEntry,
+  items: InventoryItem[],
+  stockMovements: StockMovementRecord[],
+  batches: InventoryBatch[],
+): SaleReturnableLine[] {
+  const itemBySku = new Map(items.map((i) => [i.sku.toUpperCase(), i]));
+  const itemById = new Map(items.map((i) => [i.id, i]));
+
+  const saleMovs = stockMovements.filter(
+    (m) =>
+      m.direction === 'OUT' &&
+      m.reason === 'SALE' &&
+      (m.journalEntryId === saleJournal.id || m.referenceNo === saleJournal.referenceNo),
+  );
+
+  const returnMovs = stockMovements.filter(
+    (m) =>
+      m.direction === 'IN' &&
+      m.reason === 'RETURN_IN' &&
+      (m.sourceJournalId === saleJournal.id ||
+        (!m.sourceJournalId &&
+          m.notes.toUpperCase().includes(saleJournal.referenceNo.toUpperCase()))),
+  );
+
+  const returnedBySku = new Map<string, number>();
+  for (const rm of returnMovs) {
+    const key = rm.sku.toUpperCase();
+    returnedBySku.set(key, round2((returnedBySku.get(key) ?? 0) + rm.qty));
+  }
+
+  const totalRevFromJournal = round2(
+    saleJournal.lines
+      .filter((l) => l.accountCode === '4101')
+      .reduce((s, l) => s + l.credit, 0),
+  );
+  const totalCogsFromJournal = round2(
+    saleJournal.lines
+      .filter((l) => l.accountCode === '5101')
+      .reduce((s, l) => s + l.debit, 0),
+  );
+
+  const results: SaleReturnableLine[] = [];
+
+  if (saleJournal.lineItems && saleJournal.lineItems.length > 0) {
+    const totalSaleUnits = saleJournal.lineItems.reduce((s, l) => s + l.qty, 0);
+    for (const li of saleJournal.lineItems) {
+      const skuKey = li.sku.toUpperCase();
+      const matchedItem = itemBySku.get(skuKey);
+      const matchedMov = saleMovs.find((m) => m.sku.toUpperCase() === skuKey);
+      const resolvedItemId = matchedItem?.id ?? matchedMov?.itemId ?? '';
+      const returnedQty = round2(returnedBySku.get(skuKey) ?? 0);
+      const remainingQty = round2(Math.max(0, li.qty - returnedQty));
+      const fallbackCogsPerUnit =
+        matchedMov && matchedMov.qty > 0
+          ? round2(matchedMov.totalValue / matchedMov.qty)
+          : totalSaleUnits > 0 && totalCogsFromJournal > 0
+          ? round2(totalCogsFromJournal / totalSaleUnits)
+          : getLastBatchUnitCost(batches, resolvedItemId);
+      results.push({
+        itemId: resolvedItemId,
+        sku: li.sku,
+        itemName: li.itemName,
+        unit: li.unit,
+        soldQty: round2(li.qty),
+        returnedQty,
+        remainingQty,
+        unitPrice: round2(li.unitPrice),
+        unitCogs: round2(fallbackCogsPerUnit),
+      });
+    }
+    return results;
+  }
+
+  if (saleMovs.length > 0) {
+    const totalQty = saleMovs.reduce((s, m) => s + m.qty, 0);
+    for (const m of saleMovs) {
+      const skuKey = m.sku.toUpperCase();
+      const matchedItem = itemById.get(m.itemId) ?? itemBySku.get(skuKey);
+      const returnedQty = round2(returnedBySku.get(skuKey) ?? 0);
+      const remainingQty = round2(Math.max(0, m.qty - returnedQty));
+      const unitPrice =
+        saleMovs.length === 1 && m.qty > 0 && totalRevFromJournal > 0
+          ? round2(totalRevFromJournal / m.qty)
+          : totalQty > 0 && totalRevFromJournal > 0
+          ? round2(totalRevFromJournal / totalQty)
+          : matchedItem?.defaultSellingPrice ?? m.unitCost;
+      const unitCogs = m.qty > 0 ? round2(m.totalValue / m.qty) : m.unitCost;
+      results.push({
+        itemId: m.itemId,
+        sku: m.sku,
+        itemName: m.itemName,
+        unit: m.unit,
+        soldQty: round2(m.qty),
+        returnedQty,
+        remainingQty,
+        unitPrice,
+        unitCogs,
+      });
+    }
+    return results;
+  }
+
+  return results;
+}
+
+export function computeBatchReturnedQty(
+  batchId: string,
+  stockMovements: StockMovementRecord[],
+): number {
+  return round2(
+    stockMovements
+      .filter(
+        (m) => m.direction === 'OUT' && m.reason === 'RETURN_OUT' && m.sourceBatchId === batchId,
+      )
+      .reduce((s, m) => s + m.qty, 0),
+  );
+}
+
 

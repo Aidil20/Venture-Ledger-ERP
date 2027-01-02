@@ -72,6 +72,9 @@ export const ProPaywallModal: React.FC = () => {
     paywallFeature,
     closePaywall,
     openMidtransFlowDoc,
+    pendingProOrderId,
+    checkingPendingOrder,
+    checkPendingProOrder,
     startProCheckout,
     verifyProPayment,
     notify,
@@ -88,7 +91,6 @@ export const ProPaywallModal: React.FC = () => {
   const [pendingNote, setPendingNote] = useState<string | null>(null);
   const [midtransConfigured, setMidtransConfigured] = useState(false);
   const [midtransIsProduction, setMidtransIsProduction] = useState(false);
-  const [preCommercialMode, setPreCommercialMode] = useState(false);
   const [midtransConfigIssue, setMidtransConfigIssue] = useState<string | null>(null);
   const [serverKeyValid, setServerKeyValid] = useState(false);
   const [clientKeyValid, setClientKeyValid] = useState(false);
@@ -119,7 +121,6 @@ export const ProPaywallModal: React.FC = () => {
         return JSON.parse(raw) as {
           configured?: boolean;
           isProduction?: boolean;
-          preCommercialMode?: boolean;
           configIssue?: string | null;
           serverKeyValid?: boolean;
           clientKeyValid?: boolean;
@@ -128,7 +129,6 @@ export const ProPaywallModal: React.FC = () => {
       })
       .then((cfg) => {
         if (!cancelled && cfg) {
-          setPreCommercialMode(cfg.preCommercialMode === true);
           setMidtransConfigured(Boolean(cfg.configured));
           setMidtransIsProduction(Boolean(cfg.isProduction));
           setMidtransConfigIssue(cfg.configIssue ?? null);
@@ -147,17 +147,45 @@ export const ProPaywallModal: React.FC = () => {
           );
         }
       });
+
+    if (mode === 'auth') {
+      void checkPendingProOrder({ silent: true }).then((result) => {
+        if (cancelled) return;
+        if (result.status === 'PAID' && result.orderId) {
+          setLastPaidOrderId(result.orderId);
+          setPendingOrderId(null);
+          setPendingNote(null);
+          setSettledTimestamp(new Date().toLocaleString('id-ID'));
+          setStage('RECEIPT');
+        } else if (result.status === 'PENDING' && result.orderId) {
+          setPendingOrderId(result.orderId);
+          setPendingNote(
+            `Pembayaran order ${result.orderId} masih menunggu penyelesaian di Midtrans. Setelah transfer berhasil, klik "Verifikasi Status Pembayaran".`,
+          );
+        }
+      });
+    }
+
     return () => {
       cancelled = true;
     };
-  }, [paywallOpen]);
+  }, [paywallOpen, mode, checkPendingProOrder]);
+
+  useEffect(() => {
+    if (!paywallOpen) return;
+    if (pendingProOrderId && !pendingOrderId && stage === 'ORDER') {
+      setPendingOrderId(pendingProOrderId);
+      setPendingNote(
+        `Pembayaran order ${pendingProOrderId} masih menunggu penyelesaian di Midtrans. Setelah transfer berhasil, klik "Verifikasi Status Pembayaran".`,
+      );
+    }
+  }, [paywallOpen, pendingProOrderId, pendingOrderId, stage]);
 
   if (!paywallOpen || !activeCompany) return null;
 
-  const isSandboxLiveReady = mode === 'auth' && !preCommercialMode && midtransConfigured;
-  const isSandboxAwaitingKeys =
-    mode === 'auth' && !preCommercialMode && !midtransConfigured && !configFetchError;
-  const isSimulatorActive = preCommercialMode || mode !== 'auth';
+  const isSandboxLiveReady = mode === 'auth' && midtransConfigured;
+  const isSandboxAwaitingKeys = mode === 'auth' && !midtransConfigured && !configFetchError;
+  const isDemoLocal = mode !== 'auth';
   const isRenewal = subscription.isProActive;
   const activeChannelMeta =
     PAYMENT_CHANNELS.find((c) => c.id === selectedChannel) ?? PAYMENT_CHANNELS[0];
@@ -296,9 +324,9 @@ export const ProPaywallModal: React.FC = () => {
                     ? midtransIsProduction
                       ? 'Live (Perlu Kunci)'
                       : 'Sandbox (Menunggu Kunci)'
-                    : mode !== 'auth'
+                    : isDemoLocal
                     ? 'Simulasi Demo Lokal'
-                    : 'Mode Pra-Komersial'}
+                    : 'Midtrans Live'}
                 </span>
               </div>
               <p className="text-xs text-slate-300 mt-1">
@@ -484,15 +512,12 @@ export const ProPaywallModal: React.FC = () => {
                 </div>
               )}
 
-              {isSimulatorActive && (
+              {isDemoLocal && (
                 <div className="p-3.5 rounded-lg bg-slate-100 border border-slate-300 text-xs text-slate-800 leading-relaxed">
                   <p>
-                    <strong>
-                      {mode !== 'auth' ? 'Simulasi Demo Lokal Aktif:' : 'Mode Uji Pra-Komersial Aktif:'}
-                    </strong>{' '}
-                    {mode !== 'auth'
-                      ? 'Anda sedang berada di mode demo lokal. Masuk dengan Google untuk menjalankan checkout Midtrans Sandbox Snap menggunakan Client & Server Key Sandbox.'
-                      : 'Anda dapat menguji seluruh alur checkout menggunakan simulator interaktif Midtrans Snap tanpa kunci gateway.'}
+                    <strong>Simulasi Demo Lokal Aktif:</strong> Anda sedang berada di mode demo
+                    lokal. Masuk dengan Google untuk menjalankan pembayaran Paket Pro melalui
+                    Midtrans Snap.
                   </p>
                 </div>
               )}
@@ -730,18 +755,25 @@ export const ProPaywallModal: React.FC = () => {
             </div>
           )}
 
+          {checkingPendingOrder && !pendingNote && stage === 'ORDER' && (
+            <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-600 flex items-center gap-2">
+              <RefreshCw className="w-3.5 h-3.5 animate-spin text-sky-600 shrink-0" />
+              <span>Memeriksa status pembayaran Midtrans yang tertunda...</span>
+            </div>
+          )}
+
           {pendingNote && stage === 'ORDER' && (
             <div className="p-3.5 rounded-lg bg-sky-50 border border-sky-200 text-xs text-sky-900 leading-relaxed space-y-2">
               <p>{pendingNote}</p>
               {pendingOrderId && (
                 <button
                   type="button"
-                  disabled={verifying}
+                  disabled={verifying || checkingPendingOrder}
                   onClick={() => void handleVerifyPending()}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-sky-600 hover:bg-sky-700 disabled:opacity-50 rounded-md"
                 >
-                  <RefreshCw className={`w-3.5 h-3.5 ${verifying ? 'animate-spin' : ''}`} />
-                  {verifying ? 'Memeriksa...' : 'Verifikasi Status Pembayaran'}
+                  <RefreshCw className={`w-3.5 h-3.5 ${verifying || checkingPendingOrder ? 'animate-spin' : ''}`} />
+                  {verifying || checkingPendingOrder ? 'Memeriksa...' : 'Verifikasi Status Pembayaran'}
                 </button>
               )}
             </div>
@@ -773,8 +805,10 @@ export const ProPaywallModal: React.FC = () => {
                         ? 'Bayar Rp150.000 via Midtrans Snap'
                         : 'Bayar Rp150.000 via Midtrans Sandbox'
                       : isSandboxAwaitingKeys
-                      ? 'Coba Buka Midtrans Sandbox'
-                      : 'Lanjutkan Simulator Checkout'}
+                      ? 'Coba Buka Midtrans Snap'
+                      : isDemoLocal
+                      ? 'Simulasikan Pembayaran Demo'
+                      : 'Bayar Rp150.000 via Midtrans Snap'}
                   </button>
                 </div>
                 <p className="text-[11px] text-slate-500 text-right leading-relaxed">

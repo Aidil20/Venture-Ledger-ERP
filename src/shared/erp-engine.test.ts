@@ -2,18 +2,26 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   assertBalancedJournal,
+  buildPayablesSettlementJournalLines,
+  buildReceivablesSettlementJournalLines,
   buildSaleJournalLines,
+  buildSubLedgerReport,
+  computeDailyStockMutationReport,
   computeFifoConsumption,
+  computeFinancialRatios,
   computeOwnerSyncPlan,
   computeVEquityDistribution,
   createDemoWorkspace,
   generateBalanceSheet,
+  generateCashFlowStatement,
   generateIncomeStatement,
+  getAvailableFiscalYears,
   mergePaginatedById,
   partitionBatchOps,
+  resolveDefaultFiscalYear,
   runVTaxFiscalReconciliation,
 } from './erp-engine.ts';
-import type { CompanyOwner, InventoryBatch } from './erp-types.ts';
+import type { CompanyOwner, InventoryBatch, InventoryItem, JournalEntry } from './erp-types.ts';
 
 test('assertBalancedJournal accepts balanced lines and rejects unbalanced lines', () => {
   const ok = assertBalancedJournal([
@@ -883,7 +891,7 @@ test('mergePaginatedById deduplicates cursored pages while preserving order and 
   assert.ok(order.vaNumberByChannel.QRIS.startsWith('QRIS-MT-'));
 });
 
-test('getMidtransClientConfig defaults to Sandbox mode, validates SB-Mid-* keys strictly, and supports explicit Pra-Komersial override', async () => {
+test('getMidtransClientConfig enforces real Sandbox/Production keys and ignores MIDTRANS_PRE_COMMERCIAL override', async () => {
   const { getMidtransClientConfig } = await import('../lib/midtrans-service.ts');
   const { buildMidtransOrderId } = await import('./erp-engine.ts');
   const prevPreCom = process.env.MIDTRANS_PRE_COMMERCIAL;
@@ -899,7 +907,6 @@ test('getMidtransClientConfig defaults to Sandbox mode, validates SB-Mid-* keys 
     process.env.MIDTRANS_CLIENT_KEY = 'SB-Mid-client-test-sandbox-public';
 
     const sandboxReadyCfg = getMidtransClientConfig();
-    assert.equal(sandboxReadyCfg.preCommercialMode, false);
     assert.equal(sandboxReadyCfg.isProduction, false);
     assert.equal(sandboxReadyCfg.configured, true);
     assert.equal(sandboxReadyCfg.clientKey, 'SB-Mid-client-test-sandbox-public');
@@ -909,7 +916,6 @@ test('getMidtransClientConfig defaults to Sandbox mode, validates SB-Mid-* keys 
     // 2. Sandbox rejects SB-Mid-server- or Mid-server- key in MIDTRANS_CLIENT_KEY while keeping serverKeyValid=true
     process.env.MIDTRANS_CLIENT_KEY = 'SB-Mid-server-wrong-on-purpose';
     const sandboxServerInClientCfg = getMidtransClientConfig();
-    assert.equal(sandboxServerInClientCfg.preCommercialMode, false);
     assert.equal(sandboxServerInClientCfg.configured, false);
     assert.equal(sandboxServerInClientCfg.clientKey, '');
     assert.equal(sandboxServerInClientCfg.serverKeyValid, true);
@@ -930,13 +936,15 @@ test('getMidtransClientConfig defaults to Sandbox mode, validates SB-Mid-* keys 
     assert.equal(prodInSandboxCfg.configured, false);
     assert.ok(prodInSandboxCfg.configIssue?.includes('SB-Mid-'));
 
-    // 4. Explicit Pra-Komersial override still works when MIDTRANS_PRE_COMMERCIAL=true
+    // 4. Even if MIDTRANS_PRE_COMMERCIAL=true is leftover in env, commercial Production mode stays active
     process.env.MIDTRANS_PRE_COMMERCIAL = 'true';
-    const preComCfg = getMidtransClientConfig();
-    assert.equal(preComCfg.preCommercialMode, true);
-    assert.equal(preComCfg.configured, false);
-    assert.equal(preComCfg.clientKey, '');
-    assert.equal(preComCfg.configIssue, null);
+    process.env.MIDTRANS_IS_PRODUCTION = 'true';
+    const prodCfg = getMidtransClientConfig();
+    assert.equal(prodCfg.isProduction, true);
+    assert.equal(prodCfg.configured, true);
+    assert.equal(prodCfg.clientKey, 'Mid-client-prod-key');
+    assert.equal(prodCfg.snapJsUrl, 'https://app.midtrans.com/snap/snap.js');
+    assert.equal(prodCfg.configIssue, null);
 
     // 5. Order ID prefix follows Sandbox vs Production
     const sbxOrderId = buildMidtransOrderId({ companyId: 'co-abc123', isProduction: false });
@@ -1101,6 +1109,100 @@ test('Vercel serverless api/index handler serves JSON for billing config, auth g
     },
   });
   assert.equal(badWebhook.statusCode, 403);
+
+  const prevSecret = process.env.MIDTRANS_SIGNATURE_SECRET_KEY;
+  process.env.MIDTRANS_SIGNATURE_SECRET_KEY = 'test-webhook-secret-key';
+  try {
+    const nodeCrypto = await import('node:crypto');
+    const orderId = 'VLD-SBX-TEST01-12345678-9012';
+    const validSig = nodeCrypto
+      .createHash('sha512')
+      .update(`${orderId}200150000.00test-webhook-secret-key`)
+      .digest('hex');
+    const okWebhook = await invokeHandler({
+      method: 'POST',
+      url: '/api/v1/billing/midtrans-webhook',
+      body: {
+        order_id: orderId,
+        status_code: '200',
+        gross_amount: '150000.00',
+        signature_key: validSig,
+        transaction_status: 'settlement',
+      },
+    });
+    assert.equal(okWebhook.statusCode, 200);
+    assert.equal(okWebhook.json?.ok, true);
+    assert.equal(okWebhook.json?.orderId, orderId);
+  } finally {
+    if (prevSecret === undefined) delete process.env.MIDTRANS_SIGNATURE_SECRET_KEY;
+    else process.env.MIDTRANS_SIGNATURE_SECRET_KEY = prevSecret;
+  }
+});
+
+test('evaluateBillingVerificationResult enforces idempotency, terminal failures, and valid Midtrans order IDs', async () => {
+  const {
+    evaluateBillingVerificationResult,
+    isMidtransTerminalFailure,
+    isValidMidtransOrderId,
+  } = await import('./subscription.ts');
+
+  assert.equal(isValidMidtransOrderId('VLD-PRO-ABC123-12345678-9999'), true);
+  assert.equal(isValidMidtransOrderId('VLD-SBX-XYZ999-87654321-1111'), true);
+  assert.equal(isValidMidtransOrderId('FAKE-ORDER-1234'), false);
+  assert.equal(isMidtransTerminalFailure('expire'), true);
+  assert.equal(isMidtransTerminalFailure('pending'), false);
+
+  const now = new Date('2027-01-10T00:00:00.000Z');
+  const first = evaluateBillingVerificationResult({
+    orderId: 'VLD-PRO-CO1-11111111-1234',
+    transactionStatus: 'settlement',
+    currentExpiresAtIso: '2027-01-15T00:00:00.000Z',
+    lastActivatedOrderId: '',
+    now,
+  });
+  assert.equal(first.processed, true);
+  assert.equal(first.alreadyPaid, false);
+  assert.equal(first.pendingOrderStatus, 'PAID');
+  assert.equal(first.subscription?.expiresAt, '2027-02-14T00:00:00.000Z');
+
+  // Re-checking the same order must NOT double-extend
+  const duplicate = evaluateBillingVerificationResult({
+    orderId: 'VLD-PRO-CO1-11111111-1234',
+    transactionStatus: 'settlement',
+    currentExpiresAtIso: '2027-02-14T00:00:00.000Z',
+    lastActivatedOrderId: 'VLD-PRO-CO1-11111111-1234',
+    now,
+  });
+  assert.equal(duplicate.processed, false);
+  assert.equal(duplicate.alreadyPaid, true);
+  assert.equal(duplicate.subscription, null);
+
+  // capture + accept activates; capture + challenge stays pending
+  const capAccept = evaluateBillingVerificationResult({
+    orderId: 'VLD-PRO-CO1-22222222-5678',
+    transactionStatus: 'capture',
+    fraudStatus: 'accept',
+    now,
+  });
+  assert.equal(capAccept.processed, true);
+  assert.equal(capAccept.pendingOrderStatus, 'PAID');
+
+  const capChallenge = evaluateBillingVerificationResult({
+    orderId: 'VLD-PRO-CO1-22222222-5678',
+    transactionStatus: 'capture',
+    fraudStatus: 'challenge',
+    now,
+  });
+  assert.equal(capChallenge.processed, false);
+  assert.equal(capChallenge.pendingOrderStatus, 'PENDING');
+
+  const expired = evaluateBillingVerificationResult({
+    orderId: 'VLD-PRO-CO1-33333333-9999',
+    transactionStatus: 'expire',
+    now,
+  });
+  assert.equal(expired.processed, false);
+  assert.equal(expired.pendingOrderStatus, 'FAILED');
 });
 
 test('computeOwnerSyncPlan emits minimal diffs, preserves IDs, and skips no-op updates', () => {
@@ -1466,3 +1568,326 @@ test('summarizeCapitalContributionsByOwner and computeEffectiveOwners handle map
   );
 });
 
+test('resolveDefaultFiscalYear and getAvailableFiscalYears auto-sync to 2027 real-time transactions', () => {
+  // Empty ledger falls back to current year (2027)
+  assert.equal(resolveDefaultFiscalYear([], 2027), 2027);
+
+  const demo = createDemoWorkspace();
+  // Demo seed has 2026 transactions
+  assert.equal(resolveDefaultFiscalYear(demo.journals, 2027), 2026);
+  const baseYears = getAvailableFiscalYears(demo.journals, demo.closingHistory, 2027);
+  assert.deepEqual(baseYears, [2026, 2027, 2028]);
+
+  // Adding a 2027-01-01 transaction auto-promotes default fiscal year to 2027
+  const tx2027: JournalEntry[] = [
+    ...demo.journals,
+    {
+      id: 'j-2027-open',
+      companyId: demo.company.id,
+      entryDate: '2027-01-01',
+      referenceType: 'MANUAL',
+      referenceNo: 'MOD-20270101',
+      description: 'Tambahan modal kerja 2027',
+      lines: [
+        { id: 'l1', accountCode: '1102', accountName: 'Bank Operasional', debit: 50_000_000, credit: 0 },
+        { id: 'l2', accountCode: '3101', accountName: 'Modal Disetor Pemegang Saham', debit: 0, credit: 50_000_000 },
+      ],
+    },
+    {
+      id: 'j-2027-po',
+      companyId: demo.company.id,
+      entryDate: '2027-01-01',
+      referenceType: 'PURCHASE',
+      referenceNo: 'PO-20270101',
+      description: 'Pembelian kredit awal 2027',
+      counterpartyName: 'PT Sumber Kopi Gayo',
+      dueDate: '2027-01-06',
+      lines: [
+        { id: 'l3', accountCode: '1301', accountName: 'Persediaan Barang Dagang (FIFO)', debit: 20_000_000, credit: 0 },
+        { id: 'l4', accountCode: '2101', accountName: 'Utang Usaha', debit: 0, credit: 20_000_000 },
+      ],
+    },
+    {
+      id: 'j-2027-sale',
+      companyId: demo.company.id,
+      entryDate: '2027-01-01',
+      referenceType: 'SALE',
+      referenceNo: 'INV-20270101',
+      description: 'Penjualan 2027-01-01',
+      counterpartyName: 'CV Kedai Maju',
+      dueDate: '2027-01-15',
+      lines: [
+        { id: 'l5', accountCode: '1201', accountName: 'Piutang Usaha', debit: 35_000_000, credit: 0 },
+        { id: 'l6', accountCode: '4101', accountName: 'Penjualan Barang Dagang', debit: 0, credit: 35_000_000 },
+        { id: 'l7', accountCode: '5101', accountName: 'Beban Pokok Penjualan (HPP FIFO)', debit: 15_000_000, credit: 0 },
+        { id: 'l8', accountCode: '1301', accountName: 'Persediaan Barang Dagang (FIFO)', debit: 0, credit: 15_000_000 },
+      ],
+    },
+    {
+      id: 'j-2027-exp',
+      companyId: demo.company.id,
+      entryDate: '2027-01-01',
+      referenceType: 'EXPENSE',
+      referenceNo: 'EXP-20270101',
+      description: 'Beban gaji awal tahun 2027',
+      lines: [
+        { id: 'l9', accountCode: '6101', accountName: 'Beban Gaji & Tunjangan', debit: 5_000_000, credit: 0 },
+        { id: 'l10', accountCode: '1102', accountName: 'Bank Operasional', debit: 0, credit: 5_000_000 },
+      ],
+    },
+  ];
+
+  assert.equal(resolveDefaultFiscalYear(tx2027, 2027), 2027);
+
+  const pl2027 = generateIncomeStatement(demo.accounts, tx2027, 'SAK_EP', '2027-01-01', '2027-12-31');
+  assert.equal(pl2027.totalRevenue, 35_000_000);
+  assert.equal(pl2027.totalCogs, 15_000_000);
+  assert.equal(pl2027.grossProfit, 20_000_000);
+  assert.equal(pl2027.totalOperatingExpense, 5_000_000);
+  assert.equal(pl2027.netProfitBeforeTax, 15_000_000);
+
+  const bs2027 = generateBalanceSheet(demo.accounts, tx2027, 'SAK_EP', '2027-01-01', '2027-12-31');
+  assert.equal(bs2027.isBalanced, true);
+
+  const cf2027 = generateCashFlowStatement(demo.accounts, tx2027, 'SAK_EP', '2027-01-01', '2027-12-31');
+  assert.equal(cf2027.isReconciled, true);
+  assert.equal(cf2027.netFinancingCash, 50_000_000);
+
+  const ratios2027 = computeFinancialRatios({
+    accounts: demo.accounts,
+    journals: tx2027,
+    standard: 'SAK_EP',
+    incomeStatement: pl2027,
+    balanceSheet: bs2027,
+  });
+  assert.equal(ratios2027.totalRevenue, 35_000_000);
+  assert.ok(ratios2027.grossProfitMargin !== null && Math.abs(ratios2027.grossProfitMargin - 57.14) < 0.05);
+
+  const vTax2027 = runVTaxFiscalReconciliation({
+    fiscalYear: 2027,
+    taxRegime: 'PPH_BADAN_UMUM',
+    accounts: [
+      { code: '4101', name: 'Penjualan', category: 'REVENUE', commercialAmount: 35_000_000, fiscalRuleCode: 'REV_REGULAR' },
+      { code: '5101', name: 'HPP', category: 'COGS', commercialAmount: 15_000_000, fiscalRuleCode: 'COGS_DEDUCTIBLE' },
+      { code: '6101', name: 'Beban Gaji', category: 'EXPENSE', commercialAmount: 5_000_000, fiscalRuleCode: 'EXP_DEDUCTIBLE' },
+    ],
+  });
+  assert.equal(vTax2027.fiscalYear, 2027);
+  assert.equal(vTax2027.commercialNetProfit, 15_000_000);
+
+  const vEq2027 = computeVEquityDistribution({
+    entityType: 'PT_UMUM',
+    fiscalYear: 2027,
+    netProfitAfterTax: vTax2027.netProfitAfterTaxForDividend,
+    retainedEarningsPct: 20,
+    reinvestDividendInId: true,
+    owners: demo.owners,
+  });
+  assert.equal(vEq2027.fiscalYear, 2027);
+  assert.ok(vEq2027.distributableProfit > 0);
+
+  const mov2027 = computeDailyStockMutationReport(
+    demo.items,
+    demo.batches,
+    [
+      {
+        id: 'mov-2027-1',
+        companyId: demo.company.id,
+        itemId: demo.items[0].id,
+        sku: demo.items[0].sku,
+        itemName: demo.items[0].name,
+        unit: demo.items[0].unit,
+        movementDate: '2027-01-01',
+        direction: 'IN',
+        reason: 'PURCHASE',
+        referenceNo: 'PO-20270101',
+        qty: 50,
+        unitCost: 90_000,
+        totalValue: 4_500_000,
+        balanceAfter: 1_690,
+        notes: 'Stok 2027',
+      },
+    ],
+    { startDate: '2027-01-01', endDate: '2027-12-31' },
+  );
+  assert.equal(mov2027.totalQtyIn, 50);
+  assert.equal(mov2027.totalValueIn, 4_500_000);
+});
+
+test('buildSubLedgerReport tracks partial & full AP (2101) / AR (1201) settlements, due alerts, and reconciles 100% with GL', () => {
+  const po1: JournalEntry = {
+    id: 'j-po-1',
+    companyId: 'co-1',
+    entryDate: '2026-12-20',
+    dueDate: '2026-12-28', // Overdue relative to 2027-01-01
+    referenceType: 'PURCHASE',
+    referenceNo: 'PO-001',
+    counterpartyName: 'PT Kopi Aceh',
+    description: 'Pembelian tempo 1',
+    lines: [
+      { id: '1', accountCode: '1301', accountName: 'Persediaan', debit: 10_000_000, credit: 0 },
+      { id: '2', accountCode: '2101', accountName: 'Utang Usaha', debit: 0, credit: 10_000_000 },
+    ],
+  };
+  const po2: JournalEntry = {
+    id: 'j-po-2',
+    companyId: 'co-1',
+    entryDate: '2027-01-01',
+    dueDate: '2027-01-05', // Due within 7 days (4 days) relative to 2027-01-01
+    referenceType: 'PURCHASE',
+    referenceNo: 'PO-002',
+    counterpartyName: 'CV Packaging Jaya',
+    description: 'Pembelian tempo 2',
+    lines: [
+      { id: '3', accountCode: '1301', accountName: 'Persediaan', debit: 6_000_000, credit: 0 },
+      { id: '4', accountCode: '2101', accountName: 'Utang Usaha', debit: 0, credit: 6_000_000 },
+    ],
+  };
+
+  // Partial payment targeting PO-001 (Rp 4.000.000) + full settlement of PO-002 (Rp 6.000.000)
+  const apPayPartialLines = buildPayablesSettlementJournalLines({ amount: 4_000_000, paymentMethod: 'BANK' });
+  const apPay1: JournalEntry = {
+    id: 'j-ap-1',
+    companyId: 'co-1',
+    entryDate: '2027-01-01',
+    referenceType: 'AP_PAYMENT',
+    referenceNo: 'PAY-001',
+    settlementTargetId: 'j-po-1',
+    counterpartyName: 'PT Kopi Aceh',
+    description: 'Cicilan 1 PO-001',
+    lines: apPayPartialLines.map((l, idx) => ({ id: `ap1-${idx}`, ...l })),
+  };
+  const apPayFullLines = buildPayablesSettlementJournalLines({ amount: 6_000_000, paymentMethod: 'CASH' });
+  const apPay2: JournalEntry = {
+    id: 'j-ap-2',
+    companyId: 'co-1',
+    entryDate: '2027-01-01',
+    referenceType: 'AP_PAYMENT',
+    referenceNo: 'PAY-002',
+    settlementTargetId: 'j-po-2',
+    counterpartyName: 'CV Packaging Jaya',
+    description: 'Pelunasan PO-002',
+    lines: apPayFullLines.map((l, idx) => ({ id: `ap2-${idx}`, ...l })),
+  };
+
+  const sale1: JournalEntry = {
+    id: 'j-sale-1',
+    companyId: 'co-1',
+    entryDate: '2026-12-29',
+    dueDate: '2027-01-04', // Due within 7 days (3 days)
+    referenceType: 'SALE',
+    referenceNo: 'INV-001',
+    counterpartyName: 'Hotel Nusantara',
+    description: 'Penjualan tempo',
+    lines: [
+      { id: '5', accountCode: '1201', accountName: 'Piutang Usaha', debit: 15_000_000, credit: 0 },
+      { id: '6', accountCode: '4101', accountName: 'Penjualan', debit: 0, credit: 15_000_000 },
+      { id: '7', accountCode: '5101', accountName: 'HPP', debit: 9_000_000, credit: 0 },
+      { id: '8', accountCode: '1301', accountName: 'Persediaan', debit: 0, credit: 9_000_000 },
+    ],
+  };
+
+  // Partial AR collection without explicit targetId -> FIFO auto-matches sale1
+  const arPayLines = buildReceivablesSettlementJournalLines({ amount: 5_000_000, paymentMethod: 'BANK' });
+  const arPay1: JournalEntry = {
+    id: 'j-ar-1',
+    companyId: 'co-1',
+    entryDate: '2027-01-01',
+    referenceType: 'AR_PAYMENT',
+    referenceNo: 'RCV-001',
+    counterpartyName: 'Hotel Nusantara',
+    description: 'Termin 1 INV-001',
+    lines: arPayLines.map((l, idx) => ({ id: `ar1-${idx}`, ...l })),
+  };
+
+  const allJournals = [po1, po2, apPay1, apPay2, sale1, arPay1];
+  const payables = buildSubLedgerReport(allJournals, 'PAYABLE', '2027-01-01');
+  const receivables = buildSubLedgerReport(allJournals, 'RECEIVABLE', '2027-01-01');
+
+  // Verify AP report
+  assert.equal(payables.totalOriginal, 16_000_000);
+  assert.equal(payables.totalPaid, 10_000_000);
+  assert.equal(payables.totalRemaining, 6_000_000);
+  assert.equal(payables.glBalance, 6_000_000);
+  assert.equal(payables.isReconciled, true);
+  assert.equal(payables.openCount, 1);
+  assert.equal(payables.overdueCount, 1);
+  const po1Row = payables.items.find((i) => i.journalId === 'j-po-1')!;
+  const po2Row = payables.items.find((i) => i.journalId === 'j-po-2')!;
+  assert.equal(po1Row.status, 'PARTIAL');
+  assert.equal(po1Row.remainingAmount, 6_000_000);
+  assert.equal(po1Row.payments.length, 1);
+  assert.equal(po2Row.status, 'PAID');
+  assert.equal(po2Row.remainingAmount, 0);
+
+  // Verify AR report
+  assert.equal(receivables.totalOriginal, 15_000_000);
+  assert.equal(receivables.totalPaid, 5_000_000);
+  assert.equal(receivables.totalRemaining, 10_000_000);
+  assert.equal(receivables.glBalance, 10_000_000);
+  assert.equal(receivables.isReconciled, true);
+  assert.equal(receivables.dueSoonCount, 1);
+  assert.equal(receivables.items[0].status, 'PARTIAL');
+  assert.equal(receivables.items[0].payments[0].isAutoMatched, true);
+});
+
+test('inventory low-stock notification badge ignores empty products, reorderPoint <= 0, and inactive SKUs', async () => {
+  const { computeStockSummaryAndAlerts, countLowStockAlerts, canDeleteInventoryItem } = await import('./erp-engine.ts');
+
+  // Empty item list produces 0 summaries and 0 alerts
+  const emptySummaries = computeStockSummaryAndAlerts([], []);
+  assert.equal(emptySummaries.length, 0);
+  assert.equal(countLowStockAlerts(emptySummaries), 0);
+
+  const items: InventoryItem[] = [
+    { id: 'i-zero-min', companyId: 'c1', sku: 'SKU-NEW', name: 'Produk Baru Tanpa Batas', unit: 'Pcs', defaultSellingPrice: 25000, reorderPoint: 0 },
+    { id: 'i-inactive', companyId: 'c1', sku: 'SKU-OLD', name: 'Produk Nonaktif', unit: 'Pcs', defaultSellingPrice: 15000, reorderPoint: 20, isActive: false },
+    { id: 'i-active-low', companyId: 'c1', sku: 'SKU-LOW', name: 'Stok Menipis Aktif', unit: 'Box', defaultSellingPrice: 50000, reorderPoint: 5, isActive: true },
+    { id: 'i-active-safe', companyId: 'c1', sku: 'SKU-SAFE', name: 'Stok Aman Aktif', unit: 'Pcs', defaultSellingPrice: 10000, reorderPoint: 5, isActive: true },
+  ];
+  const batches: InventoryBatch[] = [
+    { id: 'b-low', companyId: 'c1', itemId: 'i-active-low', batchCode: 'B-1', receivedDate: '2027-01-01', qtyReceived: 5, qtyRemaining: 5, unitCost: 30000, referenceNo: 'PO-1' },
+    { id: 'b-safe', companyId: 'c1', itemId: 'i-active-safe', batchCode: 'B-2', receivedDate: '2027-01-01', qtyReceived: 6, qtyRemaining: 6, unitCost: 5000, referenceNo: 'PO-2' },
+  ];
+
+  const summaries = computeStockSummaryAndAlerts(items, batches);
+  assert.equal(countLowStockAlerts(summaries), 1);
+
+  const newSummary = summaries.find((s) => s.item.id === 'i-zero-min')!;
+  const inactiveSummary = summaries.find((s) => s.item.id === 'i-inactive')!;
+  const lowSummary = summaries.find((s) => s.item.id === 'i-active-low')!;
+  const safeSummary = summaries.find((s) => s.item.id === 'i-active-safe')!;
+
+  assert.equal(newSummary.status, 'SAFE');
+  assert.equal(newSummary.shortageQty, 0);
+  assert.equal(inactiveSummary.status, 'SAFE');
+  assert.equal(lowSummary.status, 'LOW_STOCK');
+  assert.equal(safeSummary.status, 'SAFE');
+
+  // Unused SKU (no batches, no movements) can be deleted; SKU with batch or movement cannot
+  assert.equal(canDeleteInventoryItem('i-zero-min', batches, []).canDelete, true);
+  assert.equal(canDeleteInventoryItem('i-active-low', batches, []).canDelete, false);
+  assert.equal(
+    canDeleteInventoryItem('i-zero-min', [], [
+      {
+        id: 'm1',
+        companyId: 'c1',
+        itemId: 'i-zero-min',
+        sku: 'SKU-NEW',
+        itemName: 'Produk Baru Tanpa Batas',
+        unit: 'Pcs',
+        movementDate: '2027-01-01',
+        direction: 'IN',
+        reason: 'PURCHASE',
+        referenceNo: 'PO-X',
+        qty: 1,
+        unitCost: 1000,
+        totalValue: 1000,
+        balanceAfter: 1,
+        notes: '',
+        journalEntryId: 'j1',
+      },
+    ]).canDelete,
+    false,
+  );
+});

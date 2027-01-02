@@ -3,6 +3,9 @@ import { Menu, X } from 'lucide-react';
 import { ErpProvider, type NavSection, useErp } from './context/ErpContext';
 import { Sidebar } from './components/Sidebar';
 import { LandingGate } from './components/LandingGate';
+import { AuthModal } from './components/AuthModal';
+import { EmailVerificationGate } from './components/EmailVerificationGate';
+import { DisabledAccessGate } from './components/DisabledAccessGate';
 import { CompanySetupModal } from './components/CompanySetupModal';
 import { ProPaywallModal } from './components/ProPaywallModal';
 import { MidtransFlowDocModal } from './components/MidtransFlowDocModal';
@@ -14,8 +17,12 @@ import { InventoryManagementView } from './components/views/InventoryManagementV
 import { PurchasesView, SalesView } from './components/views/InventoryViews';
 import { ExpensesView } from './components/views/ExpensesView';
 import { FinancialReportsView, JournalLedgerView } from './components/views/LedgerReportsViews';
+import { FixedAssetsView } from './components/views/FixedAssetsView';
+import { BankReconciliationView } from './components/views/BankReconciliationView';
+import { PayablesReceivablesView } from './components/views/PayablesReceivablesView';
 import { VEquityView, VTaxView } from './components/views/TaxAndEquityViews';
 import { CompanySettingsView } from './components/views/CompanySettingsView';
+import { TeamManagementView } from './components/views/TeamManagementView';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import type { AccountingStandard } from './shared/erp-types';
 
@@ -25,10 +32,14 @@ const SECTION_TITLES: Record<NavSection, string> = {
   sales: 'Penjualan Stok (POS / Faktur)',
   purchases: 'Pembelian Stok (FIFO)',
   expenses: 'Catat Biaya & Pendapatan Lainnya',
+  payables_receivables: 'Buku Utang & Piutang',
   journals: 'Jurnal Otomatis & Buku Besar',
+  fixed_assets: 'Aset Tetap & Penyusutan',
+  bank_reconciliation: 'Rekonsiliasi Mutasi Bank (CSV)',
   reports: 'Laporan Keuangan (SAK)',
   tax: 'V-Tax Auto-Fiscal (Coretax)',
   equity: 'V-Equity Bagi Hasil Dividen',
+  team: 'Manajemen Tim',
   settings: 'Profil & Entitas UMKM',
 };
 
@@ -38,6 +49,8 @@ const WorkspaceShell: React.FC = () => {
     loading,
     error,
     activeNav,
+    isCompanyOwner,
+    disabledMembership,
     companies,
     activeCompany,
     switchCompany,
@@ -45,6 +58,7 @@ const WorkspaceShell: React.FC = () => {
     setStandardOverride,
     fiscalYear,
     setFiscalYear,
+    availableFiscalYears,
     returnToLanding,
     toasts,
     dismissToast,
@@ -52,6 +66,15 @@ const WorkspaceShell: React.FC = () => {
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [setupModalOpen, setSetupModalOpen] = useState(false);
+
+  if (mode === 'auth-unverified') {
+    return (
+      <>
+        <EmailVerificationGate />
+        <ToastStack toasts={toasts} onDismiss={dismissToast} />
+      </>
+    );
+  }
 
   if (mode === 'landing') {
     return (
@@ -62,8 +85,18 @@ const WorkspaceShell: React.FC = () => {
     );
   }
 
-  // Signed-in user with zero companies yet -> force onboarding modal
-  const needsOnboarding = mode === 'auth' && !loading && companies.length === 0;
+  if (mode === 'auth' && disabledMembership) {
+    return (
+      <>
+        <DisabledAccessGate />
+        <ToastStack toasts={toasts} onDismiss={dismissToast} />
+      </>
+    );
+  }
+
+  // Signed-in owner with zero companies yet -> force onboarding modal
+  const needsOnboarding =
+    mode === 'auth' && !loading && isCompanyOwner && !disabledMembership && companies.length === 0;
 
   return (
     <div className="min-h-screen flex bg-slate-50 text-slate-900">
@@ -87,39 +120,48 @@ const WorkspaceShell: React.FC = () => {
 
           <div className="flex items-center gap-2 shrink-0">
             {companies.length > 0 && activeCompany && (
-              <select
-                aria-label="Pilih entitas aktif"
-                value={activeCompany.id}
-                onChange={(e) => switchCompany(e.target.value)}
-                className="hidden sm:block max-w-[200px] truncate px-2.5 py-1.5 text-xs font-medium bg-slate-100 text-slate-800 border border-slate-200 rounded-md"
-              >
-                {companies.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
+              isCompanyOwner ? (
+                <select
+                  aria-label="Pilih entitas aktif"
+                  value={activeCompany.id}
+                  onChange={(e) => switchCompany(e.target.value)}
+                  className="hidden sm:block max-w-[200px] truncate px-2.5 py-1.5 text-xs font-medium bg-slate-100 text-slate-800 border border-slate-200 rounded-md"
+                >
+                  {companies.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <span className="hidden sm:inline-block max-w-[200px] truncate px-2.5 py-1.5 text-xs font-medium bg-slate-100 text-slate-800 border border-slate-200 rounded-md">
+                  {activeCompany.name}
+                </span>
+              )
             )}
 
             <select
               aria-label="Pilih standar akuntansi"
+              disabled={!isCompanyOwner}
               value={standardOverride ?? activeCompany?.accountingStandard ?? 'SAK_EP'}
               onChange={(e) => setStandardOverride(e.target.value as AccountingStandard)}
-              className="px-3 py-1.5 text-xs font-semibold bg-sky-600 text-white rounded-md border border-sky-600 whitespace-nowrap"
+              className="px-3 py-1.5 text-xs font-semibold bg-sky-600 text-white rounded-md border border-sky-600 whitespace-nowrap disabled:opacity-90"
             >
               <option value="SAK_EP">SAK EP</option>
               <option value="SAK_EMKM">SAK EMKM</option>
             </select>
 
             <select
-              aria-label="Pilih tahun pajak"
+              aria-label="Pilih tahun buku"
               value={fiscalYear}
               onChange={(e) => setFiscalYear(Number(e.target.value))}
-              className="hidden sm:block px-3 py-1.5 text-xs font-mono font-medium bg-white text-slate-800 border border-slate-300 rounded-md"
+              className="px-2 sm:px-3 py-1.5 text-xs font-mono font-medium bg-white text-slate-800 border border-slate-300 rounded-md"
             >
-              <option value={2025}>2025</option>
-              <option value={2026}>2026</option>
-              <option value={2027}>2027</option>
+              {availableFiscalYears.map((yr) => (
+                <option key={yr} value={yr}>
+                  {yr}
+                </option>
+              ))}
             </select>
           </div>
         </header>
@@ -144,10 +186,14 @@ const WorkspaceShell: React.FC = () => {
               {activeNav === 'sales' && <SalesView />}
               {activeNav === 'purchases' && <PurchasesView />}
               {activeNav === 'expenses' && <ExpensesView />}
+              {activeNav === 'payables_receivables' && <PayablesReceivablesView />}
               {activeNav === 'journals' && <JournalLedgerView />}
+              {activeNav === 'fixed_assets' && <FixedAssetsView />}
+              {activeNav === 'bank_reconciliation' && <BankReconciliationView />}
               {activeNav === 'reports' && <FinancialReportsView />}
               {activeNav === 'tax' && <VTaxView />}
               {activeNav === 'equity' && <VEquityView />}
+              {activeNav === 'team' && <TeamManagementView />}
               {activeNav === 'settings' && (
                 <CompanySettingsView onOpenNewCompany={() => setSetupModalOpen(true)} />
               )}
@@ -163,6 +209,7 @@ const WorkspaceShell: React.FC = () => {
         onBackToLanding={needsOnboarding ? returnToLanding : undefined}
       />
 
+      <AuthModal />
       <ProPaywallModal />
       <MidtransFlowDocModal />
 

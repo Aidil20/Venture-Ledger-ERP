@@ -73,7 +73,7 @@ export const FinancialRatioCards: React.FC<FinancialRatioCardsProps> = ({
                 </div>
                 <div className="text-[11px] text-slate-500">
                   {isEp
-                    ? 'Aset Lancar (1101–1502) / Liabilitas Jp. Pendek (21xx–22xx)'
+                    ? 'Aset Lancar (1101–1402) / Liabilitas Jp. Pendek (21xx–22xx)'
                     : 'Pos 1100 Aset Lancar / Pos 2100–2200 Liabilitas Jp. Pendek'}
                 </div>
               </div>

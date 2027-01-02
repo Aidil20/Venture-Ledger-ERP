@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FileDown, Plus, RotateCcw, Search, Trash2, X } from 'lucide-react';
+import { CheckCircle2, FileDown, FileText, Plus, Printer, Receipt, RotateCcw, Search, Trash2, X } from 'lucide-react';
 import { useErp } from '../../context/ErpContext';
+import { hasPermission } from '../../shared/rbac';
+import { computeReceiptPaymentSummary } from '../../shared/billing-docs';
 import type { FirestoreCursor } from '../../lib/firestore-service';
 import { downloadSalesInvoicePdf } from '../../lib/pdf-export';
 import {
@@ -12,30 +14,47 @@ import {
   paginateItems,
   round2,
 } from '../../shared/erp-engine';
-import type { JournalEntry, PaymentMethod } from '../../shared/erp-types';
+import type { InventoryBatch, JournalEntry, PaymentMethod } from '../../shared/erp-types';
+import { InvoicePrintView } from '../InvoicePrintView';
 import { PaginationBar } from '../PaginationBar';
+import { PeriodLockBanner } from '../PeriodLockBanner';
+import { PurchaseReturnModal } from '../PurchaseReturnModal';
+import { ReceiptPrintView } from '../ReceiptPrintView';
+import { SalesReturnModal } from '../SalesReturnModal';
 
 export const SalesView: React.FC = () => {
   const {
     mode,
+    userRole,
     activeCompany,
     items,
     batches,
     stockMovements,
     ensureStockMovementsLoaded,
     journals,
+    receivablesReport,
     hasMoreJournals,
     queryJournalsPage,
     submitSale,
+    submitSalesReturn,
+    findLockedPeriod,
     guardProAction,
     notify,
   } = useErp();
+
+  const canCreateSale = hasPermission(userRole, 'sales', 'create');
+  const canReturnSale = hasPermission(userRole, 'sales', 'return');
+
   const [invoiceNo, setInvoiceNo] = useState(
     () => `INV-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${Date.now().toString().slice(-3)}`,
   );
   const [entryDate, setEntryDate] = useState(new Date().toISOString().slice(0, 10));
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('BANK');
   const [description, setDescription] = useState('');
+  const [counterpartyName, setCounterpartyName] = useState('');
+  const [counterpartyPhone, setCounterpartyPhone] = useState('');
+  const [dueDate, setDueDate] = useState('');
+  const [cashReceivedInput, setCashReceivedInput] = useState('');
   const [lines, setLines] = useState<Array<{ sku: string; qty: number; unitPrice: number }>>(() => [
     {
       sku: items[0]?.sku ?? '',
@@ -44,6 +63,10 @@ export const SalesView: React.FC = () => {
     },
   ]);
   const [submitting, setSubmitting] = useState(false);
+  const [lastSubmittedInvoice, setLastSubmittedInvoice] = useState<JournalEntry | null>(null);
+  const [invoiceModalJournal, setInvoiceModalJournal] = useState<JournalEntry | null>(null);
+  const [receiptModalJournal, setReceiptModalJournal] = useState<JournalEntry | null>(null);
+  const [returnModalJournal, setReturnModalJournal] = useState<JournalEntry | null>(null);
 
   // Sales Invoice Audit search, filter & pagination state
   const [auditSearch, setAuditSearch] = useState('');
@@ -190,8 +213,19 @@ export const SalesView: React.FC = () => {
     }
   }, [lines, items, batches, paymentMethod]);
 
+  const cashSummaryPreview = useMemo(() => {
+    if (preview.error || paymentMethod !== 'CASH') return null;
+    const cashVal = cashReceivedInput.trim() ? Math.max(0, Number(cashReceivedInput) || 0) : undefined;
+    return computeReceiptPaymentSummary({
+      totalAmount: preview.totalRevenue ?? 0,
+      paymentMethod: 'CASH',
+      cashReceived: cashVal,
+    });
+  }, [preview, paymentMethod, cashReceivedInput]);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canCreateSale) return;
     if (preview.error) {
       notify('error', preview.error);
       return;
@@ -211,8 +245,30 @@ export const SalesView: React.FC = () => {
         };
       });
       const totalAmount = preview.totalRevenue ?? currentLines.reduce((s, l) => s + l.qty * l.unitPrice, 0);
+      const parsedCashReceived =
+        paymentMethod === 'CASH' && cashReceivedInput.trim()
+          ? Math.max(0, Number(cashReceivedInput) || 0)
+          : undefined;
 
-      await submitSale({ invoiceNo: currentInvoiceNo, entryDate, paymentMethod, description, items: lines });
+      const resolvedCustomer = counterpartyName.trim() || description.trim() || undefined;
+      const createdJournal = await submitSale({
+        invoiceNo: currentInvoiceNo,
+        entryDate,
+        paymentMethod,
+        description,
+        counterpartyName: resolvedCustomer,
+        counterpartyPhone:
+          paymentMethod === 'CREDIT' && counterpartyPhone.trim()
+            ? counterpartyPhone.trim()
+            : undefined,
+        dueDate: paymentMethod === 'CREDIT' ? dueDate.trim() || undefined : undefined,
+        cashReceived: parsedCashReceived,
+        items: lines,
+      });
+
+      if (createdJournal) {
+        setLastSubmittedInvoice(createdJournal);
+      }
 
       if (activeCompany) {
         try {
@@ -220,7 +276,7 @@ export const SalesView: React.FC = () => {
             invoiceNo: currentInvoiceNo,
             entryDate,
             paymentMethod,
-            customerNote: description,
+            customerNote: resolvedCustomer || description,
             lines: currentLines,
             totalAmount,
           });
@@ -234,6 +290,10 @@ export const SalesView: React.FC = () => {
         `INV-${entryDate.replace(/-/g, '')}-${Math.floor(100 + Math.random() * 899)}`,
       );
       setDescription('');
+      setCounterpartyName('');
+      setCounterpartyPhone('');
+      setDueDate('');
+      setCashReceivedInput('');
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Penjualan gagal disimpan.');
     } finally {
@@ -344,7 +404,56 @@ export const SalesView: React.FC = () => {
           </p>
         </div>
 
+        {lastSubmittedInvoice && (
+          <div className="mx-6 mt-5 p-4 bg-emerald-50 border border-emerald-200 rounded-lg flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div className="flex items-start gap-2.5 text-xs text-emerald-950">
+              <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-semibold">
+                  Faktur <span className="font-mono">{lastSubmittedInvoice.referenceNo}</span> berhasil dicatat!
+                </div>
+                <div className="text-emerald-800 mt-0.5">
+                  Cetak struk kasir (58mm/80mm) atau faktur A4 resmi langsung dari sini.
+                </div>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setReceiptModalJournal(lastSubmittedInvoice)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-md whitespace-nowrap"
+              >
+                <Receipt className="w-3.5 h-3.5" />
+                Cetak Struk Thermal
+              </button>
+              <button
+                type="button"
+                onClick={() => setInvoiceModalJournal(lastSubmittedInvoice)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-sky-600 hover:bg-sky-700 rounded-md whitespace-nowrap"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                Cetak Invoice A4
+              </button>
+              <button
+                type="button"
+                aria-label="Tutup banner cetak"
+                onClick={() => setLastSubmittedInvoice(null)}
+                className="p-1.5 text-emerald-800 hover:text-emerald-950"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {!canCreateSale ? (
+          <div className="p-6 text-xs text-amber-900 bg-amber-50/70">
+            Peran <strong>Akuntan</strong> memiliki akses baca &amp; cetak dokumen POS. Pembuatan
+            faktur penjualan baru hanya tersedia untuk Owner atau Kasir.
+          </div>
+        ) : (
         <form onSubmit={handleSubmit} className="p-6 space-y-5">
+          <PeriodLockBanner lockedPeriod={findLockedPeriod(entryDate)} />
           <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
             <div>
               <label htmlFor="sale-inv" className="block text-xs font-medium text-slate-700 mb-1">
@@ -384,23 +493,91 @@ export const SalesView: React.FC = () => {
               >
                 <option value="BANK">Transfer Bank (1102)</option>
                 <option value="CASH">Kas Tunai (1101)</option>
-                <option value="CREDIT">Kredit / Piutang (1201)</option>
+                <option value="CREDIT">Tempo / Piutang Pelanggan (1201)</option>
               </select>
             </div>
             <div>
               <label htmlFor="sale-desc" className="block text-xs font-medium text-slate-700 mb-1">
-                Catatan / Pelanggan
+                Catatan / Keterangan
               </label>
               <input
                 id="sale-desc"
                 type="text"
-                placeholder="Nama pelanggan..."
+                placeholder="Catatan penjualan..."
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
                 className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
               />
             </div>
           </div>
+
+          {paymentMethod === 'CASH' && (
+            <div className="p-4 bg-emerald-50/60 border border-emerald-200 rounded-md grid grid-cols-1 sm:grid-cols-2 gap-4 items-center">
+              <div>
+                <label htmlFor="sale-cash-received" className="block text-xs font-medium text-slate-800 mb-1">
+                  Uang Tunai Diterima (Rp, Opsional untuk Struk)
+                </label>
+                <input
+                  id="sale-cash-received"
+                  type="number"
+                  min={0}
+                  placeholder={String(preview.totalRevenue ?? 0)}
+                  value={cashReceivedInput}
+                  onChange={(e) => setCashReceivedInput(e.target.value)}
+                  className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-md bg-white"
+                />
+              </div>
+              <div className="text-xs font-mono tabular-nums space-y-0.5">
+                <div className="text-slate-600">Kembalian Otomatis:</div>
+                <div className="text-base font-bold text-emerald-800">
+                  {cashSummaryPreview ? formatIDR(cashSummaryPreview.changeAmount) : 'Rp 0'}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {paymentMethod === 'CREDIT' && (
+            <div className="p-4 bg-sky-50/70 border border-sky-200 rounded-md grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div>
+                <label htmlFor="sale-customer" className="block text-xs font-medium text-slate-800 mb-1">
+                  Nama Pelanggan (Buku Piutang 1201)
+                </label>
+                <input
+                  id="sale-customer"
+                  type="text"
+                  placeholder="Contoh: PT Mitra Horeca Nusantara"
+                  value={counterpartyName}
+                  onChange={(e) => setCounterpartyName(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md bg-white"
+                />
+              </div>
+              <div>
+                <label htmlFor="sale-wa" className="block text-xs font-medium text-slate-800 mb-1">
+                  No. WA Pelanggan (Opsional)
+                </label>
+                <input
+                  id="sale-wa"
+                  type="tel"
+                  placeholder="Mis. 081234567890"
+                  value={counterpartyPhone}
+                  onChange={(e) => setCounterpartyPhone(e.target.value)}
+                  className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-md bg-white"
+                />
+              </div>
+              <div>
+                <label htmlFor="sale-due" className="block text-xs font-medium text-slate-800 mb-1">
+                  Tanggal Jatuh Tempo Piutang (Opsional)
+                </label>
+                <input
+                  id="sale-due"
+                  type="date"
+                  value={dueDate}
+                  onChange={(e) => setDueDate(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md bg-white"
+                />
+              </div>
+            </div>
+          )}
 
           <div className="space-y-2.5">
             <div className="flex items-center justify-between">
@@ -430,7 +607,7 @@ export const SalesView: React.FC = () => {
                 ? batches.filter((b) => b.itemId === found.id).reduce((s, b) => s + b.qtyRemaining, 0)
                 : 0;
               return (
-                <div key={idx} className="grid grid-cols-12 gap-2.5 items-center">
+                <div key={idx} className="grid grid-cols-12 gap-2.5 items-start">
                   <select
                     aria-label={`SKU baris ${idx + 1}`}
                     value={line.sku}
@@ -532,12 +709,13 @@ export const SalesView: React.FC = () => {
 
           <button
             type="submit"
-            disabled={submitting || Boolean(preview.error)}
+            disabled={submitting || Boolean(findLockedPeriod(entryDate)) || Boolean(preview.error)}
             className="px-5 py-2.5 text-xs font-semibold text-white bg-sky-600 hover:bg-sky-700 disabled:opacity-50 rounded-md"
           >
             {submitting ? 'Memproses...' : 'Terbitkan Faktur & Posting 4 Baris Jurnal'}
           </button>
         </form>
+        )}
       </section>
 
       <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
@@ -616,7 +794,7 @@ export const SalesView: React.FC = () => {
               <option value="ALL">Semua Metode</option>
               <option value="BANK">Transfer Bank (1102)</option>
               <option value="CASH">Kas Tunai (1101)</option>
-              <option value="CREDIT">Kredit / Piutang (1201)</option>
+              <option value="CREDIT">Tempo / Piutang Pelanggan (1201)</option>
             </select>
           </div>
 
@@ -741,7 +919,19 @@ export const SalesView: React.FC = () => {
                         {pay === 'CREDIT' ? 'Piutang' : pay === 'CASH' ? 'Kas Tunai' : 'Transfer Bank'}
                       </span>
                     </td>
-                    <td className="py-2.5 px-4 text-slate-700">{j.description}</td>
+                    <td className="py-2.5 px-4 text-slate-700">
+                      {j.counterpartyName && (
+                        <div className="font-medium text-slate-900">
+                          {j.counterpartyName}
+                          {j.dueDate && (
+                            <span className="ml-2 text-[11px] font-mono text-amber-700">
+                              (JT: {j.dueDate})
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      <div>{j.description}</div>
+                    </td>
                     <td className="py-2.5 px-4 font-mono tabular-nums text-right font-medium text-slate-900 whitespace-nowrap">
                       {formatIDR(rev)}
                     </td>
@@ -752,15 +942,49 @@ export const SalesView: React.FC = () => {
                       {formatIDR(grossProfit)}
                     </td>
                     <td className="py-2.5 px-4 text-right whitespace-nowrap">
-                      <button
-                        type="button"
-                        onClick={() => void handleRedownloadInvoice(j)}
-                        aria-label={`Unduh PDF ${j.referenceNo}`}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-md"
-                      >
-                        <FileDown className="w-3 h-3" />
-                        PDF
-                      </button>
+                      <div className="inline-flex items-center gap-1.5 justify-end">
+                        <button
+                          type="button"
+                          onClick={() => setReceiptModalJournal(j)}
+                          aria-label={`Struk ${j.referenceNo}`}
+                          className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-md"
+                        >
+                          <Receipt className="w-3 h-3" />
+                          Struk
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setInvoiceModalJournal(j)}
+                          aria-label={`Cetak A4 ${j.referenceNo}`}
+                          className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-sky-800 bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded-md"
+                        >
+                          <FileText className="w-3 h-3" />
+                          A4
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleRedownloadInvoice(j)}
+                          aria-label={`Unduh PDF ${j.referenceNo}`}
+                          className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-md"
+                        >
+                          <FileDown className="w-3 h-3" />
+                          PDF
+                        </button>
+                        {canReturnSale && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (!guardProAction('Catat Retur Penjualan')) return;
+                              setReturnModalJournal(j);
+                            }}
+                            aria-label={`Catat Retur ${j.referenceNo}`}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-md"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            Catat Retur
+                          </button>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -788,12 +1012,65 @@ export const SalesView: React.FC = () => {
           onLoadNextFromServer={() => void loadNextSalesServerPage(true)}
         />
       </section>
+
+      <InvoicePrintView
+        open={Boolean(invoiceModalJournal)}
+        journal={invoiceModalJournal}
+        company={activeCompany}
+        items={items}
+        stockMovements={stockMovements}
+        receivableItem={
+          invoiceModalJournal
+            ? receivablesReport.items.find((r) => r.journalId === invoiceModalJournal.id) ?? null
+            : null
+        }
+        onClose={() => setInvoiceModalJournal(null)}
+        onEnsureStockMovements={ensureStockMovementsLoaded}
+        onNotify={notify}
+      />
+
+      <ReceiptPrintView
+        open={Boolean(receiptModalJournal)}
+        journal={receiptModalJournal}
+        company={activeCompany}
+        items={items}
+        stockMovements={stockMovements}
+        onClose={() => setReceiptModalJournal(null)}
+        onEnsureStockMovements={ensureStockMovementsLoaded}
+      />
+
+      <SalesReturnModal
+        open={Boolean(returnModalJournal)}
+        saleJournal={returnModalJournal}
+        items={items}
+        batches={batches}
+        stockMovements={stockMovements}
+        onClose={() => setReturnModalJournal(null)}
+        onEnsureStockMovements={ensureStockMovementsLoaded}
+        onSubmit={submitSalesReturn}
+        onNotify={notify}
+        onFindLockedPeriod={findLockedPeriod}
+      />
     </div>
   );
 };
 
 export const PurchasesView: React.FC = () => {
-  const { items, batches, submitPurchase, addInventoryItem, guardProAction, notify } = useErp();
+  const {
+    userRole,
+    items,
+    batches,
+    journals,
+    submitPurchase,
+    submitPurchaseReturn,
+    addInventoryItem,
+    findLockedPeriod,
+    guardProAction,
+    notify,
+  } = useErp();
+
+  const canReturnPurchase = hasPermission(userRole, 'purchases', 'return');
+  const [returnBatch, setReturnBatch] = useState<InventoryBatch | null>(null);
 
   const [itemId, setItemId] = useState(items[0]?.id ?? '');
   const [entryDate, setEntryDate] = useState(new Date().toISOString().slice(0, 10));
@@ -803,6 +1080,8 @@ export const PurchasesView: React.FC = () => {
   const [qty, setQty] = useState(100);
   const [unitCost, setUnitCost] = useState(85000);
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('CREDIT');
+  const [counterpartyName, setCounterpartyName] = useState('');
+  const [dueDate, setDueDate] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
   // Add SKU form
@@ -810,6 +1089,7 @@ export const PurchasesView: React.FC = () => {
   const [newName, setNewName] = useState('');
   const [newUnit, setNewUnit] = useState('Kg');
   const [newPrice, setNewPrice] = useState(100000);
+  const [newMinStock, setNewMinStock] = useState(0);
 
   const selectedItemId = itemId || items[0]?.id || '';
 
@@ -829,10 +1109,14 @@ export const PurchasesView: React.FC = () => {
         qty,
         unitCost,
         paymentMethod,
+        counterpartyName: counterpartyName.trim() || undefined,
+        dueDate: paymentMethod === 'CREDIT' ? dueDate.trim() || undefined : undefined,
       });
       setReferenceNo(
         `PO-${entryDate.replace(/-/g, '')}-${Math.floor(100 + Math.random() * 899)}`,
       );
+      setCounterpartyName('');
+      setDueDate('');
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Gagal menyimpan pembelian.');
     } finally {
@@ -849,10 +1133,11 @@ export const PurchasesView: React.FC = () => {
         name: newName,
         unit: newUnit,
         defaultSellingPrice: newPrice,
-        reorderPoint: 10,
+        reorderPoint: newMinStock,
       });
       setNewSku('');
       setNewName('');
+      setNewMinStock(0);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Gagal menambah SKU.');
     }
@@ -873,6 +1158,7 @@ export const PurchasesView: React.FC = () => {
             </p>
           </div>
           <form onSubmit={handlePurchase} className="p-6 space-y-4">
+            <PeriodLockBanner lockedPeriod={findLockedPeriod(entryDate)} />
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="sm:col-span-2">
                 <label htmlFor="po-item" className="block text-xs font-medium text-slate-700 mb-1">
@@ -962,6 +1248,31 @@ export const PurchasesView: React.FC = () => {
                   <option value="CASH">Kas Tunai (1101)</option>
                 </select>
               </div>
+              <div>
+                <label htmlFor="po-supplier" className="block text-xs font-medium text-slate-700 mb-1">
+                  Nama Supplier (Opsional)
+                </label>
+                <input
+                  id="po-supplier"
+                  type="text"
+                  placeholder="Contoh: PT Roastery Gayo Sejahtera"
+                  value={counterpartyName}
+                  onChange={(e) => setCounterpartyName(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
+                />
+              </div>
+              <div>
+                <label htmlFor="po-due" className="block text-xs font-medium text-slate-700 mb-1">
+                  Tanggal Jatuh Tempo {paymentMethod === 'CREDIT' ? '(Utang 2101)' : '(Opsional)'}
+                </label>
+                <input
+                  id="po-due"
+                  type="date"
+                  value={dueDate}
+                  onChange={(e) => setDueDate(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
+                />
+              </div>
             </div>
             <div className="flex items-center justify-between pt-2">
               <div className="text-xs font-mono tabular-nums text-slate-700">
@@ -969,7 +1280,7 @@ export const PurchasesView: React.FC = () => {
               </div>
               <button
                 type="submit"
-                disabled={submitting || !selectedItemId}
+                disabled={submitting || Boolean(findLockedPeriod(entryDate)) || !selectedItemId}
                 className="px-5 py-2 text-xs font-semibold text-white bg-sky-600 hover:bg-sky-700 disabled:opacity-50 rounded-md"
               >
                 {submitting ? 'Menyimpan...' : 'Simpan Layer FIFO & Jurnal'}
@@ -1011,7 +1322,7 @@ export const PurchasesView: React.FC = () => {
                 className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
               />
             </div>
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-3 gap-3">
               <div>
                 <label htmlFor="sku-unit" className="block text-xs font-medium text-slate-700 mb-1">
                   Satuan
@@ -1039,7 +1350,25 @@ export const PurchasesView: React.FC = () => {
                   className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-md"
                 />
               </div>
+              <div>
+                <label htmlFor="sku-min" className="block text-xs font-medium text-slate-700 mb-1">
+                  Batas Min.
+                </label>
+                <input
+                  id="sku-min"
+                  type="number"
+                  min={0}
+                  placeholder="0"
+                  title="Opsional. Isi 0 jika tidak ingin peringatan stok minimum."
+                  value={newMinStock}
+                  onChange={(e) => setNewMinStock(Math.max(0, Number(e.target.value) || 0))}
+                  className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-md"
+                />
+              </div>
             </div>
+            <p className="text-[11px] text-slate-500">
+              Batas minimum default <strong>0</strong> (opsional, tidak memicu notifikasi sebelum diisi).
+            </p>
             <button
               type="submit"
               className="w-full px-4 py-2 text-xs font-semibold text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-md"
@@ -1076,6 +1405,9 @@ export const PurchasesView: React.FC = () => {
                   <th className="py-2.5 px-4 font-medium text-right">Sisa</th>
                   <th className="py-2.5 px-4 font-medium text-right">Harga Pokok</th>
                   <th className="py-2.5 px-4 font-medium text-right">Nilai Sisa</th>
+                  {canReturnPurchase && (
+                    <th className="py-2.5 px-4 font-medium text-right whitespace-nowrap">Aksi</th>
+                  )}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -1100,6 +1432,26 @@ export const PurchasesView: React.FC = () => {
                       <td className="py-2.5 px-4 font-mono tabular-nums text-right font-medium text-slate-900">
                         {formatIDR(b.qtyRemaining * b.unitCost)}
                       </td>
+                      {canReturnPurchase && (
+                        <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                          {b.qtyRemaining > 0 ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (!guardProAction('Catat Retur Pembelian')) return;
+                                setReturnBatch(b);
+                              }}
+                              aria-label={`Catat Retur ${b.batchCode}`}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-md"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              Catat Retur
+                            </button>
+                          ) : (
+                            <span className="text-[11px] text-slate-400">Habis</span>
+                          )}
+                        </td>
+                      )}
                     </tr>
                   );
                 })}
@@ -1108,6 +1460,25 @@ export const PurchasesView: React.FC = () => {
           </div>
         )}
       </section>
+
+      <PurchaseReturnModal
+        open={Boolean(returnBatch)}
+        batch={returnBatch}
+        item={returnBatch ? itemById.get(returnBatch.itemId) ?? null : null}
+        sourcePurchaseJournal={
+          returnBatch
+            ? journals.find(
+                (j) =>
+                  j.referenceType === 'PURCHASE' &&
+                  j.referenceNo.toUpperCase() === returnBatch.referenceNo.toUpperCase(),
+              ) ?? null
+            : null
+        }
+        onClose={() => setReturnBatch(null)}
+        onSubmit={submitPurchaseReturn}
+        onNotify={notify}
+        onFindLockedPeriod={findLockedPeriod}
+      />
     </div>
   );
 };

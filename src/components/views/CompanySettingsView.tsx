@@ -3,6 +3,7 @@ import { CreditCard, ExternalLink, FileText, Mail, Plus, ShieldCheck, Trash2 } f
 import { useErp } from '../../context/ErpContext';
 import { COMPANY_LEGAL_IDENTITY, LEGAL_ROUTE_LINKS } from '../../data/legal-documents';
 import { navigateToPath } from '../../lib/legal-navigation';
+import { TenantBackupPanel } from '../TenantBackupPanel';
 import { PRO_MONTHLY_PRICE_IDR, formatSubscriptionExpiryID } from '../../shared/subscription';
 import {
   UNMAPPED_CAPITAL_OWNER_LABEL,
@@ -27,6 +28,7 @@ interface CompanySettingsViewProps {
 export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpenNewCompany }) => {
   const {
     mode,
+    isCompanyOwner,
     companies,
     activeCompany,
     switchCompany,
@@ -56,6 +58,12 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
   const [npwp, setNpwp] = useState(activeCompany?.npwp ?? '');
   const [nitku, setNitku] = useState(activeCompany?.nitku ?? '');
   const [address, setAddress] = useState(activeCompany?.address ?? '');
+  const [phone, setPhone] = useState(activeCompany?.phone ?? '');
+  const [email, setEmail] = useState(activeCompany?.email ?? '');
+  const [bankName, setBankName] = useState(activeCompany?.bankName ?? '');
+  const [bankAccountNo, setBankAccountNo] = useState(activeCompany?.bankAccountNo ?? '');
+  const [bankAccountHolder, setBankAccountHolder] = useState(activeCompany?.bankAccountHolder ?? '');
+  const [invoiceFooter, setInvoiceFooter] = useState(activeCompany?.invoiceFooter ?? '');
   const [ownerDrafts, setOwnerDrafts] = useState<OwnerDraftInput[]>(
     owners.map((o) => ({
       id: o.id,
@@ -159,6 +167,12 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
       setNpwp(activeCompany.npwp);
       setNitku(activeCompany.nitku ?? '');
       setAddress(activeCompany.address);
+      setPhone(activeCompany.phone ?? '');
+      setEmail(activeCompany.email ?? '');
+      setBankName(activeCompany.bankName ?? '');
+      setBankAccountNo(activeCompany.bankAccountNo ?? '');
+      setBankAccountHolder(activeCompany.bankAccountHolder ?? '');
+      setInvoiceFooter(activeCompany.invoiceFooter ?? '');
     }
   }, [activeCompany]);
 
@@ -190,9 +204,24 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
 
   const handleSaveCompany = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isCompanyOwner) return;
     if (!guardProAction('Ubah Profil Badan Usaha')) return;
     try {
-      await updateCompany({ name, entityType, accountingStandard, taxRegime, npwp, nitku, address });
+      await updateCompany({
+        name,
+        entityType,
+        accountingStandard,
+        taxRegime,
+        npwp,
+        nitku,
+        address,
+        phone: phone.trim(),
+        email: email.trim(),
+        bankName: bankName.trim(),
+        bankAccountNo: bankAccountNo.trim(),
+        bankAccountHolder: bankAccountHolder.trim(),
+        invoiceFooter: invoiceFooter.trim(),
+      });
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Gagal memperbarui profil.');
     }
@@ -228,7 +257,12 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
 
   return (
     <div className="space-y-6">
-      {mode === 'auth' && activeCompany && (
+      {!isCompanyOwner && (
+        <div className="px-4 py-3 text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded-lg">
+          Profil entitas, manajemen komposisi pemilik, dan penagihan Paket Pro hanya dapat diubah oleh Owner perusahaan.
+        </div>
+      )}
+      {mode === 'auth' && isCompanyOwner && activeCompany && (
         <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
           <div className="px-6 py-4 bg-slate-900 text-white flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
@@ -301,14 +335,16 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
               Kelola beberapa badan usaha sekaligus dalam satu akun (terpisah penuh per perusahaan).
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onOpenNewCompany}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-sky-600 hover:bg-sky-700 rounded-md whitespace-nowrap"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            Daftarkan Entitas Baru
-          </button>
+          {isCompanyOwner && (
+            <button
+              type="button"
+              onClick={onOpenNewCompany}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-sky-600 hover:bg-sky-700 rounded-md whitespace-nowrap"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Daftarkan Entitas Baru
+            </button>
+          )}
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
@@ -447,13 +483,104 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
                 className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
               />
             </div>
+
+            <div className="sm:col-span-2 pt-3 border-t border-slate-200">
+              <h4 className="text-xs font-semibold text-slate-900">
+                Informasi Kontak, Pembayaran &amp; Dokumen Cetak (Invoice A4 &amp; Struk)
+              </h4>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                Ditampilkan pada kop dokumen cetak dan template pesan tagihan WhatsApp. Kolom kosong
+                tidak akan tercetak di dokumen.
+              </p>
+            </div>
+
+            <div>
+              <label htmlFor="cfg-phone" className="block text-xs font-medium text-slate-700 mb-1">
+                Telepon / WhatsApp Perusahaan (Opsional)
+              </label>
+              <input
+                id="cfg-phone"
+                type="text"
+                placeholder="Mis. 081234567890"
+                value={phone}
+                onChange={(e) => setPhone(e.target.value)}
+                className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-md"
+              />
+            </div>
+            <div>
+              <label htmlFor="cfg-email" className="block text-xs font-medium text-slate-700 mb-1">
+                Email Perusahaan (Opsional)
+              </label>
+              <input
+                id="cfg-email"
+                type="email"
+                placeholder="finance@perusahaan.co.id"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
+              />
+            </div>
+            <div>
+              <label htmlFor="cfg-bank-name" className="block text-xs font-medium text-slate-700 mb-1">
+                Nama Bank Pembayaran (Opsional)
+              </label>
+              <input
+                id="cfg-bank-name"
+                type="text"
+                placeholder="Mis. Bank BCA / Mandiri"
+                value={bankName}
+                onChange={(e) => setBankName(e.target.value)}
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
+              />
+            </div>
+            <div>
+              <label htmlFor="cfg-bank-no" className="block text-xs font-medium text-slate-700 mb-1">
+                Nomor Rekening Pembayaran (Opsional)
+              </label>
+              <input
+                id="cfg-bank-no"
+                type="text"
+                placeholder="Mis. 1234567890"
+                value={bankAccountNo}
+                onChange={(e) => setBankAccountNo(e.target.value)}
+                className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-md"
+              />
+            </div>
+            <div>
+              <label htmlFor="cfg-bank-holder" className="block text-xs font-medium text-slate-700 mb-1">
+                Atas Nama Rekening (Opsional)
+              </label>
+              <input
+                id="cfg-bank-holder"
+                type="text"
+                placeholder="Sesuai nama entitas / pemilik"
+                value={bankAccountHolder}
+                onChange={(e) => setBankAccountHolder(e.target.value)}
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
+              />
+            </div>
+            <div>
+              <label htmlFor="cfg-inv-footer" className="block text-xs font-medium text-slate-700 mb-1">
+                Catatan Kaki Struk / Invoice (Opsional)
+              </label>
+              <input
+                id="cfg-inv-footer"
+                type="text"
+                placeholder="Mis. Barang yang sudah dibeli tidak dapat ditukar."
+                value={invoiceFooter}
+                onChange={(e) => setInvoiceFooter(e.target.value)}
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
+              />
+            </div>
           </div>
-          <button
-            type="submit"
-            className="px-5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-md"
-          >
-            Simpan Perubahan Profil
-          </button>
+          {isCompanyOwner && (
+            <button
+              type="submit"
+              className="px-5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-md"
+            >
+              Simpan Perubahan Profil
+            </button>
+          )}
         </form>
       </section>
 
@@ -961,6 +1088,8 @@ export const CompanySettingsView: React.FC<CompanySettingsViewProps> = ({ onOpen
           )}
         </div>
       </section>
+
+      <TenantBackupPanel />
 
       <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
         <div className="px-6 py-4 border-b border-slate-200 flex items-center gap-2">

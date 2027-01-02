@@ -80,6 +80,61 @@
           "minLength": 0,
           "maxLength": 300
         },
+        "phone": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 40
+        },
+        "email": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 180
+        },
+        "bankName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 80
+        },
+        "bankAccountNo": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 60
+        },
+        "bankAccountHolder": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "invoiceFooter": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 300
+        },
+        "businessSector": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 160
+        },
+        "calkAdditionalNotes": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1500
+        },
+        "calkSignCity": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 80
+        },
+        "calkSignName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "calkSignRole": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 100
+        },
         "fiscalYearStartMonth": {
           "type": "integer"
         },
@@ -287,6 +342,9 @@
         "reorderPoint": {
           "type": "number"
         },
+        "isActive": {
+          "type": "boolean"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -458,6 +516,32 @@
           "type": "string",
           "maxLength": 128
         },
+        "sourceJournalId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "sourceBatchId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdByEmail": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "createdByName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "createdByRole": {
+          "type": "string",
+          "enum": ["owner", "akuntan", "kasir"]
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -506,7 +590,22 @@
         },
         "referenceType": {
           "type": "string",
-          "enum": ["OPENING", "PURCHASE", "SALE", "EXPENSE", "OTHER_INCOME", "CLOSING", "MANUAL"]
+          "enum": [
+            "OPENING",
+            "PURCHASE",
+            "SALE",
+            "EXPENSE",
+            "OTHER_INCOME",
+            "CLOSING",
+            "MANUAL",
+            "AP_PAYMENT",
+            "AR_PAYMENT",
+            "OPNAME",
+            "SALES_RETURN",
+            "PURCHASE_RETURN",
+            "FIXED_ASSET",
+            "DEPRECIATION"
+          ]
         },
         "referenceNo": {
           "type": "string",
@@ -522,6 +621,10 @@
           "type": "array",
           "description": "Baris debit/kredit jurnal (2 sampai 50 item)."
         },
+        "lineItems": {
+          "type": "array",
+          "description": "Snapshot rincian barang POS untuk cetak invoice A4 & struk kasir (maks. 50 item)."
+        },
         "capitalOwnerId": {
           "type": "string",
           "minLength": 0,
@@ -531,6 +634,51 @@
           "type": "string",
           "minLength": 0,
           "maxLength": 120
+        },
+        "counterpartyName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "counterpartyPhone": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 32
+        },
+        "dueDate": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 10
+        },
+        "settlementTargetId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "cashReceived": {
+          "type": "number"
+        },
+        "changeAmount": {
+          "type": "number"
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdByEmail": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 180
+        },
+        "createdByName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "createdByRole": {
+          "type": "string",
+          "enum": ["owner", "akuntan", "kasir"]
         },
         "createdAt": {
           "type": "string",
@@ -668,6 +816,261 @@
         "allocations",
         "createdAt"
       ]
+    },
+    "CompanyMember": {
+      "title": "CompanyMember",
+      "description": "Anggota tim multi-user RBAC (Owner, Akuntan, Kasir) pada satu entitas UMKM.",
+      "type": "object",
+      "properties": {
+        "tenantOwnerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "uid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 180
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "role": {
+          "type": "string",
+          "enum": ["owner", "akuntan", "kasir"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "invited", "disabled"]
+        },
+        "invitedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "invitedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "joinedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "tenantOwnerUid",
+        "companyId",
+        "email",
+        "displayName",
+        "role",
+        "status",
+        "invitedBy",
+        "invitedAt",
+        "updatedAt"
+      ]
+    },
+    "UserMembershipIndex": {
+      "title": "UserMembershipIndex",
+      "description": "Lookup email terundang agar staf (Akuntan/Kasir) dapat langsung terhubung ke entitas UMKM saat login.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 180
+        },
+        "tenantOwnerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "memberDocId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "uid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "role": {
+          "type": "string",
+          "enum": ["akuntan", "kasir"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "invited", "disabled"]
+        },
+        "invitedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "invitedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "joinedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "email",
+        "tenantOwnerUid",
+        "companyId",
+        "companyName",
+        "memberDocId",
+        "role",
+        "status",
+        "invitedBy",
+        "invitedAt",
+        "updatedAt"
+      ]
+    },
+    "LockedPeriod": {
+      "title": "LockedPeriod",
+      "description": "Periode akuntansi yang sudah ditutup/dikunci per bulan atau per tahun buku.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "scope": {
+          "type": "string",
+          "enum": ["MONTH", "YEAR"]
+        },
+        "year": {
+          "type": "integer"
+        },
+        "month": {
+          "type": "integer"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 60
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 240
+        },
+        "lockedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "lockedByName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "lockedByRole": {
+          "type": "string",
+          "enum": ["owner", "akuntan", "kasir"]
+        },
+        "lockedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerUid",
+        "companyId",
+        "scope",
+        "year",
+        "month",
+        "label",
+        "lockedByUid",
+        "lockedByRole",
+        "lockedAt"
+      ]
+    },
+    "FixedAsset": {
+      "title": "FixedAsset",
+      "description": "Daftar aset tetap perusahaan beserta akumulasi penyusutan garis lurus per bulan.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "companyId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "assetName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "category": { "type": "string", "enum": ["PERALATAN", "KENDARAAN", "MESIN", "BANGUNAN"] },
+        "acquisitionDate": { "type": "string", "format": "date" },
+        "acquisitionCost": { "type": "number" },
+        "residualValue": { "type": "number" },
+        "usefulLifeMonths": { "type": "integer" },
+        "depreciationMethod": { "type": "string", "enum": ["STRAIGHT_LINE"] },
+        "purchaseSource": { "type": "string", "enum": ["BANK", "CASH", "PAYABLE", "OPENING"] },
+        "counterpartyName": { "type": "string", "maxLength": 120 },
+        "dueDate": { "type": "string" },
+        "notes": { "type": "string", "maxLength": 300 },
+        "accumulatedDepreciation": { "type": "number" },
+        "lastDepreciatedPeriod": { "type": "string" },
+        "depreciatedPeriods": { "type": "array", "items": { "type": "string" } },
+        "acquisitionJournalId": { "type": "string" },
+        "acquisitionReferenceNo": { "type": "string", "maxLength": 60 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerUid",
+        "companyId",
+        "assetName",
+        "category",
+        "acquisitionDate",
+        "acquisitionCost",
+        "residualValue",
+        "usefulLifeMonths",
+        "depreciationMethod",
+        "purchaseSource",
+        "accumulatedDepreciation",
+        "depreciatedPeriods",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -675,9 +1078,17 @@
       "schema": { "$ref": "#/entities/UserProfile" },
       "description": "Profil pengguna privat terisolasi per UID."
     },
+    "/userMemberships/{emailLower}": {
+      "schema": { "$ref": "#/entities/UserMembershipIndex" },
+      "description": "Indeks undangan tim per email (terproteksi PII)."
+    },
     "/users/{uid}/companies/{companyId}": {
       "schema": { "$ref": "#/entities/Company" },
       "description": "Entitas UMKM milik pengguna."
+    },
+    "/users/{uid}/companies/{companyId}/members/{memberId}": {
+      "schema": { "$ref": "#/entities/CompanyMember" },
+      "description": "Daftar anggota tim & peran RBAC per perusahaan."
     },
     "/users/{uid}/companies/{companyId}/accounts/{accountId}": {
       "schema": { "$ref": "#/entities/ChartOfAccount" },
@@ -707,9 +1118,21 @@
       "schema": { "$ref": "#/entities/ClosingDistribution" },
       "description": "Riwayat tutup buku dan pembagian dividen."
     },
+    "/users/{uid}/companies/{companyId}/lockedPeriods/{periodId}": {
+      "schema": { "$ref": "#/entities/LockedPeriod" },
+      "description": "Daftar periode akuntansi yang sudah ditutup/dikunci (per bulan atau per tahun)."
+    },
+    "/users/{uid}/companies/{companyId}/fixedAssets/{assetId}": {
+      "schema": { "$ref": "#/entities/FixedAsset" },
+      "description": "Register aset tetap dan akumulasi penyusutan bulanan (khusus Owner & Akuntan)."
+    },
+    "/users/{uid}/companies/{companyId}/billingOrders/{orderId}": {
+      "schema": { "type": "object" },
+      "description": "Log order pembayaran Midtrans per perusahaan (pending & aktivasi idempoten)."
+    },
     "/billingOrders/{orderId}": {
       "schema": { "type": "object" },
-      "description": "Log order pembayaran Midtrans Snap (server-only via Firebase Admin SDK)."
+      "description": "Path root legacy (default-deny)."
     }
   }
 }

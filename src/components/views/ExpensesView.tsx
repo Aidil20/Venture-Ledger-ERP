@@ -2,9 +2,10 @@ import React, { useState } from 'react';
 import { useErp } from '../../context/ErpContext';
 import { FISCAL_RULES_MAP, formatIDR } from '../../shared/erp-engine';
 import type { PaymentMethod } from '../../shared/erp-types';
+import { PeriodLockBanner } from '../PeriodLockBanner';
 
 export const ExpensesView: React.FC = () => {
-  const { accounts, journals, submitExpense, guardProAction, notify } = useErp();
+  const { accounts, journals, submitExpense, findLockedPeriod, guardProAction, notify } = useErp();
   const selectableAccounts = accounts.filter(
     (a) =>
       a.category === 'EXPENSE' ||
@@ -66,6 +67,7 @@ export const ExpensesView: React.FC = () => {
         </div>
 
         <form onSubmit={handleSubmit} className="p-6 space-y-4">
+          <PeriodLockBanner lockedPeriod={findLockedPeriod(entryDate)} />
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div className="sm:col-span-2">
               <label htmlFor="exp-account" className="block text-xs font-medium text-slate-700 mb-1">
@@ -177,7 +179,7 @@ export const ExpensesView: React.FC = () => {
 
           <button
             type="submit"
-            disabled={submitting}
+            disabled={submitting || Boolean(findLockedPeriod(entryDate))}
             className="px-5 py-2.5 text-xs font-semibold text-white bg-sky-600 hover:bg-sky-700 disabled:opacity-50 rounded-md"
           >
             {submitting ? 'Memposting...' : 'Simpan & Posting ke Buku Besar'}

@@ -304,27 +304,6 @@ export async function setupCompany(input: SetupCompanyInput) {
         );
       }
 
-      if (input.seedSampleItems) {
-        await tx.insert(inventoryItems).values([
-          {
-            companyId: created.id,
-            sku: 'SKU-001',
-            name: 'Produk Unggulan Utama',
-            unit: 'Pcs',
-            defaultSellingPrice: '140000.00',
-            reorderPoint: '20.00',
-          },
-          {
-            companyId: created.id,
-            sku: 'SKU-002',
-            name: 'Paket Bundling Grosir',
-            unit: 'Box',
-            defaultSellingPrice: '320000.00',
-            reorderPoint: '10.00',
-          },
-        ]);
-      }
-
       return {
         company: mapCompany(created),
         owners: insertedOwners.map(mapOwner),

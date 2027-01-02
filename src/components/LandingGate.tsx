@@ -12,6 +12,7 @@ import {
 import { useErp } from '../context/ErpContext';
 import { COMPANY_LEGAL_IDENTITY, LEGAL_ROUTE_LINKS } from '../data/legal-documents';
 import { navigateToPath } from '../lib/legal-navigation';
+import { AuthModal } from './AuthModal';
 import { VentureLedgerLogo } from './VentureLedgerLogo';
 
 interface DemoStep {
@@ -70,7 +71,7 @@ const FEATURE_PILLARS = [
 ];
 
 export const LandingGate: React.FC = () => {
-  const { enterDemoMode, handleSignIn } = useErp();
+  const { enterDemoMode, openAuthModal } = useErp();
   const [activeStep, setActiveStep] = useState(0);
 
   useEffect(() => {
@@ -119,7 +120,7 @@ export const LandingGate: React.FC = () => {
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={handleSignIn}
+              onClick={() => openAuthModal('login')}
               className="inline-flex items-center gap-1.5 text-xs sm:text-sm bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold px-3.5 py-2 rounded-lg transition-colors whitespace-nowrap shrink-0"
             >
               <LogIn className="w-3.5 h-3.5 shrink-0" />
@@ -158,7 +159,7 @@ export const LandingGate: React.FC = () => {
           <div className="pt-2 flex flex-col sm:flex-row gap-3">
             <button
               type="button"
-              onClick={handleSignIn}
+              onClick={() => openAuthModal('register')}
               className="w-full sm:w-auto inline-flex items-center justify-center gap-2 bg-gradient-to-r from-sky-400 to-blue-600 hover:from-sky-300 hover:to-blue-500 text-white font-bold px-6 py-3.5 rounded-xl transition-all shadow-lg shadow-blue-600/25 whitespace-nowrap shrink-0"
             >
               <span>Mulai Daftarkan Entitas</span>
@@ -334,6 +335,8 @@ export const LandingGate: React.FC = () => {
           </div>
         </div>
       </footer>
+
+      <AuthModal />
     </div>
   );
 };

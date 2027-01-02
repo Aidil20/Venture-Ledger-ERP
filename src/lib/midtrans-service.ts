@@ -20,7 +20,6 @@ export interface MidtransClientConfig {
   clientKey: string;
   isProduction: boolean;
   configured: boolean;
-  preCommercialMode: boolean;
   configIssue: string | null;
   serverKeyValid: boolean;
   clientKeyValid: boolean;
@@ -39,15 +38,14 @@ function classifyMidtransKey(val: string): MidtransKeyKind {
 }
 
 export function getMidtransEnv() {
-  const preCommercialMode = process.env.MIDTRANS_PRE_COMMERCIAL === 'true';
   const serverKey = (process.env.MIDTRANS_SERVER_KEY ?? '').trim();
   const clientKey = (process.env.MIDTRANS_CLIENT_KEY ?? '').trim();
   const isProduction = process.env.MIDTRANS_IS_PRODUCTION === 'true';
-  return { preCommercialMode, serverKey, clientKey, isProduction };
+  return { serverKey, clientKey, isProduction };
 }
 
 export function getMidtransClientConfig(): MidtransClientConfig {
-  const { preCommercialMode, serverKey, clientKey, isProduction } = getMidtransEnv();
+  const { serverKey, clientKey, isProduction } = getMidtransEnv();
   const serverKeyKind = classifyMidtransKey(serverKey);
   const clientKeyKind = classifyMidtransKey(clientKey);
   const serverKeyValid = isProduction
@@ -56,24 +54,6 @@ export function getMidtransClientConfig(): MidtransClientConfig {
   const clientKeyValid = isProduction
     ? clientKeyKind === 'PRODUCTION_CLIENT'
     : clientKeyKind === 'SANDBOX_CLIENT';
-
-  if (preCommercialMode) {
-    return {
-      priceIdr: PRO_MONTHLY_PRICE_IDR,
-      durationDays: PRO_EXTENSION_DAYS,
-      trialDays: TRIAL_DAYS,
-      clientKey: '',
-      isProduction: false,
-      configured: false,
-      preCommercialMode: true,
-      configIssue: null,
-      serverKeyValid,
-      clientKeyValid,
-      serverKeyKind,
-      clientKeyKind,
-      snapJsUrl: 'https://app.sandbox.midtrans.com/snap/snap.js',
-    };
-  }
 
   let isValid = false;
   let configIssue: string | null = null;
@@ -95,7 +75,6 @@ export function getMidtransClientConfig(): MidtransClientConfig {
     clientKey: isValid ? clientKey : '',
     isProduction,
     configured: isValid,
-    preCommercialMode: false,
     configIssue,
     serverKeyValid,
     clientKeyValid,
@@ -259,6 +238,8 @@ export async function fetchMidtransTransactionStatus(orderId: string): Promise<{
   fraudStatus?: string;
   grossAmount: string;
   statusCode: string;
+  customField1?: string;
+  customField2?: string;
 }> {
   const { serverKey, isProduction } = getMidtransEnv();
   if (!serverKey) {
@@ -291,6 +272,8 @@ export async function fetchMidtransTransactionStatus(orderId: string): Promise<{
     gross_amount?: string;
     status_code?: string;
     status_message?: string;
+    custom_field1?: string;
+    custom_field2?: string;
   }>(resp);
 
   if (!resp.ok || !data.transaction_status) {
@@ -305,6 +288,8 @@ export async function fetchMidtransTransactionStatus(orderId: string): Promise<{
     fraudStatus: data.fraud_status,
     grossAmount: String(data.gross_amount ?? PRO_MONTHLY_PRICE_IDR),
     statusCode: String(data.status_code ?? '200'),
+    customField1: typeof data.custom_field1 === 'string' ? data.custom_field1 : undefined,
+    customField2: typeof data.custom_field2 === 'string' ? data.custom_field2 : undefined,
   };
 }
 

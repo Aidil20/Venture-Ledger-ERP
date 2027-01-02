@@ -18,14 +18,16 @@ import {
   updateCompanySettings,
   updateInventoryItem,
 } from './db/erp-service.ts';
-import { buildCoretaxCsv, buildMidtransOrderId, buildPreCommercialMidtransOrder, buildStockMutationCsv } from './shared/erp-engine.ts';
+import { buildCoretaxCsv, buildMidtransOrderId, buildStockMutationCsv } from './shared/erp-engine.ts';
 import type { AccountingStandard, StockMovementDirection, TaxRegime } from './shared/erp-types.ts';
-import { PRO_MONTHLY_PRICE_IDR, computeExtendedExpiresAt } from './shared/subscription.ts';
+import {
+  PRO_MONTHLY_PRICE_IDR,
+  evaluateBillingVerificationResult,
+} from './shared/subscription.ts';
 import {
   createMidtransSnapTransaction,
   fetchMidtransTransactionStatus,
   getMidtransClientConfig,
-  isMidtransPaymentSuccess,
   validateMidtransConfig,
   verifyMidtransSignature,
 } from './lib/midtrans-service.ts';
@@ -215,35 +217,6 @@ function handleRouteError(res: express.Response, error: unknown, fallback: strin
     return;
   }
 
-  const errCode = (error as { code?: unknown })?.code;
-  const errMsg = error instanceof Error ? error.message : String(error ?? '');
-  if (
-    errCode === 7 ||
-    errCode === 'permission-denied' ||
-    errMsg.includes('PERMISSION_DENIED') ||
-    errMsg.includes('Missing or insufficient permissions')
-  ) {
-    console.error('Firebase Admin Firestore PERMISSION_DENIED:', error);
-    res.status(503).json({
-      code: 'FIREBASE_ADMIN_PERMISSION_DENIED',
-      error:
-        'Akses server ke Firestore ditolak (PERMISSION_DENIED). Pastikan akun layanan server memiliki izin Cloud Datastore User (roles/datastore.user) pada proyek Firebase Anda (memerlukan proyek Google Cloud berakun billing / non-Starter Tier).',
-    });
-    return;
-  }
-  if (
-    errMsg.includes('Could not load the default credentials') ||
-    errMsg.includes('default credentials')
-  ) {
-    console.error('Firebase Admin credentials unavailable:', error);
-    res.status(503).json({
-      code: 'FIREBASE_ADMIN_NO_CREDENTIALS',
-      error:
-        'Kredensial server Google Cloud (Application Default Credentials) tidak tersedia pada environment hosting ini untuk membaca status langganan Firestore.',
-    });
-    return;
-  }
-
   console.error(fallback, error);
   res.status(500).json({ error: fallback });
 }
@@ -253,13 +226,12 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true, service: 'VentureLedger ERP API' });
 });
 
-// ---- Billing & Midtrans Pro Subscription API (Sandbox / Pra-Komersial: Stateless, Zero adminDb) ----
+// ---- Billing & Midtrans Pro Subscription API ----
 app.get('/api/v1/billing/config', (_req, res) => {
   const cfg = getMidtransClientConfig();
   res.json({
     ...cfg,
     starterTierMode: true,
-    preCommercialMode: cfg.preCommercialMode,
   });
 });
 
@@ -277,52 +249,30 @@ app.post('/api/v1/billing/create-transaction', requireAuth, async (req: AuthRequ
     const customerEmail = req.user?.email || 'merchant@ventuream.id';
     const customerName = req.user?.name || 'Pengguna VentureLedger';
 
-    if (!cfg.preCommercialMode) {
-      validateMidtransConfig();
-      const orderId = buildMidtransOrderId({
-        companyId: body.companyId,
-        isProduction: cfg.isProduction,
-      });
-      const snap = await createMidtransSnapTransaction({
-        orderId,
-        companyId: body.companyId,
-        companyName,
-        uid: req.user!.uid,
-        customerEmail,
-        customerName,
-      });
-      res.json({
-        mode: cfg.isProduction ? 'MIDTRANS_PRODUCTION' : 'MIDTRANS_SANDBOX',
-        orderId,
-        snapToken: snap.token,
-        redirectUrl: snap.redirectUrl,
-        clientKey: cfg.clientKey,
-        snapJsUrl: cfg.snapJsUrl,
-        amount: PRO_MONTHLY_PRICE_IDR,
-        companyName,
-        customerEmail,
-        customerName,
-      });
-      return;
-    }
-
-    const order = buildPreCommercialMidtransOrder({
+    validateMidtransConfig();
+    const orderId = buildMidtransOrderId({
       companyId: body.companyId,
+      isProduction: cfg.isProduction,
+    });
+    const snap = await createMidtransSnapTransaction({
+      orderId,
+      companyId: body.companyId,
+      companyName,
+      uid: req.user!.uid,
+      customerEmail,
+      customerName,
+    });
+    res.json({
+      mode: cfg.isProduction ? 'MIDTRANS_PRODUCTION' : 'MIDTRANS_SANDBOX',
+      orderId,
+      snapToken: snap.token,
+      redirectUrl: snap.redirectUrl,
+      clientKey: cfg.clientKey,
+      snapJsUrl: cfg.snapJsUrl,
+      amount: PRO_MONTHLY_PRICE_IDR,
       companyName,
       customerEmail,
       customerName,
-      grossAmount: PRO_MONTHLY_PRICE_IDR,
-    });
-
-    res.json({
-      mode: 'PRE_COMMERCIAL_SIMULATION',
-      orderId: order.orderId,
-      amount: order.grossAmount,
-      companyName: order.companyName,
-      customerEmail: order.customerEmail,
-      customerName: order.customerName,
-      createdAtIso: order.createdAtIso,
-      vaNumberByChannel: order.vaNumberByChannel,
     });
   } catch (error) {
     handleRouteError(res, error, 'Gagal membuat transaksi checkout Midtrans.');
@@ -334,52 +284,38 @@ app.post('/api/v1/billing/verify-transaction', requireAuth, async (req: AuthRequ
     const body = z
       .object({
         orderId: z.string().min(4).max(128),
-        simulatedMethod: z.string().max(64).optional(),
+        companyId: z.string().min(1).max(128).optional(),
         currentExpiresAtIso: z.string().max(64).optional(),
+        lastActivatedOrderId: z.string().max(128).optional(),
       })
       .parse(req.body);
 
-    const cfg = getMidtransClientConfig();
-    if (!cfg.preCommercialMode) {
-      validateMidtransConfig();
-      const status = await fetchMidtransTransactionStatus(body.orderId);
-      const parsedAmount = Math.round(Number(status.grossAmount));
-      if (!Number.isFinite(parsedAmount) || parsedAmount !== PRO_MONTHLY_PRICE_IDR) {
-        throw new Error(
-          'AMOUNT_MISMATCH:Nominal transaksi Midtrans tidak sesuai dengan tarif Paket Pro.',
-        );
-      }
-      const paid = isMidtransPaymentSuccess(status.transactionStatus, status.fraudStatus);
-      res.json({
-        processed: paid,
-        alreadyPaid: false,
-        preCommercialSimulated: false,
-        transactionStatus: status.transactionStatus,
-        subscription: paid
-          ? {
-              plan: 'PRO' as const,
-              status: 'ACTIVE' as const,
-              expiresAt: computeExtendedExpiresAt(body.currentExpiresAtIso).toISOString(),
-              lastOrderId: body.orderId,
-            }
-          : null,
-      });
-      return;
+    validateMidtransConfig();
+    const status = await fetchMidtransTransactionStatus(body.orderId);
+    const parsedAmount = Math.round(Number(status.grossAmount));
+    if (!Number.isFinite(parsedAmount) || parsedAmount !== PRO_MONTHLY_PRICE_IDR) {
+      throw new Error(
+        'AMOUNT_MISMATCH:Nominal transaksi Midtrans tidak sesuai dengan tarif Paket Pro.',
+      );
+    }
+    if (status.customField1 && status.customField1 !== req.user!.uid) {
+      throw new Error('FORBIDDEN:Transaksi Midtrans ini bukan milik akun Anda.');
+    }
+    if (body.companyId && status.customField2 && status.customField2 !== body.companyId) {
+      throw new Error('FORBIDDEN:Transaksi Midtrans ini bukan milik entitas perusahaan tersebut.');
     }
 
-    const nextExpiry = computeExtendedExpiresAt(body.currentExpiresAtIso);
+    const evaluation = evaluateBillingVerificationResult({
+      orderId: body.orderId,
+      transactionStatus: status.transactionStatus,
+      fraudStatus: status.fraudStatus,
+      currentExpiresAtIso: body.currentExpiresAtIso,
+      lastActivatedOrderId: body.lastActivatedOrderId,
+    });
+
     res.json({
-      processed: true,
-      alreadyPaid: false,
-      preCommercialSimulated: true,
-      transactionStatus: 'settlement',
-      paymentMethod: body.simulatedMethod || 'QRIS / Virtual Account (Pra-Komersial)',
-      subscription: {
-        plan: 'PRO' as const,
-        status: 'ACTIVE' as const,
-        expiresAt: nextExpiry.toISOString(),
-        lastOrderId: body.orderId,
-      },
+      ...evaluation,
+      grossAmount: parsedAmount,
     });
   } catch (error) {
     handleRouteError(res, error, 'Gagal memverifikasi status pembayaran Midtrans.');
@@ -412,9 +348,16 @@ app.post('/api/v1/billing/midtrans-webhook', (req, res) => {
     }
 
     const cfg = getMidtransClientConfig();
-    res.json({
+    console.info('[midtrans-webhook]', {
+      environment: cfg.isProduction ? 'PRODUCTION' : 'SANDBOX',
+      orderId: notification.order_id,
+      transactionStatus: notification.transaction_status,
+      fraudStatus: notification.fraud_status ?? null,
+      statusCode: notification.status_code,
+    });
+
+    res.status(200).json({
       ok: true,
-      preCommercialMode: cfg.preCommercialMode,
       environment: cfg.isProduction ? 'PRODUCTION' : 'SANDBOX',
       orderId: notification.order_id,
       transactionStatus: notification.transaction_status,

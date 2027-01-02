@@ -50,6 +50,8 @@ export const VTaxView: React.FC = () => {
     pph25Paid,
     setPph25Paid,
     fiscalYear,
+    setFiscalYear,
+    availableFiscalYears,
     exportCoretaxCsv,
     exportCoretaxSptXml,
     exportCoretaxFakturXml,
@@ -120,15 +122,29 @@ export const VTaxView: React.FC = () => {
               {activeCompany?.name} · Tahun Pajak {fiscalYear} · Coretax DJP Ready
             </p>
           </div>
-          <select
-            aria-label="Pilih rezim pajak"
-            value={taxRegimeOverride ?? activeCompany?.taxRegime ?? 'PPH_BADAN_UMUM'}
-            onChange={(e) => setTaxRegimeOverride(e.target.value as TaxRegime)}
-            className="px-3 py-1.5 text-xs font-medium bg-slate-800 text-white border border-slate-700 rounded-md"
-          >
-            <option value="PPH_BADAN_UMUM">PPh Badan Umum (Pasal 31E / 17)</option>
-            <option value="UMKM_FINAL_05">PPh Final UMKM 0,5% (PP 55/2022)</option>
-          </select>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="Tahun buku V-Tax"
+              value={fiscalYear}
+              onChange={(e) => setFiscalYear(Number(e.target.value))}
+              className="px-3 py-1.5 text-xs font-mono font-semibold bg-slate-800 text-white border border-slate-700 rounded-md"
+            >
+              {availableFiscalYears.map((yr) => (
+                <option key={yr} value={yr}>
+                  Tahun Buku {yr}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="Pilih rezim pajak"
+              value={taxRegimeOverride ?? activeCompany?.taxRegime ?? 'PPH_BADAN_UMUM'}
+              onChange={(e) => setTaxRegimeOverride(e.target.value as TaxRegime)}
+              className="px-3 py-1.5 text-xs font-medium bg-slate-800 text-white border border-slate-700 rounded-md"
+            >
+              <option value="PPH_BADAN_UMUM">PPh Badan Umum (Pasal 31E / 17)</option>
+              <option value="UMKM_FINAL_05">PPh Final UMKM 0,5% (PP 55/2022)</option>
+            </select>
+          </div>
         </div>
 
         <div className="px-6 py-4 border-b border-slate-200 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 bg-slate-50 no-print">
@@ -453,6 +469,8 @@ export const VEquityView: React.FC = () => {
     loadingOwners,
     fiscalReconciliation,
     fiscalYear,
+    setFiscalYear,
+    availableFiscalYears,
     closingHistory,
     loadingClosings,
     hasMoreClosings,
@@ -649,15 +667,29 @@ export const VEquityView: React.FC = () => {
                 : 'Rasio bagi hasil kustom (%)'}
             </p>
           </div>
-          {fiscalReconciliation && (
-            <div className="text-right text-xs">
-              <span className="text-slate-400 block">PPh Terutang (V-Tax {fiscalYear})</span>
-              <span className="font-mono tabular-nums font-semibold text-sky-300">
-                {formatIDR(fiscalReconciliation.taxPayable)} (Kurang Bayar PPh 29:{' '}
-                {formatIDR(fiscalReconciliation.pph29Underpayment)})
-              </span>
-            </div>
-          )}
+          <div className="flex flex-wrap items-center gap-4">
+            <select
+              aria-label="Tahun buku V-Equity"
+              value={fiscalYear}
+              onChange={(e) => setFiscalYear(Number(e.target.value))}
+              className="px-3 py-1.5 text-xs font-mono font-semibold bg-slate-800 text-white border border-slate-700 rounded-md"
+            >
+              {availableFiscalYears.map((yr) => (
+                <option key={yr} value={yr}>
+                  Tahun Buku {yr}
+                </option>
+              ))}
+            </select>
+            {fiscalReconciliation && (
+              <div className="text-right text-xs">
+                <span className="text-slate-400 block">PPh Terutang (V-Tax {fiscalYear})</span>
+                <span className="font-mono tabular-nums font-semibold text-sky-300">
+                  {formatIDR(fiscalReconciliation.taxPayable)} (Kurang Bayar PPh 29:{' '}
+                  {formatIDR(fiscalReconciliation.pph29Underpayment)})
+                </span>
+              </div>
+            )}
+          </div>
         </div>
 
         <div className="px-6 py-5 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center gap-6">

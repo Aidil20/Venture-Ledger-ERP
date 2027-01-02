@@ -7,17 +7,13 @@ import {
   createMidtransSnapTransaction,
   fetchMidtransTransactionStatus,
   getMidtransClientConfig,
-  isMidtransPaymentSuccess,
   validateMidtransConfig,
   verifyMidtransSignature,
 } from '../src/lib/midtrans-service.js';
-import {
-  buildMidtransOrderId,
-  buildPreCommercialMidtransOrder,
-} from '../src/shared/erp-engine.js';
+import { buildMidtransOrderId } from '../src/shared/erp-engine.js';
 import {
   PRO_MONTHLY_PRICE_IDR,
-  computeExtendedExpiresAt,
+  evaluateBillingVerificationResult,
 } from '../src/shared/subscription.js';
 
 const MAX_BODY_BYTES = 1_048_576; // 1MB
@@ -161,7 +157,6 @@ export default async function handler(req: VercelRequest, res: ServerResponse): 
       sendJson(res, 200, {
         ...cfg,
         starterTierMode: true,
-        preCommercialMode: cfg.preCommercialMode,
       });
       return;
     }
@@ -192,52 +187,30 @@ export default async function handler(req: VercelRequest, res: ServerResponse): 
       const customerEmail = user.email || 'merchant@ventuream.id';
       const customerName = user.name || 'Pengguna VentureLedger';
 
-      if (!cfg.preCommercialMode) {
-        validateMidtransConfig();
-        const orderId = buildMidtransOrderId({
-          companyId,
-          isProduction: cfg.isProduction,
-        });
-        const snap = await createMidtransSnapTransaction({
-          orderId,
-          companyId,
-          companyName,
-          uid: user.uid,
-          customerEmail,
-          customerName,
-        });
-        sendJson(res, 200, {
-          mode: cfg.isProduction ? 'MIDTRANS_PRODUCTION' : 'MIDTRANS_SANDBOX',
-          orderId,
-          snapToken: snap.token,
-          redirectUrl: snap.redirectUrl,
-          clientKey: cfg.clientKey,
-          snapJsUrl: cfg.snapJsUrl,
-          amount: PRO_MONTHLY_PRICE_IDR,
-          companyName,
-          customerEmail,
-          customerName,
-        });
-        return;
-      }
-
-      const order = buildPreCommercialMidtransOrder({
+      validateMidtransConfig();
+      const orderId = buildMidtransOrderId({
         companyId,
+        isProduction: cfg.isProduction,
+      });
+      const snap = await createMidtransSnapTransaction({
+        orderId,
+        companyId,
+        companyName,
+        uid: user.uid,
+        customerEmail,
+        customerName,
+      });
+      sendJson(res, 200, {
+        mode: cfg.isProduction ? 'MIDTRANS_PRODUCTION' : 'MIDTRANS_SANDBOX',
+        orderId,
+        snapToken: snap.token,
+        redirectUrl: snap.redirectUrl,
+        clientKey: cfg.clientKey,
+        snapJsUrl: cfg.snapJsUrl,
+        amount: PRO_MONTHLY_PRICE_IDR,
         companyName,
         customerEmail,
         customerName,
-        grossAmount: PRO_MONTHLY_PRICE_IDR,
-      });
-
-      sendJson(res, 200, {
-        mode: 'PRE_COMMERCIAL_SIMULATION',
-        orderId: order.orderId,
-        amount: order.grossAmount,
-        companyName: order.companyName,
-        customerEmail: order.customerEmail,
-        customerName: order.customerName,
-        createdAtIso: order.createdAtIso,
-        vaNumberByChannel: order.vaNumberByChannel,
       });
       return;
     }
@@ -261,54 +234,47 @@ export default async function handler(req: VercelRequest, res: ServerResponse): 
         sendJson(res, 400, { error: 'Order ID Midtrans tidak valid.' });
         return;
       }
-      const simulatedMethod =
-        typeof body.simulatedMethod === 'string' ? body.simulatedMethod.slice(0, 64) : undefined;
       const currentExpiresAtIso =
         typeof body.currentExpiresAtIso === 'string'
           ? body.currentExpiresAtIso.slice(0, 64)
           : undefined;
+      const companyId =
+        typeof body.companyId === 'string' ? body.companyId.trim().slice(0, 128) : undefined;
+      const lastActivatedOrderId =
+        typeof body.lastActivatedOrderId === 'string'
+          ? body.lastActivatedOrderId.trim().slice(0, 128)
+          : undefined;
 
-      const cfg = getMidtransClientConfig();
-      if (!cfg.preCommercialMode) {
-        validateMidtransConfig();
-        const status = await fetchMidtransTransactionStatus(orderId);
-        const parsedAmount = Math.round(Number(status.grossAmount));
-        if (!Number.isFinite(parsedAmount) || parsedAmount !== PRO_MONTHLY_PRICE_IDR) {
-          throw new Error(
-            'AMOUNT_MISMATCH:Nominal transaksi Midtrans tidak sesuai dengan tarif Paket Pro.',
-          );
-        }
-        const paid = isMidtransPaymentSuccess(status.transactionStatus, status.fraudStatus);
-        sendJson(res, 200, {
-          processed: paid,
-          alreadyPaid: false,
-          preCommercialSimulated: false,
-          transactionStatus: status.transactionStatus,
-          subscription: paid
-            ? {
-                plan: 'PRO' as const,
-                status: 'ACTIVE' as const,
-                expiresAt: computeExtendedExpiresAt(currentExpiresAtIso).toISOString(),
-                lastOrderId: orderId,
-              }
-            : null,
+      validateMidtransConfig();
+      const status = await fetchMidtransTransactionStatus(orderId);
+      const parsedAmount = Math.round(Number(status.grossAmount));
+      if (!Number.isFinite(parsedAmount) || parsedAmount !== PRO_MONTHLY_PRICE_IDR) {
+        throw new Error(
+          'AMOUNT_MISMATCH:Nominal transaksi Midtrans tidak sesuai dengan tarif Paket Pro.',
+        );
+      }
+      if (status.customField1 && status.customField1 !== user.uid) {
+        sendJson(res, 403, { error: 'Transaksi Midtrans ini bukan milik akun Anda.' });
+        return;
+      }
+      if (companyId && status.customField2 && status.customField2 !== companyId) {
+        sendJson(res, 403, {
+          error: 'Transaksi Midtrans ini bukan milik entitas perusahaan tersebut.',
         });
         return;
       }
 
-      const nextExpiry = computeExtendedExpiresAt(currentExpiresAtIso);
+      const evaluation = evaluateBillingVerificationResult({
+        orderId,
+        transactionStatus: status.transactionStatus,
+        fraudStatus: status.fraudStatus,
+        currentExpiresAtIso,
+        lastActivatedOrderId,
+      });
+
       sendJson(res, 200, {
-        processed: true,
-        alreadyPaid: false,
-        preCommercialSimulated: true,
-        transactionStatus: 'settlement',
-        paymentMethod: simulatedMethod || 'QRIS / Virtual Account (Pra-Komersial)',
-        subscription: {
-          plan: 'PRO' as const,
-          status: 'ACTIVE' as const,
-          expiresAt: nextExpiry.toISOString(),
-          lastOrderId: orderId,
-        },
+        ...evaluation,
+        grossAmount: parsedAmount,
       });
       return;
     }
@@ -320,6 +286,8 @@ export default async function handler(req: VercelRequest, res: ServerResponse): 
       const signatureKey = typeof body.signature_key === 'string' ? body.signature_key : '';
       const transactionStatus =
         typeof body.transaction_status === 'string' ? body.transaction_status : '';
+      const fraudStatus =
+        typeof body.fraud_status === 'string' ? body.fraud_status.slice(0, 64) : null;
       const grossAmountValid =
         typeof body.gross_amount === 'string' || typeof body.gross_amount === 'number';
 
@@ -350,9 +318,16 @@ export default async function handler(req: VercelRequest, res: ServerResponse): 
       }
 
       const cfg = getMidtransClientConfig();
+      console.info('[midtrans-webhook]', {
+        environment: cfg.isProduction ? 'PRODUCTION' : 'SANDBOX',
+        orderId,
+        transactionStatus,
+        fraudStatus,
+        statusCode,
+      });
+
       sendJson(res, 200, {
         ok: true,
-        preCommercialMode: cfg.preCommercialMode,
         environment: cfg.isProduction ? 'PRODUCTION' : 'SANDBOX',
         orderId,
         transactionStatus,

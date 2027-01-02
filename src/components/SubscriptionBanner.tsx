@@ -4,9 +4,9 @@ import { useErp } from '../context/ErpContext';
 import { formatSubscriptionExpiryID } from '../shared/subscription';
 
 export const SubscriptionBanner: React.FC = () => {
-  const { mode, activeCompany, subscription, openPaywall } = useErp();
+  const { mode, activeCompany, subscription, openPaywall, isCompanyOwner } = useErp();
 
-  if (mode !== 'auth' || !activeCompany || subscription.loading) {
+  if (mode !== 'auth' || !activeCompany || subscription.loading || !isCompanyOwner) {
     return null;
   }
 

@@ -43,6 +43,17 @@ export interface CompanyProfile {
   npwp: string;
   nitku?: string;
   address: string;
+  phone?: string;
+  email?: string;
+  bankName?: string;
+  bankAccountNo?: string;
+  bankAccountHolder?: string;
+  invoiceFooter?: string;
+  businessSector?: string;
+  calkAdditionalNotes?: string;
+  calkSignCity?: string;
+  calkSignName?: string;
+  calkSignRole?: string;
   fiscalYearStartMonth: number;
   equityRatioMode?: EquityRatioMode;
   subscription?: CompanySubscription;
@@ -78,6 +89,7 @@ export interface InventoryItem {
   unit: string;
   defaultSellingPrice: number;
   reorderPoint: number;
+  isActive?: boolean;
 }
 
 export interface InventoryBatch {
@@ -100,16 +112,49 @@ export interface JournalLine {
   credit: number;
 }
 
+export interface JournalSaleLineItem {
+  sku: string;
+  itemName: string;
+  qty: number;
+  unit: string;
+  unitPrice: number;
+}
+
 export interface JournalEntry {
   id: string;
   companyId: string;
   entryDate: string;
-  referenceType: 'OPENING' | 'PURCHASE' | 'SALE' | 'EXPENSE' | 'OTHER_INCOME' | 'CLOSING' | 'MANUAL';
+  referenceType:
+    | 'OPENING'
+    | 'PURCHASE'
+    | 'SALE'
+    | 'EXPENSE'
+    | 'OTHER_INCOME'
+    | 'CLOSING'
+    | 'MANUAL'
+    | 'AP_PAYMENT'
+    | 'AR_PAYMENT'
+    | 'OPNAME'
+    | 'SALES_RETURN'
+    | 'PURCHASE_RETURN'
+    | 'FIXED_ASSET'
+    | 'DEPRECIATION';
   referenceNo: string;
   description: string;
   lines: JournalLine[];
+  lineItems?: JournalSaleLineItem[];
   capitalOwnerId?: string;
   capitalOwnerName?: string;
+  counterpartyName?: string;
+  counterpartyPhone?: string;
+  dueDate?: string;
+  settlementTargetId?: string;
+  cashReceived?: number;
+  changeAmount?: number;
+  createdByUid?: string;
+  createdByEmail?: string;
+  createdByName?: string;
+  createdByRole?: 'owner' | 'akuntan' | 'kasir';
   createdAt?: string;
 }
 
@@ -324,7 +369,48 @@ export interface StockMovementRecord {
   balanceAfter: number;
   notes: string;
   journalEntryId?: string | null;
+  sourceJournalId?: string | null;
+  sourceBatchId?: string | null;
+  createdByUid?: string;
+  createdByEmail?: string;
+  createdByName?: string;
+  createdByRole?: 'owner' | 'akuntan' | 'kasir';
   createdAt?: string;
+}
+
+export type StockOpnameReason =
+  | 'DAMAGED'
+  | 'LOST_VARIANCE'
+  | 'EXPIRED'
+  | 'SURPLUS_CORRECTION';
+
+export interface StockOpnamePlan {
+  item: InventoryItem;
+  systemQty: number;
+  physicalQty: number;
+  varianceQty: number; // physical - system
+  direction: StockMovementDirection | null;
+  movementReason: StockMovementReason | null;
+  unitCost: number;
+  totalValue: number;
+  balanceAfter: number;
+  allocations: FifoLayerAllocation[];
+  updatedBatches: Array<{ id: string; qtyRemaining: number }>;
+  journalLines: Omit<JournalLine, 'id'>[];
+  noChange: boolean;
+  error: string | null;
+}
+
+export interface SaleReturnableLine {
+  itemId: string;
+  sku: string;
+  itemName: string;
+  unit: string;
+  soldQty: number;
+  returnedQty: number;
+  remainingQty: number;
+  unitPrice: number;
+  unitCogs: number;
 }
 
 export interface ItemStockSummary {
@@ -474,3 +560,154 @@ export interface CoretaxDividendEbupotResult {
   totalTax: number;
 }
 
+export type SubLedgerType = 'PAYABLE' | 'RECEIVABLE';
+export type InvoiceSettlementStatus = 'UNPAID' | 'PARTIAL' | 'PAID';
+
+export interface SubLedgerPaymentRecord {
+  journalId: string;
+  entryDate: string;
+  referenceNo: string;
+  description: string;
+  amount: number;
+  paymentAccountCode: string;
+  paymentAccountName: string;
+  isAutoMatched: boolean;
+}
+
+export interface SubLedgerItem {
+  journalId: string;
+  type: SubLedgerType;
+  accountCode: '2101' | '1201';
+  entryDate: string;
+  dueDate: string;
+  referenceNo: string;
+  referenceType: JournalEntry['referenceType'];
+  counterpartyName: string;
+  counterpartyPhone?: string;
+  description: string;
+  originalAmount: number;
+  paidAmount: number;
+  remainingAmount: number;
+  status: InvoiceSettlementStatus;
+  daysUntilDue: number | null;
+  isOverdue: boolean;
+  isDueWithin7Days: boolean;
+  payments: SubLedgerPaymentRecord[];
+}
+
+export interface SubLedgerReport {
+  type: SubLedgerType;
+  accountCode: '2101' | '1201';
+  referenceDate: string;
+  items: SubLedgerItem[];
+  totalOriginal: number;
+  totalPaid: number;
+  totalRemaining: number;
+  glBalance: number;
+  isReconciled: boolean;
+  difference: number;
+  openCount: number;
+  overdueCount: number;
+  dueSoonCount: number;
+  dueAlertCount: number;
+}
+export type PeriodLockScope = 'MONTH' | 'YEAR';
+
+export interface LockedPeriodRecord {
+  id: string; // 'Y-2026' or 'M-2027-01'
+  companyId: string;
+  scope: PeriodLockScope;
+  year: number;
+  month: number; // 0 for YEAR, 1..12 for MONTH
+  label: string;
+  reason?: string;
+  lockedByUid: string;
+  lockedByName?: string;
+  lockedByRole?: 'owner' | 'akuntan' | 'kasir';
+  lockedAt?: string;
+}
+
+export type FixedAssetCategory = 'PERALATAN' | 'KENDARAAN' | 'MESIN' | 'BANGUNAN';
+export type FixedAssetDepreciationMethod = 'STRAIGHT_LINE';
+export type FixedAssetPurchaseSource = 'BANK' | 'CASH' | 'PAYABLE' | 'OPENING';
+
+export interface FixedAssetRecord {
+  id: string;
+  companyId: string;
+  assetName: string;
+  category: FixedAssetCategory;
+  acquisitionDate: string; // YYYY-MM-DD
+  acquisitionCost: number;
+  residualValue: number;
+  usefulLifeMonths: number;
+  depreciationMethod: FixedAssetDepreciationMethod;
+  purchaseSource: FixedAssetPurchaseSource;
+  counterpartyName?: string;
+  dueDate?: string;
+  notes?: string;
+  accumulatedDepreciation: number;
+  lastDepreciatedPeriod?: string | null; // YYYY-MM
+  depreciatedPeriods: string[];
+  acquisitionJournalId?: string | null;
+  acquisitionReferenceNo?: string;
+  createdByUid?: string;
+  createdByEmail?: string;
+  createdByName?: string;
+  createdByRole?: 'owner' | 'akuntan' | 'kasir';
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface FixedAssetSnapshot {
+  asset: FixedAssetRecord;
+  depreciableAmount: number;
+  monthlyDepreciation: number;
+  netBookValue: number;
+  remainingDepreciable: number;
+  depreciatedMonthsCount: number;
+  remainingMonths: number;
+  progressPct: number;
+  isFullyDepreciated: boolean;
+}
+
+export interface TenantBackupPayload {
+  schemaVersion: string;
+  appName: string;
+  exportedAt: string;
+  exportedBy?: string;
+  company: CompanyProfile;
+  accounts: ChartOfAccount[];
+  owners: CompanyOwner[];
+  items: InventoryItem[];
+  batches: InventoryBatch[];
+  stockMovements: StockMovementRecord[];
+  fixedAssets: FixedAssetRecord[];
+  journals: JournalEntry[];
+  closings: ClosingHistoryRecord[];
+  lockedPeriods: LockedPeriodRecord[];
+  summary: {
+    totalAccounts: number;
+    totalOwners: number;
+    totalItems: number;
+    totalBatches: number;
+    totalStockMovements: number;
+    totalFixedAssets: number;
+    totalJournals: number;
+    totalSalesInvoices: number;
+    totalPurchases: number;
+    totalExpenses: number;
+    totalPayableOpen: number;
+    totalReceivableOpen: number;
+    totalAssetsBalanceSheet: number;
+    totalClosings: number;
+    totalLockedPeriods: number;
+  };
+  derived: {
+    sales: JournalEntry[];
+    purchases: JournalEntry[];
+    expensesAndOtherIncome: JournalEntry[];
+    payables: SubLedgerReport;
+    receivables: SubLedgerReport;
+    assetsSnapshot: FinancialReportLine[];
+  };
+}

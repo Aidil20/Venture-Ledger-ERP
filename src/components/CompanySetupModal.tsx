@@ -34,7 +34,6 @@ export const CompanySetupModal: React.FC<CompanySetupModalProps> = ({
   const [address, setAddress] = useState('');
   const [openingCash, setOpeningCash] = useState<string>('');
   const [openingBank, setOpeningBank] = useState<string>('');
-  const [seedSampleItems, setSeedSampleItems] = useState(true);
   const [owners, setOwners] = useState<OwnerDraft[]>([
     {
       ownerName: 'Pemilik Utama',
@@ -113,7 +112,7 @@ export const CompanySetupModal: React.FC<CompanySetupModalProps> = ({
         address,
         openingCash: Number(openingCash) || 0,
         openingBank: Number(openingBank) || 0,
-        seedSampleItems,
+        seedSampleItems: false,
         owners: owners.map((o) => ({
           ownerName: o.ownerName.trim() || 'Pemilik',
           ownerTaxType: o.ownerTaxType,
@@ -410,16 +409,6 @@ export const CompanySetupModal: React.FC<CompanySetupModalProps> = ({
               ))}
             </div>
           </div>
-
-          <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={seedSampleItems}
-              onChange={(e) => setSeedSampleItems(e.target.checked)}
-              className="rounded border-slate-300 text-sky-600 focus:ring-sky-500"
-            />
-            Tambahkan 2 SKU contoh (SKU-001 & SKU-002) untuk mulai mencatat stok FIFO dengan cepat
-          </label>
 
           <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer pt-2 border-t border-slate-200">
             <input

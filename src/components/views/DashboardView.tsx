@@ -10,6 +10,7 @@ import {
   getSettlementAccount,
 } from '../../shared/erp-engine';
 import { CashFlowTrendChart } from '../CashFlowTrendChart';
+import { QuickStartGuideCard } from '../QuickStartGuideCard';
 import type { PaymentMethod } from '../../shared/erp-types';
 
 type QuickTxType = 'SALE' | 'PURCHASE' | 'EXPENSE';
@@ -149,6 +150,16 @@ export const DashboardView: React.FC = () => {
 
   return (
     <div className="space-y-6">
+      <QuickStartGuideCard
+        onFocusQuickTransaction={() => {
+          const el = document.getElementById('quick-type');
+          if (el) {
+            el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            el.focus();
+          }
+        }}
+      />
+
       {/* KPI Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 bg-white border border-slate-200 rounded-lg divide-y sm:divide-y-0 sm:divide-x divide-slate-200">
         <div className="p-5">
@@ -173,17 +184,23 @@ export const DashboardView: React.FC = () => {
             {formatIDR(inventoryValueFifo)}
           </div>
           <div className="mt-1 text-xs text-slate-500">
-            {items.length} SKU aktif ·{' '}
-            {lowStockCount > 0 ? (
-              <button
-                type="button"
-                onClick={() => setActiveNav('inventory')}
-                className="font-medium text-amber-700 hover:text-amber-900 underline underline-offset-2"
-              >
-                {lowStockCount} stok menipis
-              </button>
+            {items.length === 0 ? (
+              <span>Belum ada SKU terdaftar</span>
             ) : (
-              <span>{batches.filter((b) => b.qtyRemaining > 0).length} layer stok</span>
+              <>
+                {items.length} SKU aktif ·{' '}
+                {lowStockCount > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => setActiveNav('inventory')}
+                    className="font-medium text-amber-700 hover:text-amber-900 underline underline-offset-2"
+                  >
+                    {lowStockCount} stok menipis
+                  </button>
+                ) : (
+                  <span>{batches.filter((b) => b.qtyRemaining > 0).length} layer stok</span>
+                )}
+              </>
             )}
           </div>
         </div>
@@ -395,7 +412,18 @@ export const DashboardView: React.FC = () => {
           <div className="px-4 py-3 bg-slate-50 border border-slate-200 rounded-md text-xs">
             <div className="font-medium text-slate-600 mb-1">Pratinjau Auto-Journal:</div>
             {preview.error ? (
-              <div className="text-red-700">{preview.error}</div>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-red-700">
+                <span>{preview.error}</span>
+                {txType !== 'EXPENSE' && items.length === 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveNav('inventory')}
+                    className="text-xs font-semibold text-sky-700 hover:text-sky-900 underline underline-offset-2"
+                  >
+                    + Tambah SKU di Manajemen Inventori
+                  </button>
+                )}
+              </div>
             ) : (
               <div className="flex flex-wrap gap-x-4 gap-y-1 font-mono tabular-nums text-slate-800">
                 {preview.lines?.map((l, idx) => (

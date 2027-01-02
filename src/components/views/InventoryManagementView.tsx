@@ -7,16 +7,21 @@ import {
   Download,
   FileDown,
   Package,
+  Pencil,
   Plus,
   Save,
+  Trash2,
+  X,
 } from 'lucide-react';
 import { useErp } from '../../context/ErpContext';
+import { hasPermission } from '../../shared/rbac';
 import type { FirestoreCursor } from '../../lib/firestore-service';
 import { downloadStockMutationPdf } from '../../lib/pdf-export';
 import {
   STOCK_REASON_LABELS,
   buildStockInJournalLines,
   buildStockOutJournalLines,
+  canDeleteInventoryItem,
   computeDailyStockMutationReport,
   computeFifoConsumption,
   formatIDR,
@@ -30,8 +35,10 @@ import type {
   StockMovementRecord,
 } from '../../shared/erp-types';
 import { PaginationBar } from '../PaginationBar';
+import { PeriodLockBanner } from '../PeriodLockBanner';
+import { StockOpnamePanel } from '../StockOpnamePanel';
 
-type InventoryTab = 'movement' | 'stock' | 'mutations';
+type InventoryTab = 'movement' | 'opname' | 'stock' | 'mutations';
 
 const IN_REASONS: StockMovementReason[] = [
   'PURCHASE',
@@ -50,6 +57,7 @@ const OUT_REASONS: StockMovementReason[] = [
 export const InventoryManagementView: React.FC = () => {
   const {
     mode,
+    userRole,
     activeCompany,
     items,
     batches,
@@ -58,8 +66,11 @@ export const InventoryManagementView: React.FC = () => {
     lowStockCount,
     inventoryValueFifo,
     fiscalYear,
+    setFiscalYear,
+    availableFiscalYears,
     addInventoryItem,
     updateInventoryItem,
+    deleteInventoryItem,
     submitStockMovement,
     exportStockMutationsCsv,
     hasMoreItems,
@@ -72,16 +83,23 @@ export const InventoryManagementView: React.FC = () => {
     ensureAllStockMovementsLoaded,
     queryStockMovementsPage,
     setActiveNav,
+    findLockedPeriod,
     guardProAction,
     notify,
   } = useErp();
+
+  const canStockIn = hasPermission(userRole, 'inventory', 'stock_in');
+  const canCreateSku = hasPermission(userRole, 'inventory', 'create');
+  const canEditMinStock = hasPermission(userRole, 'inventory', 'edit_min_stock');
+  const canDeleteSku = hasPermission(userRole, 'inventory', 'delete');
+  const canOpname = hasPermission(userRole, 'inventory', 'opname');
 
   const [tab, setTab] = useState<InventoryTab>('movement');
 
   // Movement form state
   const today = new Date().toISOString().slice(0, 10);
-  const [direction, setDirection] = useState<StockMovementDirection>('IN');
-  const [reason, setReason] = useState<StockMovementReason>('PURCHASE');
+  const [direction, setDirection] = useState<StockMovementDirection>(canStockIn ? 'IN' : 'OUT');
+  const [reason, setReason] = useState<StockMovementReason>(canStockIn ? 'PURCHASE' : 'INTERNAL_USAGE');
   const [selectedItemId, setSelectedItemId] = useState<string>(items[0]?.id ?? '');
   const [movementDate, setMovementDate] = useState<string>(today);
   const [referenceNo, setReferenceNo] = useState<string>(
@@ -92,6 +110,8 @@ export const InventoryManagementView: React.FC = () => {
     Math.round((items[0]?.defaultSellingPrice ?? 100000) * 0.65),
   );
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('BANK');
+  const [counterpartyName, setCounterpartyName] = useState<string>('');
+  const [dueDate, setDueDate] = useState<string>('');
   const [notes, setNotes] = useState<string>('');
   const [postJournal, setPostJournal] = useState<boolean>(true);
   const [submitting, setSubmitting] = useState<boolean>(false);
@@ -99,25 +119,49 @@ export const InventoryManagementView: React.FC = () => {
   // Stock list & reorder point inline editing state
   const [stockFilter, setStockFilter] = useState<'ALL' | 'ALERT'>('ALL');
   const [editingMin, setEditingMin] = useState<Record<string, string>>({});
+  const [editingAlertItemId, setEditingAlertItemId] = useState<string | null>(null);
+  const [confirmDeleteItemId, setConfirmDeleteItemId] = useState<string | null>(null);
   const [savingItemId, setSavingItemId] = useState<string | null>(null);
+  const [deletingItemId, setDeletingItemId] = useState<string | null>(null);
   const [showNewSku, setShowNewSku] = useState<boolean>(false);
   const [newSku, setNewSku] = useState('');
   const [newName, setNewName] = useState('');
   const [newUnit, setNewUnit] = useState('Pcs');
   const [newSellPrice, setNewSellPrice] = useState(50000);
-  const [newReorder, setNewReorder] = useState(10);
+  const [newReorder, setNewReorder] = useState(0);
 
   // Daily mutation report filter & pagination state
   const defaultStartDate = `${fiscalYear}-01-01`;
   const defaultEndDate = `${fiscalYear}-12-31`;
   const [startDate, setStartDate] = useState<string>(defaultStartDate);
   const [endDate, setEndDate] = useState<string>(defaultEndDate);
+  const prevFiscalYearRef = useRef<number>(fiscalYear);
   const [filterItemId, setFilterItemId] = useState<string>('ALL');
   const [filterDirection, setFilterDirection] = useState<'ALL' | StockMovementDirection>('ALL');
   const [rekapPage, setRekapPage] = useState<number>(1);
   const [rekapPageSize, setRekapPageSize] = useState<number>(15);
   const [detailPage, setDetailPage] = useState<number>(1);
   const [detailPageSize, setDetailPageSize] = useState<number>(15);
+
+  useEffect(() => {
+    if (!canStockIn && direction === 'IN') {
+      setDirection('OUT');
+      setReason('INTERNAL_USAGE');
+    }
+    if (!canOpname && tab === 'opname') {
+      setTab('movement');
+    }
+  }, [canStockIn, canOpname, direction, tab]);
+
+  useEffect(() => {
+    if (prevFiscalYearRef.current !== fiscalYear) {
+      prevFiscalYearRef.current = fiscalYear;
+      setStartDate(`${fiscalYear}-01-01`);
+      setEndDate(`${fiscalYear}-12-31`);
+      setRekapPage(1);
+      setDetailPage(1);
+    }
+  }, [fiscalYear]);
 
   // Server-filtered stock movement cursor cache when filters are active in auth mode while archive is partial
   const [filteredServerMovements, setFilteredServerMovements] = useState<StockMovementRecord[]>([]);
@@ -376,8 +420,18 @@ export const InventoryManagementView: React.FC = () => {
         paymentMethod,
         notes: notes.trim(),
         postJournal,
+        counterpartyName:
+          direction === 'IN' && reason === 'PURCHASE'
+            ? counterpartyName.trim() || undefined
+            : undefined,
+        dueDate:
+          direction === 'IN' && reason === 'PURCHASE' && paymentMethod === 'CREDIT'
+            ? dueDate.trim() || undefined
+            : undefined,
       });
       setNotes('');
+      setCounterpartyName('');
+      setDueDate('');
       const prefix = direction === 'IN' ? 'BM' : 'BK';
       setReferenceNo(`${prefix}-${movementDate.replace(/-/g, '')}-${String(Date.now()).slice(-3)}`);
     } catch (err) {
@@ -403,10 +457,32 @@ export const InventoryManagementView: React.FC = () => {
         delete next[itemId];
         return next;
       });
+      if (editingAlertItemId === itemId) {
+        setEditingAlertItemId(null);
+      }
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Gagal menyimpan batas minimum.');
     } finally {
       setSavingItemId(null);
+    }
+  };
+
+  const handleDeleteSku = async (itemId: string) => {
+    if (!guardProAction('Hapus Master SKU Barang')) return;
+    setDeletingItemId(itemId);
+    try {
+      await deleteInventoryItem(itemId);
+      setConfirmDeleteItemId(null);
+      if (editingAlertItemId === itemId) {
+        setEditingAlertItemId(null);
+      }
+      if (selectedItemId === itemId) {
+        setSelectedItemId('');
+      }
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Gagal menghapus SKU.');
+    } finally {
+      setDeletingItemId(null);
     }
   };
 
@@ -419,10 +495,12 @@ export const InventoryManagementView: React.FC = () => {
         name: newName,
         unit: newUnit,
         defaultSellingPrice: newSellPrice,
-        reorderPoint: newReorder,
+        reorderPoint: Math.max(0, Number(newReorder) || 0),
       });
       setNewSku('');
       setNewName('');
+      setNewSellPrice(50000);
+      setNewReorder(0);
       setShowNewSku(false);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Gagal menambah SKU.');
@@ -472,13 +550,28 @@ export const InventoryManagementView: React.FC = () => {
           <div className="text-[11px] font-medium tracking-wide text-slate-500">Peringatan Stok Minimum</div>
           <div
             className={`mt-1.5 text-2xl font-semibold font-mono tabular-nums ${
-              lowStockCount > 0 ? 'text-amber-700' : 'text-emerald-700'
+              items.length === 0
+                ? 'text-slate-600'
+                : lowStockCount > 0
+                ? 'text-amber-700'
+                : 'text-emerald-700'
             }`}
           >
             {lowStockCount} SKU
           </div>
           <div className="mt-1 text-xs">
-            {lowStockCount > 0 ? (
+            {items.length === 0 ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setTab('stock');
+                  setShowNewSku(true);
+                }}
+                className="text-sky-700 hover:text-sky-900 font-medium underline underline-offset-2"
+              >
+                + Tambah SKU pertama
+              </button>
+            ) : lowStockCount > 0 ? (
               <button
                 type="button"
                 onClick={() => {
@@ -499,8 +592,8 @@ export const InventoryManagementView: React.FC = () => {
         </div>
       </div>
 
-      {/* Prominent Low-Stock Alert Strip */}
-      {alertSummaries.length > 0 && (
+      {/* Prominent Low-Stock Alert Strip — ONLY shown when real products trigger minStock > 0 */}
+      {items.length > 0 && lowStockCount > 0 && alertSummaries.length > 0 && (
         <section
           aria-label="Peringatan stok minimum"
           className="bg-amber-50 border border-amber-200 rounded-lg overflow-hidden no-print"
@@ -522,37 +615,148 @@ export const InventoryManagementView: React.FC = () => {
             </button>
           </div>
           <div className="divide-y divide-amber-200/70">
-            {alertSummaries.map((row) => (
-              <div
-                key={row.item.id}
-                className="px-5 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
-              >
-                <div className="min-w-0">
-                  <div className="text-sm font-medium text-slate-900 truncate">
-                    <span className="font-mono text-xs text-slate-600 mr-2">{row.item.sku}</span>
-                    {row.item.name}
-                  </div>
-                  <div className="mt-0.5 text-xs text-slate-700">
-                    <span className={row.status === 'OUT_OF_STOCK' ? 'text-red-700 font-semibold' : 'text-amber-800 font-semibold'}>
-                      {row.status === 'OUT_OF_STOCK' ? 'Habis' : 'Stok Menipis'}
-                    </span>
-                    {' · '}
-                    Sisa <span className="font-mono tabular-nums font-semibold">{row.currentStock}</span> {row.item.unit}
-                    {' · '}
-                    Batas min. <span className="font-mono tabular-nums">{row.item.reorderPoint}</span> {row.item.unit}
-                    {' · '}
-                    Kurang <span className="font-mono tabular-nums font-semibold text-red-700">{row.shortageQty}</span> {row.item.unit}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => quickOpenMovement(row.item.id, 'IN', Math.max(row.shortageQty + 10, 20))}
-                  className="px-3.5 py-1.5 text-xs font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded-md transition-colors whitespace-nowrap shrink-0 self-start sm:self-center"
+            {alertSummaries.map((row) => {
+              const isEditingAlert = editingAlertItemId === row.item.id;
+              const isConfirmingDelete = confirmDeleteItemId === row.item.id;
+              const alertDraftMin = editingMin[row.item.id] ?? String(row.item.reorderPoint);
+              const deleteCheck = canDeleteInventoryItem(row.item.id, batches, stockMovements);
+
+              return (
+                <div
+                  key={row.item.id}
+                  className="px-5 py-3.5 flex flex-col gap-3"
                 >
-                  + Restok Barang Masuk
-                </button>
-              </div>
-            ))}
+                  <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-sm font-medium text-slate-900 truncate">
+                        <span className="font-mono text-xs text-slate-600 mr-2">{row.item.sku}</span>
+                        {row.item.name}
+                      </div>
+                      <div className="mt-0.5 text-xs text-slate-700">
+                        <span className={row.status === 'OUT_OF_STOCK' ? 'text-red-700 font-semibold' : 'text-amber-800 font-semibold'}>
+                          {row.status === 'OUT_OF_STOCK' ? 'Habis' : 'Stok Menipis'}
+                        </span>
+                        {' · '}
+                        Sisa <span className="font-mono tabular-nums font-semibold">{row.currentStock}</span> {row.item.unit}
+                        {' · '}
+                        Batas min. <span className="font-mono tabular-nums">{row.item.reorderPoint}</span> {row.item.unit}
+                        {' · '}
+                        Kurang <span className="font-mono tabular-nums font-semibold text-red-700">{row.shortageQty}</span> {row.item.unit}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {canStockIn && (
+                        <button
+                          type="button"
+                          onClick={() => quickOpenMovement(row.item.id, 'IN', Math.max(row.shortageQty + 10, 20))}
+                          className="px-3 py-1.5 text-xs font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded-md transition-colors whitespace-nowrap"
+                        >
+                          + Restok Barang Masuk
+                        </button>
+                      )}
+
+                      {canEditMinStock && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setConfirmDeleteItemId(null);
+                            if (isEditingAlert) {
+                              setEditingAlertItemId(null);
+                            } else {
+                              setEditingMin((prev) => ({
+                                ...prev,
+                                [row.item.id]: String(row.item.reorderPoint),
+                              }));
+                              setEditingAlertItemId(row.item.id);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-amber-950 bg-white hover:bg-amber-100 border border-amber-300 rounded-md transition-colors whitespace-nowrap"
+                        >
+                          <Pencil className="w-3 h-3" />
+                          Ubah Batas Min.
+                        </button>
+                      )}
+
+                      {canDeleteSku && (isConfirmingDelete ? (
+                        <div className="inline-flex items-center gap-1.5 bg-white border border-red-300 rounded-md px-2 py-1">
+                          <span className="text-[11px] font-medium text-red-800">Hapus SKU?</span>
+                          <button
+                            type="button"
+                            disabled={deletingItemId === row.item.id}
+                            onClick={() => void handleDeleteSku(row.item.id)}
+                            className="px-2 py-0.5 text-[11px] font-semibold text-white bg-red-600 hover:bg-red-700 rounded disabled:opacity-50"
+                          >
+                            {deletingItemId === row.item.id ? 'Menghapus...' : 'Ya, Hapus'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteItemId(null)}
+                            className="px-1.5 py-0.5 text-[11px] font-medium text-slate-600 hover:text-slate-900"
+                          >
+                            Batal
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingAlertItemId(null);
+                            if (!deleteCheck.canDelete) {
+                              notify('info', deleteCheck.reason ?? 'SKU sudah memiliki mutasi stok.');
+                              return;
+                            }
+                            setConfirmDeleteItemId(row.item.id);
+                          }}
+                          title={deleteCheck.canDelete ? 'Hapus SKU ini' : deleteCheck.reason}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-red-700 bg-white hover:bg-red-50 border border-red-200 rounded-md transition-colors whitespace-nowrap"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          Hapus SKU
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {isEditingAlert && (
+                    <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-amber-200/80 text-xs">
+                      <label htmlFor={`alert-min-${row.item.id}`} className="font-medium text-amber-950">
+                        Batas Stok Min. ({row.item.unit}):
+                      </label>
+                      <input
+                        id={`alert-min-${row.item.id}`}
+                        type="number"
+                        min={0}
+                        step="any"
+                        value={alertDraftMin}
+                        onChange={(e) =>
+                          setEditingMin((prev) => ({ ...prev, [row.item.id]: e.target.value }))
+                        }
+                        className="w-24 px-2.5 py-1 text-xs font-mono tabular-nums border border-amber-300 rounded bg-white focus:outline-none focus:ring-2 focus:ring-amber-500"
+                      />
+                      <span className="text-[11px] text-amber-800">(Isi 0 untuk nonaktifkan peringatan)</span>
+                      <button
+                        type="button"
+                        disabled={savingItemId === row.item.id}
+                        onClick={() => void handleSaveMinStock(row.item.id, row.item.reorderPoint)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-white bg-sky-600 hover:bg-sky-700 rounded disabled:opacity-50"
+                      >
+                        <Save className="w-3 h-3" />
+                        Simpan
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingAlertItemId(null)}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-700 hover:text-slate-900"
+                      >
+                        <X className="w-3 h-3" />
+                        Batal
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
         </section>
       )}
@@ -562,6 +766,7 @@ export const InventoryManagementView: React.FC = () => {
         {(
           [
             { id: 'movement', label: 'Barang Masuk & Keluar' },
+            ...(canOpname ? [{ id: 'opname' as InventoryTab, label: 'Stok Opname' }] : []),
             { id: 'stock', label: `Daftar Stok & Minimum (${items.length})` },
             { id: 'mutations', label: 'Laporan Mutasi Stok Harian' },
           ] as Array<{ id: InventoryTab; label: string }>
@@ -583,6 +788,9 @@ export const InventoryManagementView: React.FC = () => {
           );
         })}
       </div>
+
+      {/* TAB: Stok Opname (Owner & Akuntan Only) */}
+      {tab === 'opname' && canOpname && <StockOpnamePanel />}
 
       {/* TAB 1: Barang Masuk & Keluar */}
       {tab === 'movement' && (
@@ -607,65 +815,89 @@ export const InventoryManagementView: React.FC = () => {
             </div>
 
             <form onSubmit={handleSubmitMovement} className="p-6 space-y-5">
+              <PeriodLockBanner lockedPeriod={findLockedPeriod(movementDate)} />
               {/* Direction Toggle */}
-              <div className="grid grid-cols-2 gap-2.5 p-1 bg-slate-100 rounded-md">
-                <button
-                  type="button"
-                  onClick={() => switchDirection('IN')}
-                  className={`flex items-center justify-center gap-2 py-2 text-xs font-semibold rounded transition-colors whitespace-nowrap ${
-                    direction === 'IN'
-                      ? 'bg-emerald-700 text-white shadow-sm'
-                      : 'text-slate-700 hover:text-slate-900'
-                  }`}
-                >
-                  <ArrowDownLeft className="w-4 h-4 shrink-0" />
-                  Barang Masuk (+)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => switchDirection('OUT')}
-                  className={`flex items-center justify-center gap-2 py-2 text-xs font-semibold rounded transition-colors whitespace-nowrap ${
-                    direction === 'OUT'
-                      ? 'bg-slate-900 text-white shadow-sm'
-                      : 'text-slate-700 hover:text-slate-900'
-                  }`}
-                >
-                  <ArrowUpRight className="w-4 h-4 shrink-0" />
-                  Barang Keluar (-)
-                </button>
-              </div>
+              {canStockIn ? (
+                <div className="grid grid-cols-2 gap-2.5 p-1 bg-slate-100 rounded-md">
+                  <button
+                    type="button"
+                    onClick={() => switchDirection('IN')}
+                    className={`flex items-center justify-center gap-2 py-2 text-xs font-semibold rounded transition-colors whitespace-nowrap ${
+                      direction === 'IN'
+                        ? 'bg-emerald-700 text-white shadow-sm'
+                        : 'text-slate-700 hover:text-slate-900'
+                    }`}
+                  >
+                    <ArrowDownLeft className="w-4 h-4 shrink-0" />
+                    Barang Masuk (+)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => switchDirection('OUT')}
+                    className={`flex items-center justify-center gap-2 py-2 text-xs font-semibold rounded transition-colors whitespace-nowrap ${
+                      direction === 'OUT'
+                        ? 'bg-slate-900 text-white shadow-sm'
+                        : 'text-slate-700 hover:text-slate-900'
+                    }`}
+                  >
+                    <ArrowUpRight className="w-4 h-4 shrink-0" />
+                    Barang Keluar (-)
+                  </button>
+                </div>
+              ) : (
+                <div className="px-3.5 py-2.5 text-xs bg-slate-100 border border-slate-200 rounded-md text-slate-700">
+                  Peran Kasir hanya dapat mencatat <strong>Barang Keluar (-)</strong> dan melihat daftar stok.
+                </div>
+              )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div className="sm:col-span-2">
                   <label htmlFor="mov-item" className="block text-xs font-medium text-slate-700 mb-1">
                     Pilih Barang (SKU)
                   </label>
-                  <select
-                    id="mov-item"
-                    value={activeItemId}
-                    onChange={(e) => {
-                      const nextId = e.target.value;
-                      setSelectedItemId(nextId);
-                      const sum = stockSummaries.find((s) => s.item.id === nextId);
-                      if (sum) {
-                        setUnitCost(
-                          sum.avgUnitCost > 0
-                            ? Math.round(sum.avgUnitCost)
-                            : Math.round(sum.item.defaultSellingPrice * 0.65),
+                  {items.length === 0 ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs bg-slate-50 border border-slate-200 rounded-md text-slate-600">
+                      <span>Belum ada master SKU terdaftar di entitas ini.</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTab('stock');
+                          setShowNewSku(true);
+                        }}
+                        className="inline-flex items-center gap-1 font-semibold text-sky-700 hover:text-sky-900"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        Tambah SKU Pertama
+                      </button>
+                    </div>
+                  ) : (
+                    <select
+                      id="mov-item"
+                      value={activeItemId}
+                      onChange={(e) => {
+                        const nextId = e.target.value;
+                        setSelectedItemId(nextId);
+                        const sum = stockSummaries.find((s) => s.item.id === nextId);
+                        if (sum) {
+                          setUnitCost(
+                            sum.avgUnitCost > 0
+                              ? Math.round(sum.avgUnitCost)
+                              : Math.round(sum.item.defaultSellingPrice * 0.65),
+                          );
+                        }
+                      }}
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-sky-500"
+                    >
+                      {items.map((item) => {
+                        const sum = stockSummaries.find((s) => s.item.id === item.id);
+                        return (
+                          <option key={item.id} value={item.id}>
+                            {item.sku} — {item.name} (Sisa: {sum?.currentStock ?? 0} {item.unit})
+                          </option>
                         );
-                      }
-                    }}
-                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-sky-500"
-                  >
-                    {items.map((item) => {
-                      const sum = stockSummaries.find((s) => s.item.id === item.id);
-                      return (
-                        <option key={item.id} value={item.id}>
-                          {item.sku} — {item.name} (Sisa: {sum?.currentStock ?? 0} {item.unit})
-                        </option>
-                      );
-                    })}
-                  </select>
+                      })}
+                    </select>
+                  )}
                 </div>
 
                 <div>
@@ -774,6 +1006,36 @@ export const InventoryManagementView: React.FC = () => {
                   </div>
                 )}
 
+                {direction === 'IN' && reason === 'PURCHASE' && postJournal && (
+                  <>
+                    <div>
+                      <label htmlFor="mov-supplier" className="block text-xs font-medium text-slate-700 mb-1">
+                        Nama Supplier (Opsional)
+                      </label>
+                      <input
+                        id="mov-supplier"
+                        type="text"
+                        placeholder="Contoh: PT Roastery Nusantara"
+                        value={counterpartyName}
+                        onChange={(e) => setCounterpartyName(e.target.value)}
+                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-sky-500"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="mov-due" className="block text-xs font-medium text-slate-700 mb-1">
+                        Tanggal Jatuh Tempo {paymentMethod === 'CREDIT' ? '(Utang 2101)' : '(Opsional)'}
+                      </label>
+                      <input
+                        id="mov-due"
+                        type="date"
+                        value={dueDate}
+                        onChange={(e) => setDueDate(e.target.value)}
+                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-sky-500"
+                      />
+                    </div>
+                  </>
+                )}
+
                 <div className="sm:col-span-2">
                   <label htmlFor="mov-notes" className="block text-xs font-medium text-slate-700 mb-1">
                     Catatan (Opsional)
@@ -844,7 +1106,7 @@ export const InventoryManagementView: React.FC = () => {
 
               <button
                 type="submit"
-                disabled={submitting || Boolean(movementPreview.error)}
+                disabled={submitting || Boolean(findLockedPeriod(movementDate)) || Boolean(movementPreview.error)}
                 className={`w-full sm:w-auto px-5 py-2.5 text-xs font-semibold text-white rounded-md transition-colors disabled:opacity-50 whitespace-nowrap ${
                   direction === 'IN'
                     ? 'bg-emerald-700 hover:bg-emerald-800'
@@ -948,14 +1210,16 @@ export const InventoryManagementView: React.FC = () => {
                   Perlu Restok ({alertSummaries.length})
                 </button>
               </div>
-              <button
-                type="button"
-                onClick={() => setShowNewSku((v) => !v)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-sky-600 hover:bg-sky-700 rounded-md whitespace-nowrap"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                Tambah SKU
-              </button>
+              {canCreateSku && (
+                <button
+                  type="button"
+                  onClick={() => setShowNewSku((v) => !v)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-sky-600 hover:bg-sky-700 rounded-md whitespace-nowrap"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Tambah SKU
+                </button>
+              )}
             </div>
           </div>
 
@@ -1008,12 +1272,16 @@ export const InventoryManagementView: React.FC = () => {
               </div>
               <div className="flex gap-2 items-end">
                 <div className="flex-1">
-                  <label className="block text-[11px] font-medium text-slate-600 mb-1">Min.</label>
+                  <label htmlFor="new-sku-min" className="block text-[11px] font-medium text-slate-600 mb-1">
+                    Batas Min. (0 = nonaktif)
+                  </label>
                   <input
+                    id="new-sku-min"
                     type="number"
                     min={0}
+                    placeholder="0"
                     value={newReorder}
-                    onChange={(e) => setNewReorder(Number(e.target.value))}
+                    onChange={(e) => setNewReorder(Math.max(0, Number(e.target.value) || 0))}
                     className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-md bg-white"
                   />
                 </div>
@@ -1028,88 +1296,99 @@ export const InventoryManagementView: React.FC = () => {
           )}
 
           {filteredStockRows.length === 0 ? (
-            <div className="p-10 text-center text-xs text-slate-500">
-              <Package className="w-6 h-6 mx-auto mb-2 text-slate-400" />
-              Tidak ada barang pada filter ini.
+            <div className="p-10 text-center text-xs text-slate-500 space-y-2">
+              <Package className="w-6 h-6 mx-auto text-slate-400" />
+              <div>
+                {items.length === 0
+                  ? 'Belum ada SKU/produk terdaftar pada akun ini. Klik "Tambah SKU" untuk menambahkan produk Anda.'
+                  : 'Tidak ada barang pada filter ini.'}
+              </div>
             </div>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs">
-                <thead>
-                  <tr className="border-b border-slate-200 bg-slate-50 text-slate-600 text-left">
-                    <th className="py-3 px-4 font-medium whitespace-nowrap">SKU</th>
-                    <th className="py-3 px-4 font-medium">Nama Barang</th>
-                    <th className="py-3 px-4 font-medium text-right whitespace-nowrap">Stok Tersedia</th>
-                    <th className="py-3 px-4 font-medium whitespace-nowrap">Batas Minimum</th>
-                    <th className="py-3 px-4 font-medium text-right whitespace-nowrap">Nilai FIFO</th>
-                    <th className="py-3 px-4 font-medium whitespace-nowrap">Status</th>
-                    <th className="py-3 px-4 font-medium text-right whitespace-nowrap">Aksi Cepat</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {filteredStockRows.map((row) => {
-                    const draftVal = editingMin[row.item.id] ?? String(row.item.reorderPoint);
-                    const isDirty = editingMin[row.item.id] !== undefined && Number(draftVal) !== row.item.reorderPoint;
-                    return (
-                      <tr key={row.item.id} className="hover:bg-slate-50">
-                        <td className="py-3 px-4 font-mono text-slate-600 whitespace-nowrap">
-                          {row.item.sku}
-                        </td>
-                        <td className="py-3 px-4">
-                          <div className="font-medium text-slate-900">{row.item.name}</div>
-                          <div className="text-[11px] text-slate-500 font-mono tabular-nums">
-                            Harga rata-rata: {formatIDR(row.avgUnitCost)} / {row.item.unit}
+            <>
+              {/* Mobile Responsive Cards */}
+              <div className="md:hidden divide-y divide-slate-200">
+                {filteredStockRows.map((row) => {
+                  const draftVal = editingMin[row.item.id] ?? String(row.item.reorderPoint);
+                  const isDirty =
+                    editingMin[row.item.id] !== undefined && Number(draftVal) !== row.item.reorderPoint;
+                  const isConfirmingDelete = confirmDeleteItemId === row.item.id;
+                  const deleteCheck = canDeleteInventoryItem(row.item.id, batches, stockMovements);
+
+                  return (
+                    <div key={row.item.id} className="p-4 space-y-3">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="font-mono text-[11px] text-slate-500">{row.item.sku}</div>
+                          <div className="text-sm font-semibold text-slate-900 truncate">
+                            {row.item.name}
                           </div>
-                        </td>
-                        <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-slate-900 whitespace-nowrap">
-                          {row.currentStock} {row.item.unit}
-                        </td>
-                        <td className="py-3 px-4 whitespace-nowrap">
-                          <div className="inline-flex items-center gap-1.5">
-                            <input
-                              type="number"
-                              min={0}
-                              step="any"
-                              aria-label={`Batas minimum ${row.item.sku}`}
-                              value={draftVal}
-                              onChange={(e) =>
-                                setEditingMin((prev) => ({
-                                  ...prev,
-                                  [row.item.id]: e.target.value,
-                                }))
-                              }
-                              className="w-20 px-2 py-1 text-xs font-mono tabular-nums border border-slate-300 rounded bg-white focus:outline-none focus:ring-2 focus:ring-sky-500"
-                            />
-                            {isDirty && (
-                              <button
-                                type="button"
-                                disabled={savingItemId === row.item.id}
-                                onClick={() => void handleSaveMinStock(row.item.id, row.item.reorderPoint)}
-                                aria-label={`Simpan batas minimum ${row.item.sku}`}
-                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-white bg-sky-600 hover:bg-sky-700 rounded"
-                              >
-                                <Save className="w-3 h-3" />
-                                Simpan
-                              </button>
-                            )}
+                        </div>
+                        <span
+                          className={`text-xs font-semibold shrink-0 ${
+                            row.status === 'OUT_OF_STOCK'
+                              ? 'text-red-700'
+                              : row.status === 'LOW_STOCK'
+                              ? 'text-amber-700'
+                              : 'text-emerald-700'
+                          }`}
+                        >
+                          {row.status === 'OUT_OF_STOCK'
+                            ? 'Habis'
+                            : row.status === 'LOW_STOCK'
+                            ? `Menipis (-${row.shortageQty})`
+                            : 'Aman'}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2 text-xs bg-slate-50 rounded-md p-2.5">
+                        <div>
+                          <div className="text-[11px] text-slate-500">Stok Tersedia</div>
+                          <div className="font-mono tabular-nums font-semibold text-slate-900">
+                            {row.currentStock} {row.item.unit}
                           </div>
-                        </td>
-                        <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-900 whitespace-nowrap">
-                          {formatIDR(row.fifoValue)}
-                        </td>
-                        <td className="py-3 px-4 whitespace-nowrap">
-                          {row.status === 'OUT_OF_STOCK' ? (
-                            <span className="font-semibold text-red-700">Habis</span>
-                          ) : row.status === 'LOW_STOCK' ? (
-                            <span className="font-semibold text-amber-700">
-                              Stok Menipis (-{row.shortageQty})
-                            </span>
-                          ) : (
-                            <span className="font-medium text-emerald-700">Aman</span>
+                        </div>
+                        <div>
+                          <div className="text-[11px] text-slate-500">Nilai FIFO</div>
+                          <div className="font-mono tabular-nums font-semibold text-slate-900">
+                            {formatIDR(row.fifoValue)}
+                          </div>
+                        </div>
+                      </div>
+
+                      {canEditMinStock && (
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <label htmlFor={`mob-min-${row.item.id}`} className="text-slate-600 font-medium">
+                            Ubah Batas Min.:
+                          </label>
+                          <input
+                            id={`mob-min-${row.item.id}`}
+                            type="number"
+                            min={0}
+                            step="any"
+                            value={draftVal}
+                            onChange={(e) =>
+                              setEditingMin((prev) => ({ ...prev, [row.item.id]: e.target.value }))
+                            }
+                            className="w-20 px-2 py-1 text-xs font-mono tabular-nums border border-slate-300 rounded bg-white"
+                          />
+                          {isDirty && (
+                            <button
+                              type="button"
+                              disabled={savingItemId === row.item.id}
+                              onClick={() => void handleSaveMinStock(row.item.id, row.item.reorderPoint)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-white bg-sky-600 hover:bg-sky-700 rounded"
+                            >
+                              <Save className="w-3 h-3" />
+                              Simpan
+                            </button>
                           )}
-                        </td>
-                        <td className="py-3 px-4 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center gap-2">
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                        <div className="inline-flex items-center gap-2">
+                          {canStockIn && (
                             <button
                               type="button"
                               onClick={() =>
@@ -1119,26 +1398,223 @@ export const InventoryManagementView: React.FC = () => {
                                   row.shortageQty > 0 ? row.shortageQty + 10 : 20,
                                 )
                               }
-                              className="text-xs font-medium text-emerald-700 hover:text-emerald-900"
+                              className="px-2.5 py-1 text-xs font-medium text-emerald-700 bg-emerald-50 hover:bg-emerald-100 rounded"
                             >
                               + Masuk
                             </button>
-                            <span className="text-slate-300">|</span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => quickOpenMovement(row.item.id, 'OUT', 1)}
+                            className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded"
+                          >
+                            - Keluar
+                          </button>
+                        </div>
+
+                        {canDeleteSku && (isConfirmingDelete ? (
+                          <div className="inline-flex items-center gap-1.5 bg-red-50 border border-red-200 rounded px-2 py-1">
+                            <span className="text-[11px] text-red-800">Hapus?</span>
                             <button
                               type="button"
-                              onClick={() => quickOpenMovement(row.item.id, 'OUT', 1)}
-                              className="text-xs font-medium text-slate-700 hover:text-slate-950"
+                              disabled={deletingItemId === row.item.id}
+                              onClick={() => void handleDeleteSku(row.item.id)}
+                              className="px-2 py-0.5 text-[11px] font-semibold text-white bg-red-600 hover:bg-red-700 rounded"
                             >
-                              - Keluar
+                              Ya, Hapus
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteItemId(null)}
+                              className="px-1.5 py-0.5 text-[11px] text-slate-600"
+                            >
+                              Batal
                             </button>
                           </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (!deleteCheck.canDelete) {
+                                notify('info', deleteCheck.reason ?? 'SKU sudah memiliki mutasi stok.');
+                                return;
+                              }
+                              setConfirmDeleteItemId(row.item.id);
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50 border border-red-200 rounded"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            Hapus SKU
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Desktop Table */}
+              <div className="hidden md:block overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50 text-slate-600 text-left">
+                      <th className="py-3 px-4 font-medium whitespace-nowrap">SKU</th>
+                      <th className="py-3 px-4 font-medium">Nama Barang</th>
+                      <th className="py-3 px-4 font-medium text-right whitespace-nowrap">Stok Tersedia</th>
+                      <th className="py-3 px-4 font-medium whitespace-nowrap">Ubah Batas Min.</th>
+                      <th className="py-3 px-4 font-medium text-right whitespace-nowrap">Nilai FIFO</th>
+                      <th className="py-3 px-4 font-medium whitespace-nowrap">Status</th>
+                      <th className="py-3 px-4 font-medium text-right whitespace-nowrap">Aksi &amp; Kelola</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {filteredStockRows.map((row) => {
+                      const draftVal = editingMin[row.item.id] ?? String(row.item.reorderPoint);
+                      const isDirty = editingMin[row.item.id] !== undefined && Number(draftVal) !== row.item.reorderPoint;
+                      const isConfirmingDelete = confirmDeleteItemId === row.item.id;
+                      const deleteCheck = canDeleteInventoryItem(row.item.id, batches, stockMovements);
+
+                      return (
+                        <tr key={row.item.id} className="hover:bg-slate-50">
+                          <td className="py-3 px-4 font-mono text-slate-600 whitespace-nowrap">
+                            {row.item.sku}
+                          </td>
+                          <td className="py-3 px-4">
+                            <div className="font-medium text-slate-900">{row.item.name}</div>
+                            <div className="text-[11px] text-slate-500 font-mono tabular-nums">
+                              Harga rata-rata: {formatIDR(row.avgUnitCost)} / {row.item.unit}
+                            </div>
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-slate-900 whitespace-nowrap">
+                            {row.currentStock} {row.item.unit}
+                          </td>
+                          <td className="py-3 px-4 whitespace-nowrap">
+                            {canEditMinStock ? (
+                              <div className="inline-flex items-center gap-1.5">
+                                <input
+                                  type="number"
+                                  min={0}
+                                  step="any"
+                                  aria-label={`Batas minimum ${row.item.sku}`}
+                                  value={draftVal}
+                                  onChange={(e) =>
+                                    setEditingMin((prev) => ({
+                                      ...prev,
+                                      [row.item.id]: e.target.value,
+                                    }))
+                                  }
+                                  className="w-20 px-2 py-1 text-xs font-mono tabular-nums border border-slate-300 rounded bg-white focus:outline-none focus:ring-2 focus:ring-sky-500"
+                                />
+                                {isDirty && (
+                                  <button
+                                    type="button"
+                                    disabled={savingItemId === row.item.id}
+                                    onClick={() => void handleSaveMinStock(row.item.id, row.item.reorderPoint)}
+                                    aria-label={`Simpan batas minimum ${row.item.sku}`}
+                                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-white bg-sky-600 hover:bg-sky-700 rounded"
+                                  >
+                                    <Save className="w-3 h-3" />
+                                    Simpan
+                                  </button>
+                                )}
+                              </div>
+                            ) : (
+                              <span className="font-mono tabular-nums text-slate-600">
+                                {row.item.reorderPoint} {row.item.unit}
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-900 whitespace-nowrap">
+                            {formatIDR(row.fifoValue)}
+                          </td>
+                          <td className="py-3 px-4 whitespace-nowrap">
+                            {row.status === 'OUT_OF_STOCK' ? (
+                              <span className="font-semibold text-red-700">Habis</span>
+                            ) : row.status === 'LOW_STOCK' ? (
+                              <span className="font-semibold text-amber-700">
+                                Stok Menipis (-{row.shortageQty})
+                              </span>
+                            ) : (
+                              <span className="font-medium text-emerald-700">Aman</span>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-2">
+                              {canStockIn && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      quickOpenMovement(
+                                        row.item.id,
+                                        'IN',
+                                        row.shortageQty > 0 ? row.shortageQty + 10 : 20,
+                                      )
+                                    }
+                                    className="text-xs font-medium text-emerald-700 hover:text-emerald-900"
+                                  >
+                                    + Masuk
+                                  </button>
+                                  <span className="text-slate-300">|</span>
+                                </>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => quickOpenMovement(row.item.id, 'OUT', 1)}
+                                className="text-xs font-medium text-slate-700 hover:text-slate-950"
+                              >
+                                - Keluar
+                              </button>
+                              {canDeleteSku && (
+                                <>
+                                  <span className="text-slate-300">|</span>
+                                  {isConfirmingDelete ? (
+                                    <span className="inline-flex items-center gap-1 bg-red-50 border border-red-200 rounded px-1.5 py-0.5">
+                                      <button
+                                        type="button"
+                                        disabled={deletingItemId === row.item.id}
+                                        onClick={() => void handleDeleteSku(row.item.id)}
+                                        className="text-[11px] font-semibold text-red-700 hover:text-red-900"
+                                      >
+                                        {deletingItemId === row.item.id ? 'Menghapus...' : 'Ya, Hapus'}
+                                      </button>
+                                      <span className="text-slate-300">/</span>
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmDeleteItemId(null)}
+                                        className="text-[11px] font-medium text-slate-600 hover:text-slate-900"
+                                      >
+                                        Batal
+                                      </button>
+                                    </span>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        if (!deleteCheck.canDelete) {
+                                          notify('info', deleteCheck.reason ?? 'SKU sudah memiliki mutasi stok.');
+                                          return;
+                                        }
+                                        setConfirmDeleteItemId(row.item.id);
+                                      }}
+                                      title={deleteCheck.canDelete ? `Hapus ${row.item.sku}` : deleteCheck.reason}
+                                      className="inline-flex items-center gap-1 text-xs font-medium text-red-700 hover:text-red-900"
+                                    >
+                                      <Trash2 className="w-3 h-3" />
+                                      Hapus SKU
+                                    </button>
+                                  )}
+                                </>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </>
           )}
           {hasMoreItems && (
             <div className="px-6 py-3 border-t border-slate-200 bg-slate-50 flex justify-center">
@@ -1170,7 +1646,32 @@ export const InventoryManagementView: React.FC = () => {
 
           {/* Filter & Action Toolbar */}
           <section className="bg-white border border-slate-200 rounded-lg p-5 no-print">
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[1fr_1fr_1.4fr_0.9fr_auto] gap-3 items-end">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[0.75fr_1fr_1fr_1.3fr_0.9fr_auto] gap-3 items-end">
+              <div>
+                <label htmlFor="mut-year" className="block text-xs font-medium text-slate-700 mb-1">
+                  Tahun Buku
+                </label>
+                <select
+                  id="mut-year"
+                  aria-label="Tahun buku mutasi stok"
+                  value={fiscalYear}
+                  onChange={(e) => {
+                    const nextYear = Number(e.target.value);
+                    setFiscalYear(nextYear);
+                    setStartDate(`${nextYear}-01-01`);
+                    setEndDate(`${nextYear}-12-31`);
+                    setRekapPage(1);
+                    setDetailPage(1);
+                  }}
+                  className="w-full px-3 py-2 text-xs font-mono font-semibold border border-slate-300 rounded-md bg-white"
+                >
+                  {availableFiscalYears.map((yr) => (
+                    <option key={yr} value={yr}>
+                      {yr}
+                    </option>
+                  ))}
+                </select>
+              </div>
               <div>
                 <label htmlFor="mut-start" className="block text-xs font-medium text-slate-700 mb-1">
                   Dari Tanggal

@@ -1,11 +1,13 @@
 import React from 'react';
 import {
+  ArrowLeftRight,
   BookOpen,
   Boxes,
   Building2,
   Calculator,
   Clock,
   FileBarChart2,
+  Landmark,
   LayoutDashboard,
   Lock,
   LogOut,
@@ -15,11 +17,14 @@ import {
   ShieldCheck,
   ShoppingCart,
   Split,
+  Users,
+  Wallet,
   X,
 } from 'lucide-react';
 import { VentureLedgerLogo } from './VentureLedgerLogo';
 import { type NavSection, useErp } from '../context/ErpContext';
 import { navigateToPath } from '../lib/legal-navigation';
+import { ROLE_LABELS, type UserRole, hasPermission } from '../shared/rbac';
 
 interface NavGroup {
   label: string;
@@ -39,12 +44,15 @@ const NAV_GROUPS: NavGroup[] = [
       { id: 'sales', title: 'Penjualan Stok (POS)', icon: ShoppingCart },
       { id: 'purchases', title: 'Pembelian Stok (FIFO)', icon: PackagePlus },
       { id: 'expenses', title: 'Catat Biaya & Lainnya', icon: Receipt },
+      { id: 'payables_receivables', title: 'Buku Utang & Piutang', icon: Wallet },
     ],
   },
   {
     label: 'Akuntansi (Auto-GL)',
     items: [
       { id: 'journals', title: 'Jurnal & Buku Besar', icon: BookOpen },
+      { id: 'fixed_assets', title: 'Aset Tetap & Penyusutan', icon: Landmark },
+      { id: 'bank_reconciliation', title: 'Rekonsiliasi Bank (CSV)', icon: ArrowLeftRight },
       { id: 'reports', title: 'Laporan Keuangan (SAK)', icon: FileBarChart2 },
     ],
   },
@@ -57,7 +65,10 @@ const NAV_GROUPS: NavGroup[] = [
   },
   {
     label: 'Pengaturan',
-    items: [{ id: 'settings', title: 'Profil & Entitas UMKM', icon: Building2 }],
+    items: [
+      { id: 'team', title: 'Manajemen Tim', icon: Users },
+      { id: 'settings', title: 'Profil & Entitas UMKM', icon: Building2 },
+    ],
   },
 ];
 
@@ -71,15 +82,30 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onCloseMobile }) =
     activeNav,
     setActiveNav,
     lowStockCount,
+    payablesReport,
+    receivablesReport,
     mode,
     user,
+    userRole,
+    isCompanyOwner,
+    demoPreviewRole,
+    setDemoPreviewRole,
     activeCompany,
     subscription,
     openPaywall,
+    openAuthModal,
     handleSignOut,
-    handleSignIn,
     resetDemoData,
   } = useErp();
+
+  const openSubLedgerCount = hasPermission(userRole, 'payables_receivables', 'view_payable')
+    ? payablesReport.openCount + receivablesReport.openCount
+    : receivablesReport.openCount;
+
+  const visibleNavGroups = NAV_GROUPS.map((group) => ({
+    ...group,
+    items: group.items.filter((item) => hasPermission(userRole, item.id, 'view')),
+  })).filter((group) => group.items.length > 0);
 
   const handleSelect = (id: NavSection) => {
     setActiveNav(id);
@@ -101,7 +127,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onCloseMobile }) =
       </div>
 
       <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-6" aria-label="Menu utama ERP">
-        {NAV_GROUPS.map((group) => (
+        {visibleNavGroups.map((group) => (
           <div key={group.label}>
             <div className="px-3 mb-2 text-[11px] font-medium tracking-wide text-slate-400">
               {group.label}
@@ -133,6 +159,16 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onCloseMobile }) =
                           {lowStockCount}!
                         </span>
                       )}
+                      {item.id === 'payables_receivables' && openSubLedgerCount > 0 && (
+                        <span
+                          aria-label={`${openSubLedgerCount} faktur utang dan piutang aktif`}
+                          className={`text-[11px] font-mono tabular-nums font-semibold shrink-0 ${
+                            active ? 'text-sky-100' : 'text-sky-300'
+                          }`}
+                        >
+                          {openSubLedgerCount}
+                        </span>
+                      )}
                     </button>
                   </li>
                 );
@@ -148,13 +184,29 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onCloseMobile }) =
             <div className="text-xs text-slate-400 leading-relaxed">
               Mode simulasi lokal · Data tidak dikirim ke server.
             </div>
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <label htmlFor="demo-role-select" className="text-slate-400 shrink-0">
+                Peran Demo:
+              </label>
+              <select
+                id="demo-role-select"
+                aria-label="Pilih peran simulasi demo"
+                value={demoPreviewRole}
+                onChange={(e) => setDemoPreviewRole(e.target.value as UserRole)}
+                className="px-2 py-1 text-xs font-medium bg-slate-800 text-slate-100 border border-slate-700 rounded"
+              >
+                <option value="owner">Owner</option>
+                <option value="akuntan">Akuntan</option>
+                <option value="kasir">Kasir</option>
+              </select>
+            </div>
             <div className="flex gap-2">
               <button
                 type="button"
-                onClick={handleSignIn}
+                onClick={() => openAuthModal('login')}
                 className="flex-1 px-3 py-2 text-xs font-medium bg-sky-600 hover:bg-sky-500 text-white rounded-md transition-colors whitespace-nowrap"
               >
-                Masuk Google
+                Masuk / Daftar
               </button>
               <button
                 type="button"
@@ -169,7 +221,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onCloseMobile }) =
           </>
         ) : (
           <div className="space-y-3">
-            {activeCompany && !subscription.loading && (
+            {isCompanyOwner && activeCompany && !subscription.loading && (
               <button
                 type="button"
                 onClick={() => {
@@ -207,8 +259,13 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onCloseMobile }) =
             )}
             <div className="flex items-center justify-between gap-2">
               <div className="min-w-0">
-                <div className="text-xs font-medium text-white truncate">
-                  {user?.displayName || 'Pengguna ERP'}
+                <div className="flex items-center gap-1.5">
+                  <span className="text-xs font-medium text-white truncate">
+                    {user?.displayName || 'Pengguna ERP'}
+                  </span>
+                  <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-slate-800 border border-slate-700 text-sky-300 rounded shrink-0">
+                    {ROLE_LABELS[userRole]}
+                  </span>
                 </div>
                 <div className="text-[11px] text-slate-400 truncate">{user?.email}</div>
               </div>

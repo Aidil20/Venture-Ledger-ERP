@@ -7,6 +7,11 @@ import {
   formatIDR,
   normalizeClosingRecord,
 } from '../shared/erp-engine';
+import {
+  formatCalkPercentage,
+  formatCalkUnits,
+  type CalkDocumentData,
+} from '../shared/calk-builder';
 import type {
   BalanceSheetReport,
   CashFlowStatementReport,
@@ -171,11 +176,379 @@ function triggerPdfDownload(doc: jsPDF, fileName: string): void {
   doc.save(fileName);
 }
 
+function appendCalkAppendixToPdf(doc: JsPdfWithAutoTable, calk: CalkDocumentData): void {
+  doc.addPage();
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const pageHeight = doc.internal.pageSize.getHeight();
+  const margin = 14;
+  const contentWidth = pageWidth - margin * 2;
+
+  let y = 16;
+
+  const ensureSpace = (neededMm: number) => {
+    if (y > pageHeight - neededMm) {
+      doc.addPage();
+      y = 16;
+    }
+  };
+
+  const drawSectionHeading = (text: string) => {
+    ensureSpace(22);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9.5);
+    doc.setTextColor(...BRAND_SLATE);
+    doc.text(text, margin, y);
+    y += 1.8;
+    doc.setDrawColor(...BORDER_COLOR);
+    doc.setLineWidth(0.3);
+    doc.line(margin, y, pageWidth - margin, y);
+    y += 4;
+  };
+
+  const drawParagraph = (text: string, opts?: { italic?: boolean; size?: number; color?: [number, number, number] }) => {
+    const size = opts?.size ?? 8.2;
+    doc.setFont('helvetica', opts?.italic ? 'italic' : 'normal');
+    doc.setFontSize(size);
+    doc.setTextColor(...(opts?.color ?? BRAND_SLATE));
+    const lines = doc.splitTextToSize(text, contentWidth) as string[];
+    const needed = lines.length * (size * 0.48) + 3;
+    ensureSpace(needed);
+    doc.text(lines, margin, y);
+    y += lines.length * (size * 0.48) + 3;
+  };
+
+  // Formal CALK Title Header
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.5);
+  doc.setTextColor(...TEXT_MUTED);
+  doc.text(calk.companyName.toUpperCase(), pageWidth / 2, y, { align: 'center' });
+  y += 5;
+
+  doc.setFontSize(12);
+  doc.setTextColor(...BRAND_SLATE);
+  doc.text(calk.title, pageWidth / 2, y, { align: 'center' });
+  y += 4.6;
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.2);
+  doc.setTextColor(...BRAND_SLATE);
+  doc.text(
+    `Periode ${calk.periodLabel} (${calk.periodRange}) · Standar ${calk.standardLabel}`,
+    pageWidth / 2,
+    y,
+    { align: 'center' },
+  );
+  y += 4;
+
+  doc.setFont('helvetica', 'italic');
+  doc.setFontSize(7.6);
+  doc.setTextColor(...TEXT_MUTED);
+  doc.text(calk.currencyNote, pageWidth / 2, y, { align: 'center' });
+  y += 3;
+
+  doc.setDrawColor(...BRAND_SLATE);
+  doc.setLineWidth(0.5);
+  doc.line(margin, y, pageWidth - margin, y);
+  y += 6;
+
+  // 1. Informasi Umum Entitas
+  drawSectionHeading('1. Informasi Umum Entitas');
+  autoTable(doc, {
+    startY: y,
+    body: calk.entityRows.map((r) => [r.label, r.value]),
+    theme: 'plain',
+    styles: {
+      font: 'helvetica',
+      fontSize: 8.2,
+      cellPadding: { top: 1.4, right: 2, bottom: 1.4, left: 2 },
+      textColor: BRAND_SLATE,
+    },
+    columnStyles: {
+      0: { cellWidth: 46, fontStyle: 'bold', textColor: TEXT_MUTED },
+      1: { cellWidth: contentWidth - 46 },
+    },
+    margin: { left: margin, right: margin },
+  });
+  y = (doc.lastAutoTable?.finalY ?? y) + 5;
+
+  // 2. Dasar Penyusunan & Kebijakan Akuntansi Signifikan
+  drawSectionHeading('2. Dasar Penyusunan & Kebijakan Akuntansi Signifikan');
+  calk.policies.forEach((p, idx) => {
+    drawParagraph(`2.${idx + 1} ${p.title}. ${p.description}`, { size: 8 });
+  });
+  y += 1.5;
+
+  // 3. Rincian Kas dan Bank
+  drawSectionHeading('3. Rincian Kas dan Bank (Akun 1101 / 1102)');
+  if (calk.cashAndBankEmptyNote) {
+    drawParagraph(calk.cashAndBankEmptyNote, { italic: true, color: TEXT_MUTED });
+  } else {
+    autoTable(doc, {
+      startY: y,
+      head: [['Kode', 'Akun Kas / Bank', 'Saldo Awal', 'Mutasi Periode', 'Saldo Akhir']],
+      body: calk.cashAndBankRows.map((r) => [
+        r.code,
+        r.name,
+        formatIDR(r.openingBalance),
+        formatIDR(r.netChange, true),
+        formatIDR(r.endingBalance),
+      ]),
+      foot: [['', `Total Kas dan Bank per ${calk.asOfDate}`, '', '', formatIDR(calk.totalCashAndBank)]],
+      theme: 'grid',
+      styles: { font: 'helvetica', fontSize: 7.8, cellPadding: 2, lineColor: BORDER_COLOR, lineWidth: 0.2, textColor: BRAND_SLATE },
+      headStyles: { fillColor: BRAND_SLATE, textColor: [255, 255, 255], fontStyle: 'bold' },
+      footStyles: { fillColor: TOTAL_BG, textColor: BRAND_SLATE, fontStyle: 'bold' },
+      alternateRowStyles: { fillColor: SURFACE_ALT },
+      columnStyles: {
+        0: { cellWidth: 16 },
+        2: { cellWidth: 34, halign: 'right' },
+        3: { cellWidth: 34, halign: 'right' },
+        4: { cellWidth: 34, halign: 'right' },
+      },
+      didParseCell(data) {
+        if (data.section === 'foot' && data.column.index === 4) data.cell.styles.halign = 'right';
+      },
+      margin: { left: margin, right: margin },
+    });
+    y = (doc.lastAutoTable?.finalY ?? y) + 5;
+  }
+
+  // 4. Rincian Piutang Usaha
+  drawSectionHeading('4. Rincian Piutang Usaha (Akun 1201)');
+  if (calk.receivablesEmptyNote) {
+    drawParagraph(calk.receivablesEmptyNote, { italic: true, color: TEXT_MUTED });
+  } else {
+    autoTable(doc, {
+      startY: y,
+      body: [
+        [`Saldo Piutang Usaha per ${calk.asOfDate}`, formatIDR(calk.receivablesBalance)],
+        ['Jumlah Faktur Penjualan Belum Lunas', `${calk.receivablesUnpaidCount} faktur`],
+      ],
+      theme: 'grid',
+      styles: { font: 'helvetica', fontSize: 8, cellPadding: 2, lineColor: BORDER_COLOR, lineWidth: 0.2, textColor: BRAND_SLATE },
+      columnStyles: { 1: { cellWidth: 48, halign: 'right', fontStyle: 'bold' } },
+      margin: { left: margin, right: margin },
+    });
+    y = (doc.lastAutoTable?.finalY ?? y) + 5;
+  }
+
+  // 5. Rincian Persediaan Barang Dagang
+  drawSectionHeading('5. Rincian Persediaan Barang Dagang (Akun 1301)');
+  if (calk.inventoryEmptyNote) {
+    drawParagraph(calk.inventoryEmptyNote, { italic: true, color: TEXT_MUTED });
+  } else {
+    autoTable(doc, {
+      startY: y,
+      body: [
+        [`Nilai Persediaan Barang Dagang (Metode FIFO) per ${calk.asOfDate}`, formatIDR(calk.inventoryGlBalance)],
+        ['Jumlah SKU Aktif Terdaftar', `${calk.inventoryRegisteredSkuCount} SKU`],
+        ['Total Unit Fisik Tersedia (Saat Ini)', `${formatCalkUnits(calk.inventoryTotalUnits)} unit`],
+        ['Jumlah Lapisan (Layer) FIFO Aktif', `${calk.inventoryActiveBatchCount} lapisan`],
+      ],
+      theme: 'grid',
+      styles: { font: 'helvetica', fontSize: 8, cellPadding: 2, lineColor: BORDER_COLOR, lineWidth: 0.2, textColor: BRAND_SLATE },
+      columnStyles: { 1: { cellWidth: 48, halign: 'right', fontStyle: 'bold' } },
+      margin: { left: margin, right: margin },
+    });
+    y = (doc.lastAutoTable?.finalY ?? y) + 2;
+    if (calk.inventoryIsCurrentSnapshotDifferent) {
+      drawParagraph(
+        `Nilai buku sesuai Neraca per ${calk.asOfDate}. Valuasi lapisan FIFO aktif saat ini sebesar ${formatIDR(calk.inventoryCurrentFifoValue)} disajikan sebagai informasi stok terkini.`,
+        { italic: true, size: 7.4, color: TEXT_MUTED },
+      );
+    } else {
+      y += 3;
+    }
+  }
+
+  // 6. Rincian Aset Tetap & Akumulasi Penyusutan
+  drawSectionHeading('6. Rincian Aset Tetap & Akumulasi Penyusutan (Akun 1501 / 1502)');
+  if (calk.fixedAssetEmptyNote) {
+    drawParagraph(calk.fixedAssetEmptyNote, { italic: true, color: TEXT_MUTED });
+  } else {
+    autoTable(doc, {
+      startY: y,
+      body: [
+        [`Harga Perolehan Aset Tetap Bruto (Akun 1501) per ${calk.asOfDate}`, formatIDR(calk.fixedAssetGrossBalance)],
+        ['Akumulasi Penyusutan Aset Tetap (Akun 1502)', formatIDR(-calk.fixedAssetAccumDepBalance)],
+        ['Nilai Buku Bersih Aset Tetap', formatIDR(calk.fixedAssetNetBookValue)],
+        ['Beban Penyusutan Periode Berjalan (Akun 6105)', formatIDR(calk.fixedAssetDepreciationExpensePeriod)],
+      ],
+      theme: 'grid',
+      styles: { font: 'helvetica', fontSize: 8, cellPadding: 2, lineColor: BORDER_COLOR, lineWidth: 0.2, textColor: BRAND_SLATE },
+      columnStyles: { 1: { cellWidth: 48, halign: 'right', fontStyle: 'bold' } },
+      margin: { left: margin, right: margin },
+    });
+    y = (doc.lastAutoTable?.finalY ?? y) + 3.5;
+
+    if (calk.fixedAssetRows.length > 0) {
+      autoTable(doc, {
+        startY: y,
+        head: [['Nama Aset', 'Kategori', 'Tgl Perolehan', 'Perolehan', 'Akumulasi', 'Nilai Buku']],
+        body: calk.fixedAssetRows.map((a) => [
+          a.assetName,
+          a.categoryLabel,
+          a.acquisitionDate,
+          formatIDR(a.acquisitionCost),
+          formatIDR(a.accumulatedDepreciation),
+          formatIDR(a.netBookValue),
+        ]),
+        theme: 'grid',
+        styles: { font: 'helvetica', fontSize: 7.4, cellPadding: 1.8, lineColor: BORDER_COLOR, lineWidth: 0.2, textColor: BRAND_SLATE },
+        headStyles: { fillColor: BRAND_SLATE, textColor: [255, 255, 255], fontStyle: 'bold' },
+        alternateRowStyles: { fillColor: SURFACE_ALT },
+        columnStyles: {
+          2: { cellWidth: 22 },
+          3: { cellWidth: 28, halign: 'right' },
+          4: { cellWidth: 26, halign: 'right' },
+          5: { cellWidth: 28, halign: 'right' },
+        },
+        margin: { left: margin, right: margin },
+      });
+      y = (doc.lastAutoTable?.finalY ?? y) + 5;
+    } else {
+      y += 1.5;
+    }
+  }
+
+  // 7. Rincian Utang Usaha
+  drawSectionHeading('7. Rincian Utang Usaha (Akun 2101)');
+  if (calk.payablesEmptyNote) {
+    drawParagraph(calk.payablesEmptyNote, { italic: true, color: TEXT_MUTED });
+  } else {
+    autoTable(doc, {
+      startY: y,
+      body: [
+        [`Saldo Utang Usaha Supplier per ${calk.asOfDate}`, formatIDR(calk.payablesBalance)],
+        ['Jumlah Tagihan Pembelian Belum Lunas', `${calk.payablesUnpaidCount} tagihan`],
+      ],
+      theme: 'grid',
+      styles: { font: 'helvetica', fontSize: 8, cellPadding: 2, lineColor: BORDER_COLOR, lineWidth: 0.2, textColor: BRAND_SLATE },
+      columnStyles: { 1: { cellWidth: 48, halign: 'right', fontStyle: 'bold' } },
+      margin: { left: margin, right: margin },
+    });
+    y = (doc.lastAutoTable?.finalY ?? y) + 5;
+  }
+
+  // 8. Modal & Struktur Kepemilikan
+  drawSectionHeading('8. Modal & Struktur Kepemilikan (Akun 3101)');
+  if (calk.ownerRows.length === 0) {
+    drawParagraph(
+      `Saldo Modal Disetor per ${calk.asOfDate}: ${formatIDR(calk.capitalGlBalance)}. Belum ada rincian pemilik terdaftar.`,
+      { italic: true, color: TEXT_MUTED },
+    );
+  } else {
+    autoTable(doc, {
+      startY: y,
+      head: [['Nama Pemilik / Sekutu', 'Peran', 'Modal Disetor (Rp)', 'Porsi (%)']],
+      body: calk.ownerRows.map((o) => [
+        o.ownerName,
+        o.role,
+        formatIDR(o.capitalContribution),
+        formatCalkPercentage(o.ownershipPercentage),
+      ]),
+      foot: [[
+        `Total (Neraca 3101: ${formatIDR(calk.capitalGlBalance)})`,
+        '',
+        formatIDR(calk.totalOwnerCapital),
+        formatCalkPercentage(calk.capitalTotalPct),
+      ]],
+      theme: 'grid',
+      styles: { font: 'helvetica', fontSize: 7.8, cellPadding: 2, lineColor: BORDER_COLOR, lineWidth: 0.2, textColor: BRAND_SLATE },
+      headStyles: { fillColor: BRAND_SLATE, textColor: [255, 255, 255], fontStyle: 'bold' },
+      footStyles: { fillColor: TOTAL_BG, textColor: BRAND_SLATE, fontStyle: 'bold' },
+      alternateRowStyles: { fillColor: SURFACE_ALT },
+      columnStyles: {
+        2: { cellWidth: 40, halign: 'right' },
+        3: { cellWidth: 24, halign: 'right' },
+      },
+      didParseCell(data) {
+        if (data.section === 'foot' && (data.column.index === 2 || data.column.index === 3)) {
+          data.cell.styles.halign = 'right';
+        }
+      },
+      margin: { left: margin, right: margin },
+    });
+    y = (doc.lastAutoTable?.finalY ?? y) + 5;
+  }
+
+  // 8. Rincian Pendapatan, HPP, dan Beban Operasional
+  drawSectionHeading(calk.pnlSectionHeading);
+  const pnlBody = [
+    ...calk.revenueRows.map((r) => [r.reportCode, r.lineItem, 'Pendapatan', formatIDR(r.amount)]),
+    ...calk.cogsRows.map((r) => [r.reportCode, r.lineItem, 'HPP', formatIDR(-r.amount)]),
+    ...calk.expenseRows.map((r) => [r.reportCode, r.lineItem, 'Beban Ops.', formatIDR(-r.amount)]),
+  ];
+  autoTable(doc, {
+    startY: y,
+    head: [['Kode', 'Uraian Pos', 'Kelompok', 'Nominal (Rp)']],
+    body:
+      pnlBody.length > 0
+        ? pnlBody
+        : [['-', 'Tidak terdapat mutasi pendapatan, HPP, maupun beban operasional pada periode ini.', '-', formatIDR(0)]],
+    foot: [
+      ['', `Laba Kotor (Pendapatan ${formatIDR(calk.totalRevenue)} - HPP ${formatIDR(calk.totalCogs)})`, '', formatIDR(calk.grossProfit)],
+      ['', 'Laba Bersih Komersial Sebelum Pajak', '', formatIDR(calk.netProfitBeforeTax)],
+    ],
+    theme: 'grid',
+    styles: { font: 'helvetica', fontSize: 7.8, cellPadding: 2, lineColor: BORDER_COLOR, lineWidth: 0.2, textColor: BRAND_SLATE },
+    headStyles: { fillColor: BRAND_SLATE, textColor: [255, 255, 255], fontStyle: 'bold' },
+    footStyles: { fillColor: TOTAL_BG, textColor: BRAND_SLATE, fontStyle: 'bold' },
+    alternateRowStyles: { fillColor: SURFACE_ALT },
+    columnStyles: {
+      0: { cellWidth: 16 },
+      2: { cellWidth: 26 },
+      3: { cellWidth: 40, halign: 'right' },
+    },
+    didParseCell(data) {
+      if (data.section === 'foot' && data.column.index === 3) data.cell.styles.halign = 'right';
+    },
+    margin: { left: margin, right: margin },
+  });
+  y = (doc.lastAutoTable?.finalY ?? y) + 5;
+
+  // 10. Catatan Tambahan
+  drawSectionHeading('10. Catatan Tambahan & Peristiwa Setelah Periode Pelaporan');
+  drawParagraph(calk.additionalNotes, { size: 8 });
+  y += 2;
+
+  // Blok Penandatanganan & Disclaimer
+  ensureSpace(44);
+  const sigX = pageWidth - margin - 62;
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.2);
+  doc.setTextColor(...BRAND_SLATE);
+  doc.text(calk.signDateLine, sigX + 31, y + 3, { align: 'center' });
+  doc.setTextColor(...TEXT_MUTED);
+  doc.text(calk.companyName, sigX + 31, y + 7.5, { align: 'center' });
+
+  doc.setDrawColor(...TEXT_MUTED);
+  doc.setLineWidth(0.3);
+  doc.line(sigX, y + 23, sigX + 62, y + 23);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setTextColor(...BRAND_SLATE);
+  doc.text(calk.signName, sigX + 31, y + 27.5, { align: 'center' });
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.6);
+  doc.setTextColor(...TEXT_MUTED);
+  doc.text(calk.signRole, sigX + 31, y + 31.5, { align: 'center' });
+  y += 37;
+
+  ensureSpace(16);
+  doc.setDrawColor(...BORDER_COLOR);
+  doc.setLineWidth(0.25);
+  doc.line(margin, y, pageWidth - margin, y);
+  y += 3.5;
+  drawParagraph(calk.disclaimer, { italic: true, size: 7.2, color: TEXT_MUTED });
+}
+
 export function downloadIncomeStatementPdf(
   company: CompanyProfile,
   report: IncomeStatementReport,
   fiscalYear: number,
   periodInfo?: Pick<ResolvedReportPeriod, 'label' | 'startDate' | 'endDate' | 'periodSlug'>,
+  calkData?: CalkDocumentData,
 ): void {
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' }) as JsPdfWithAutoTable;
   const standardLabel = report.standard.replace('_', ' ');
@@ -248,6 +621,9 @@ export function downloadIncomeStatementPdf(
     },
   });
 
+  if (calkData) {
+    appendCalkAppendixToPdf(doc, calkData);
+  }
   drawPageFooters(doc, `${company.name} | Laporan Laba Rugi ${periodLabel} (${standardLabel})`);
   triggerPdfDownload(
     doc,
@@ -259,6 +635,7 @@ export function downloadBalanceSheetPdf(
   company: CompanyProfile,
   report: BalanceSheetReport,
   periodInfo?: Pick<ResolvedReportPeriod, 'label' | 'startDate' | 'endDate' | 'periodSlug'>,
+  calkData?: CalkDocumentData,
 ): void {
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' }) as JsPdfWithAutoTable;
   const standardLabel = report.standard.replace('_', ' ');
@@ -391,6 +768,9 @@ export function downloadBalanceSheetPdf(
     },
   });
 
+  if (calkData) {
+    appendCalkAppendixToPdf(doc, calkData);
+  }
   drawPageFooters(doc, `${company.name} | Neraca ${periodLabel} per ${report.asOfDate} (${standardLabel})`);
   triggerPdfDownload(
     doc,
@@ -402,6 +782,7 @@ export function downloadCashFlowStatementPdf(
   company: CompanyProfile,
   report: CashFlowStatementReport,
   periodInfo?: Pick<ResolvedReportPeriod, 'label' | 'startDate' | 'endDate' | 'periodSlug'>,
+  calkData?: CalkDocumentData,
 ): void {
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' }) as JsPdfWithAutoTable;
   const standardLabel = report.standard.replace('_', ' ');
@@ -588,6 +969,9 @@ export function downloadCashFlowStatementPdf(
     },
   });
 
+  if (calkData) {
+    appendCalkAppendixToPdf(doc, calkData);
+  }
   drawPageFooters(
     doc,
     `${company.name} | Laporan Arus Kas & Setara Kas ${periodLabel} (${standardLabel})`,

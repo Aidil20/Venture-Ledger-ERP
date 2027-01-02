@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CalendarRange, CheckCircle2, FileDown, Search } from 'lucide-react';
+import { CalendarRange, CheckCircle2, FileDown, Printer, Search, SlidersHorizontal } from 'lucide-react';
 import { useErp } from '../../context/ErpContext';
 import type { FirestoreCursor } from '../../lib/firestore-service';
 import {
@@ -20,8 +20,16 @@ import {
   paginateItems,
   resolveReportPeriod,
 } from '../../shared/erp-engine';
+import {
+  buildCalkDocumentData,
+  extractCalkCustomFields,
+  type CalkCustomFields,
+} from '../../shared/calk-builder';
 import type { CashFlowStatementLine, JournalEntry, ReportPeriodType } from '../../shared/erp-types';
+import { CalkEditModal } from '../CalkEditModal';
+import { CalkReportSection } from '../CalkReportSection';
 import { PaginationBar } from '../PaginationBar';
+import { PeriodLockPanel } from '../PeriodLockPanel';
 import { FinancialRatioCards } from './FinancialRatioCards';
 
 export const JournalLedgerView: React.FC = () => {
@@ -142,6 +150,7 @@ export const JournalLedgerView: React.FC = () => {
       return (
         j.referenceNo.toLowerCase().includes(q) ||
         j.description.toLowerCase().includes(q) ||
+        (j.counterpartyName ?? '').toLowerCase().includes(q) ||
         j.lines.some((l) => l.accountCode.includes(q) || l.accountName.toLowerCase().includes(q))
       );
     });
@@ -215,6 +224,13 @@ export const JournalLedgerView: React.FC = () => {
               <option value="PURCHASE">Pembelian</option>
               <option value="EXPENSE">Biaya</option>
               <option value="OTHER_INCOME">Pendapatan Lain</option>
+              <option value="AP_PAYMENT">Pembayaran Utang (2101)</option>
+              <option value="AR_PAYMENT">Pelunasan Piutang (1201)</option>
+              <option value="OPNAME">Stok Opname</option>
+              <option value="SALES_RETURN">Retur Penjualan</option>
+              <option value="PURCHASE_RETURN">Retur Pembelian</option>
+              <option value="FIXED_ASSET">Perolehan Aset Tetap</option>
+              <option value="DEPRECIATION">Penyusutan Aset Tetap</option>
               <option value="OPENING">Saldo Awal</option>
               <option value="CLOSING">Tutup Buku</option>
             </select>
@@ -267,7 +283,8 @@ export const JournalLedgerView: React.FC = () => {
                       {Math.abs(sumD - sumK) < 1 ? 'Seimbang' : 'Cek Selisih'}
                     </span>
                   </div>
-                  <div className="overflow-x-auto">
+                  {/* Desktop table view */}
+                  <div className="hidden sm:block overflow-x-auto">
                     <table className="w-full text-xs">
                       <thead>
                         <tr className="border-b border-slate-100 text-slate-500 text-left">
@@ -294,6 +311,34 @@ export const JournalLedgerView: React.FC = () => {
                         ))}
                       </tbody>
                     </table>
+                  </div>
+
+                  {/* Mobile 2-column card layout so Kredit (Rp) never clips */}
+                  <div className="sm:hidden divide-y divide-slate-100">
+                    {j.lines.map((l) => (
+                      <div key={l.id} className="px-4 py-2.5 space-y-1.5 text-xs">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="font-medium text-slate-900 leading-snug">
+                            <span className="font-mono text-slate-500 mr-1.5">{l.accountCode}</span>
+                            {l.accountName}
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-2 gap-3 pt-0.5">
+                          <div>
+                            <div className="text-[10px] text-slate-500">Debit (Rp)</div>
+                            <div className="font-mono tabular-nums text-slate-900 font-medium">
+                              {l.debit > 0 ? formatIDR(l.debit) : '—'}
+                            </div>
+                          </div>
+                          <div className="text-right">
+                            <div className="text-[10px] text-slate-500">Kredit (Rp)</div>
+                            <div className="font-mono tabular-nums text-slate-900 font-medium">
+                              {l.credit > 0 ? formatIDR(l.credit) : '—'}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 </article>
               );
@@ -368,9 +413,19 @@ export const FinancialReportsView: React.FC = () => {
     activeCompany,
     accounts,
     journals,
+    items,
+    batches,
+    fixedAssets,
+    effectiveOwners,
+    payablesReport,
+    receivablesReport,
+    isCompanyOwner,
+    updateCompany,
     standardOverride,
     setStandardOverride,
     fiscalYear,
+    setFiscalYear,
+    availableFiscalYears,
     guardProAction,
     notify,
   } = useErp();
@@ -381,6 +436,9 @@ export const FinancialReportsView: React.FC = () => {
   const [selectedQuarter, setSelectedQuarter] = useState<1 | 2 | 3 | 4>(
     () => Math.min(4, Math.max(1, Math.ceil((new Date().getMonth() + 1) / 3))) as 1 | 2 | 3 | 4,
   );
+  const [includeCalk, setIncludeCalk] = useState<boolean>(true);
+  const [calkModalOpen, setCalkModalOpen] = useState<boolean>(false);
+  const [sessionCalkOverride, setSessionCalkOverride] = useState<Partial<CalkCustomFields> | null>(null);
 
   const effectiveStandard = standardOverride ?? activeCompany?.accountingStandard ?? 'SAK_EP';
 
@@ -433,19 +491,98 @@ export const FinancialReportsView: React.FC = () => {
     });
   }, [activeCompany, accounts, journals, effectiveStandard, incomeStatement, balanceSheet]);
 
+  const calkData = useMemo(() => {
+    if (!activeCompany || !incomeStatement || !balanceSheet || !cashFlowStatement) return null;
+    return buildCalkDocumentData({
+      company: activeCompany,
+      standard: effectiveStandard,
+      period: {
+        label: resolvedPeriod.label,
+        startDate: resolvedPeriod.startDate,
+        endDate: resolvedPeriod.endDate,
+        fiscalYear,
+      },
+      accounts,
+      incomeStatement,
+      balanceSheet,
+      cashFlowStatement,
+      items,
+      batches,
+      fixedAssets,
+      owners: effectiveOwners,
+      journals,
+      payablesReport,
+      receivablesReport,
+      customOverrides: sessionCalkOverride ?? undefined,
+    });
+  }, [
+    activeCompany,
+    effectiveStandard,
+    resolvedPeriod,
+    fiscalYear,
+    incomeStatement,
+    balanceSheet,
+    cashFlowStatement,
+    items,
+    batches,
+    fixedAssets,
+    effectiveOwners,
+    journals,
+    payablesReport,
+    receivablesReport,
+    sessionCalkOverride,
+  ]);
+
+  const initialCalkFields = useMemo<CalkCustomFields>(() => {
+    const base = extractCalkCustomFields(activeCompany);
+    return {
+      businessSector: sessionCalkOverride?.businessSector ?? base.businessSector,
+      calkAdditionalNotes: sessionCalkOverride?.calkAdditionalNotes ?? base.calkAdditionalNotes,
+      calkSignCity: sessionCalkOverride?.calkSignCity ?? base.calkSignCity,
+      calkSignName: sessionCalkOverride?.calkSignName ?? base.calkSignName,
+      calkSignRole: sessionCalkOverride?.calkSignRole ?? base.calkSignRole,
+    };
+  }, [activeCompany, sessionCalkOverride]);
+
+  const handleSaveCalkNotes = async (values: CalkCustomFields) => {
+    if (isCompanyOwner) {
+      await updateCompany(values);
+      setSessionCalkOverride(null);
+      return;
+    }
+    setSessionCalkOverride(values);
+    notify('success', 'Catatan CALK diterapkan untuk sesi cetak dan ekspor PDF ini.');
+  };
+
+  const handlePrintReport = () => {
+    if (!activeCompany) return;
+    if (!guardProAction('Cetak Laporan Keuangan')) return;
+    window.print();
+  };
+
   const handleDownloadPdf = () => {
     if (!activeCompany) return;
     if (!guardProAction('Unduh Laporan Keuangan (PDF)')) return;
+    const calkArg = includeCalk && calkData ? calkData : undefined;
     try {
       if (reportTab === 'income' && incomeStatement) {
-        downloadIncomeStatementPdf(activeCompany, incomeStatement, fiscalYear, resolvedPeriod);
-        notify('success', `Laporan Laba Rugi (${resolvedPeriod.label}) berhasil diunduh.`);
+        downloadIncomeStatementPdf(activeCompany, incomeStatement, fiscalYear, resolvedPeriod, calkArg);
+        notify(
+          'success',
+          `Laporan Laba Rugi (${resolvedPeriod.label})${calkArg ? ' + Lampiran CALK' : ''} berhasil diunduh.`,
+        );
       } else if (reportTab === 'balance' && balanceSheet) {
-        downloadBalanceSheetPdf(activeCompany, balanceSheet, resolvedPeriod);
-        notify('success', `Laporan Neraca (${resolvedPeriod.label}) berhasil diunduh.`);
+        downloadBalanceSheetPdf(activeCompany, balanceSheet, resolvedPeriod, calkArg);
+        notify(
+          'success',
+          `Laporan Neraca (${resolvedPeriod.label})${calkArg ? ' + Lampiran CALK' : ''} berhasil diunduh.`,
+        );
       } else if (reportTab === 'cashflow' && cashFlowStatement) {
-        downloadCashFlowStatementPdf(activeCompany, cashFlowStatement, resolvedPeriod);
-        notify('success', `Laporan Arus Kas & Setara Kas (${resolvedPeriod.label}) berhasil diunduh.`);
+        downloadCashFlowStatementPdf(activeCompany, cashFlowStatement, resolvedPeriod, calkArg);
+        notify(
+          'success',
+          `Laporan Arus Kas & Setara Kas (${resolvedPeriod.label})${calkArg ? ' + Lampiran CALK' : ''} berhasil diunduh.`,
+        );
       }
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Gagal membuat file PDF.');
@@ -512,14 +649,55 @@ export const FinancialReportsView: React.FC = () => {
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={handleDownloadPdf}
-          className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-md whitespace-nowrap"
-        >
-          <FileDown className="w-3.5 h-3.5" />
-          Unduh PDF ({resolvedPeriod.periodSlug})
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handlePrintReport}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-800 bg-white hover:bg-slate-50 border border-slate-300 rounded-md whitespace-nowrap"
+          >
+            <Printer className="w-3.5 h-3.5" />
+            Cetak
+          </button>
+          <button
+            type="button"
+            onClick={handleDownloadPdf}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-md whitespace-nowrap"
+          >
+            <FileDown className="w-3.5 h-3.5" />
+            Unduh PDF ({resolvedPeriod.periodSlug})
+          </button>
+        </div>
+      </div>
+
+      {/* CALK Export/Print Option Bar */}
+      <div className="bg-white border border-slate-200 rounded-lg px-4 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-3 no-print">
+        <label className="inline-flex items-start sm:items-center gap-2.5 text-xs font-medium text-slate-800 cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={includeCalk}
+            onChange={(e) => setIncludeCalk(e.target.checked)}
+            className="mt-0.5 sm:mt-0 w-4 h-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+          />
+          <span>
+            Sertakan Lampiran <strong className="font-semibold text-slate-900">CALK</strong> (Catatan Atas Laporan Keuangan)
+          </span>
+        </label>
+
+        {includeCalk && (
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[11px] text-slate-500 hidden sm:inline">
+              Otomatis · Standar {effectiveStandard.replace('_', ' ')} · Halaman terpisah saat cetak/PDF
+            </span>
+            <button
+              type="button"
+              onClick={() => setCalkModalOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-sky-700 bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded-md whitespace-nowrap transition-colors"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              Sesuaikan Catatan
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Period Filter Bar */}
@@ -529,6 +707,19 @@ export const FinancialReportsView: React.FC = () => {
             <CalendarRange className="w-4 h-4 text-sky-600" />
             Periode Laporan
           </span>
+
+          <select
+            aria-label="Pilih tahun buku laporan keuangan"
+            value={fiscalYear}
+            onChange={(e) => setFiscalYear(Number(e.target.value))}
+            className="px-3 py-1.5 text-xs font-mono font-semibold border border-slate-300 rounded-md bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500"
+          >
+            {availableFiscalYears.map((yr) => (
+              <option key={yr} value={yr}>
+                Tahun Buku {yr}
+              </option>
+            ))}
+          </select>
 
           <div
             role="group"
@@ -595,12 +786,14 @@ export const FinancialReportsView: React.FC = () => {
         </div>
       </div>
 
+      <PeriodLockPanel />
+
       {financialRatios && (
         <FinancialRatioCards ratios={financialRatios} periodLabel={resolvedPeriod.label} />
       )}
 
       {reportTab === 'income' && incomeStatement && (
-        <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+        <section className="financial-report-print-card bg-white border border-slate-200 rounded-lg overflow-hidden">
           <div className="px-6 py-5 border-b border-slate-200">
             <div className="text-xs text-slate-500">
               {activeCompany?.name} · NPWP: {activeCompany?.npwp?.trim() || 'Belum diisi'} · Standar{' '}
@@ -671,7 +864,7 @@ export const FinancialReportsView: React.FC = () => {
       )}
 
       {reportTab === 'balance' && balanceSheet && (
-        <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+        <section className="financial-report-print-card bg-white border border-slate-200 rounded-lg overflow-hidden">
           <div className="px-6 py-5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
             <div>
               <div className="text-xs text-slate-500">
@@ -782,7 +975,7 @@ export const FinancialReportsView: React.FC = () => {
       )}
 
       {reportTab === 'cashflow' && cashFlowStatement && (
-        <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+        <section className="financial-report-print-card bg-white border border-slate-200 rounded-lg overflow-hidden">
           <div className="px-6 py-5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
             <div>
               <div className="text-xs text-slate-500">
@@ -967,6 +1160,20 @@ export const FinancialReportsView: React.FC = () => {
             </div>
           </div>
         </section>
+      )}
+
+      {includeCalk && calkData && <CalkReportSection data={calkData} />}
+
+      {calkData && (
+        <CalkEditModal
+          open={calkModalOpen}
+          initialValues={initialCalkFields}
+          defaultSignName={effectiveOwners[0]?.ownerName || activeCompany?.name || ''}
+          defaultSignRole={effectiveOwners[0]?.role || 'Direktur / Pemilik Usaha'}
+          canPersistToProfile={isCompanyOwner}
+          onClose={() => setCalkModalOpen(false)}
+          onSave={handleSaveCalkNotes}
+        />
       )}
     </div>
   );
